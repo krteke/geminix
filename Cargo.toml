@@ -9,9 +9,42 @@ readme = "README.md"
 keywords = ["mcp", "gemini", "antigravity", "subagent", "coding-agent"]
 categories = ["command-line-utilities", "development-tools"]
 
-[workspace]
-members = ["."]
-resolver = "3"
+[dependencies]
+axum = "0.8.9"
+base64 = "0.23.1"
+chrono = "0.4.46"
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7"
+globset = "0.4.22"
+grep-regex = "0.1.15"
+grep-searcher = "0.1.18"
+ignore = "0.4.35"
+proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
+quote = "1.0.47"
+rand = "0.10.5"
+regex = "1.13.2"
+rmcp = { version = "3.13.0", features = [
+    "server",
+    "transport-streamable-http-server",
+] }
+schemars = "1.2.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11.3"
+similar = "3.3.0"
+subtle = "2.6.1"
+syn = { version = "3.0.10", features = ["full", "parsing"] }
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
+    "connect",
+    "handshake",
+] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+toml = "1.2.3"
+libc = "0.2.191"
 
 [profile.dev]
 debug = "line-tables-only"
@@ -20,38 +53,6 @@ debug = "line-tables-only"
 debug = 0
 
 [profile.release]
+codegen-units = 1
 strip = true
 lto = "thin"
-
-[dependencies]
-axum = "0.8.9"
-base64 = "0.23.1"
-chrono = "0.4.45"
-clap = { version = "4.6.10", features = ["derive"] }
-dirs = "6"
-globset = "0.4.22"
-grep-regex = "0.1.15"
-grep-searcher = "0.1.18"
-ignore = "0.4.35"
-proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
-quote = "1.0.47"
-rand = "0.10.4"
-regex = "1.13.2"
-rmcp = { version = "3.12.0", features = ["server", "transport-streamable-http-server"] }
-schemars = "1.2.3"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.11.2"
-similar = "3.2.1"
-subtle = "2.6.1"
-syn = { version = "3.0.10", features = ["full", "parsing"] }
-tempfile = "3.27.0"
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["full"] }
-futures-util = "0.3"
-tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
-tokio-util = { version = "0.7.20", features = ["rt"] }
-toml = "1.2.3"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
