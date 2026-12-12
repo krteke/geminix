@@ -1,10 +1,10 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use geminix::paths::AppPaths;
 use geminix::task_bus::TaskBus;
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -32,6 +32,7 @@ impl TestServer {
         let allowlist = dir.path().join("allowlist.toml");
         fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
         let key_file = dir.path().join("secret.key");
+        let paths = AppPaths::from_base(&dir.path().join("xdg"));
         let port = free_port();
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_geminix"));
@@ -46,7 +47,12 @@ impl TestServer {
             allowlist.to_str().unwrap(),
             "--key-file",
             key_file.to_str().unwrap(),
-        ]);
+        ])
+        .env("GEMINIX_CONFIG_DIR", &paths.config_dir)
+        .env("GEMINIX_DATA_DIR", &paths.data_dir)
+        .env("GEMINIX_STATE_DIR", &paths.state_dir)
+        .env("GEMINIX_CACHE_DIR", &paths.cache_dir)
+        .env("GEMINIX_RUNTIME_DIR", &paths.runtime_dir);
         if enable_delegate {
             cmd.arg("--enable-delegate");
         }
@@ -337,10 +343,11 @@ fn local_tasks_are_protected_by_local_only_and_support_full_lifecycle() {
 #[test]
 fn corrupt_tasks_file_fails_closed() {
     let dir = tempdir().unwrap();
-    let trash = Path::new(dir.path()).join(".mcp-trash");
-    fs::create_dir_all(&trash).unwrap();
-    fs::write(trash.join("tasks.json"), "not-json").unwrap();
-    assert!(TaskBus::load(dir.path()).is_err());
+    let tasks_dir = dir.path().join("xdg-state");
+    fs::create_dir_all(&tasks_dir).unwrap();
+    let tasks_file = tasks_dir.join("tasks.json");
+    fs::write(&tasks_file, "not-json").unwrap();
+    assert!(TaskBus::load_at(dir.path(), &tasks_file).is_err());
 }
 
 #[test]

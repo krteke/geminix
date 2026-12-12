@@ -16,8 +16,6 @@ use crate::task_bus::{McpHeartbeat, TaskRecord, TaskStatus};
 
 use super::{DelegateError, DelegateErrorKind, GEMINI_APP_URL};
 
-const SESSION_REL_PATH: &str = ".mcp-trash/delegate-session.json";
-
 #[derive(Clone, Debug, Default)]
 pub(super) struct WebSessionMeta {
     pub(super) ui_mode: Option<String>,
@@ -399,6 +397,25 @@ pub(super) fn maybe_update_session_chat_url(
     *last_saved_url = candidate_url.to_owned();
 }
 
+#[cfg(test)]
+pub(super) fn maybe_update_session_chat_url_at(
+    persist_session: bool,
+    session_file: Option<&Path>,
+    session: &mut DelegateSession,
+    last_saved_url: &mut String,
+    candidate_url: &str,
+) {
+    if !is_specific_gemini_chat_url(candidate_url) || candidate_url == *last_saved_url {
+        return;
+    }
+    session.chat_url = candidate_url.to_owned();
+    session.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+    if persist_session && let Some(path) = session_file {
+        let _ = save_session_at(path, session);
+    }
+    *last_saved_url = candidate_url.to_owned();
+}
+
 pub(super) async fn refresh_final_chat_url(
     persist_session: bool,
     cdp: &CdpClient,
@@ -539,29 +556,44 @@ pub(super) async fn finalize_remote(
 }
 
 fn session_path(root: &Path) -> Option<PathBuf> {
-    let trash = root.join(".mcp-trash");
-    let file = root.join(SESSION_REL_PATH);
-    for p in [&trash, &file] {
-        if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
-            return None;
-        }
+    let canonical_root = fs::canonicalize(root)
+        .or_else(|_| std::path::absolute(root))
+        .ok()?;
+    let file = crate::paths::AppPaths::resolve()
+        .ok()?
+        .workspace_session_path(&canonical_root);
+    if let Some(parent) = file.parent()
+        && fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return None;
+    }
+    if fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
     }
     Some(file)
 }
 
 pub(super) fn load_session(root: &Path) -> Option<DelegateSession> {
     let path = session_path(root)?;
+    load_session_at(&path)
+}
+
+pub(super) fn load_session_at(path: &Path) -> Option<DelegateSession> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
 pub(super) fn save_session(root: &Path, session: &DelegateSession) -> Result<(), String> {
     let path = session_path(root).ok_or_else(|| "unsafe session storage path".to_owned())?;
+    save_session_at(&path, session)
+}
+
+pub(super) fn save_session_at(path: &Path, session: &DelegateSession) -> Result<(), String> {
     let parent = path.parent().ok_or_else(|| "missing parent".to_owned())?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     let mut temp = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     temp.write_all(&serde_json::to_vec_pretty(session).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
-    temp.persist(&path).map_err(|e| e.error.to_string())?;
+    temp.persist(path).map_err(|e| e.error.to_string())?;
     Ok(())
 }

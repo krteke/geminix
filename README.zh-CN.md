@@ -33,15 +33,15 @@ Geminix 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[
 前往 [GitHub Releases](https://github.com/krteke/geminix/releases/latest) 下载对应平台压缩包，解压后直接运行：
 
 ```bash
-# Linux — 首次运行自动生成 ./secret.key（0600 权限）
-./geminix --root /path/to/your/project --allowlist ./allowlist.toml --key-file ./secret.key
+# Linux — 首次运行自动初始化 ~/.config/geminix/allowlist.toml 与 ~/.local/share/geminix/secret.key（0600 权限）
+./geminix --root /path/to/your/project
 ```
 
 源码编译（`Rust 1.96+`）及隧道配置详见 [docs/setup.md](docs/setup.md)。
 
 ## 快速开始
 
-1. **通过 HTTPS 暴露本地网关**：启动 `geminix`（默认端口 `3006`）并运行 `ngrok http 127.0.0.1:3006`（或 `cloudflared tunnel --url http://127.0.0.1:3006`），将域名与首次启动自动生成的 43 位密钥（位于 `./secret.key`）拼为 `https://<你的域名>/mcp/<key>`。
+1. **通过 HTTPS 暴露本地网关**：启动 `geminix`（默认端口 `3006`）并运行 `ngrok http 127.0.0.1:3006`（或 `cloudflared tunnel --url http://127.0.0.1:3006`），将域名与首次启动自动生成的 43 位密钥（位于 `~/.local/share/geminix/secret.key` 或自定义 `--key-file`）拼为 `https://<你的域名>/mcp/<key>`。
 2. **打开 Gemini 网页端 Developer Mode**：将 Google 账号语言设为 English (US)，打开 [gemini.google.com](https://gemini.google.com)，在左侧边栏 **Preferences** 下进入 `</> Developer Mode`。
 3. **添加 Custom MCP App**：填入完整 `https://.../mcp/<key>`、协议选 `Streamable HTTP` 并保存——默认应识别到 **8 个工具**（加 `--enable-shell-exec` 为 `9` 个，加 `--enable-delegate` 为 `10` 个，再加 `--enable-read-image` 最高 `12` 个）。
 4. **跑通首个本地 Coding Agent 任务**：新开对话输入一次 `@<你的应用名>` 激活（同一会话后续无需重复 `@`），让 Gemini 调用 `workspace_snapshot` 或 `code_outline` 分析代码；写操作会自动弹原生 **Allow / Deny** 确认卡片。
@@ -70,7 +70,7 @@ Geminix 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[
 
 此模式额外提供 `get_pending_task`、`report_task_done` 和本机回环 Chrome CDP，让 Claude Code、Cursor 或 Antigravity 单命令派单。`geminix delegate --attach <FILE>` 可将本机图片、PDF 或文档直接发送到 Gemini 网页端。工具调用走官方 MCP，主代理等待期消耗 `0` Token，完工收到最多 3 KiB 的 JSON 报告。凭证由已登录的浏览器处理。遇到登录拦截、CAPTCHA 或 Allow/Deny 审批超时会返回 `needs_human`（退出码 `4`）。运行 `geminix doctor` 可检查网关、委派模式、Chrome CDP 与 Gemini 网页端就绪情况。详见 [docs/delegate-guide.md](docs/delegate-guide.md)。
 
-- v0.6.0 的**工作树隔离**通过 `--isolate` 从 `HEAD` 或 `--base-ref` 在仓库外创建干净的 `git worktree`。用 `--export-patch-only` 导出补丁，或用 `--share-cargo-target` 复用原有的 Cargo 构建目录。任务提交改动后，报告包含 `isolation_branch`、`commit_sha` 和 `git cherry-pick` 命令。失败任务的补丁保存在 `.runtime/<port>/reports/`。
+- v0.6.0 的**工作树隔离**通过 `--isolate` 从 `HEAD` 或 `--base-ref` 在 `$XDG_CACHE_HOME/geminix/worktrees/` 中创建干净的 `git worktree`。用 `--export-patch-only` 导出补丁，或用 `--share-cargo-target` 复用原有的 Cargo 构建目录。任务提交改动后，报告包含 `isolation_branch`, `commit_sha` 和 `git cherry-pick` 命令。失败任务的补丁保存在 `$XDG_STATE_HOME/geminix/ports/<port>/reports/`。
 - **后台执行**通过 `--detach` 启用，返回任务 ID 和后台 worker PID。`geminix wait <task_id>` 通过回环接口读取报告，主代理等待期消耗 `0` Token。崩溃后，网关会回收孤立租约。
 - **任务级写入围栏**通过 `--allow-write` 与 `--forbid-write` 在网关写入围栏的基础上进一步限制 `safe_patch`。
 - **全局模型冷却**状态跨工作区持久化。派单遇到限流会返回 `rate_limited`（退出码 `15`）和 `retry_after_sec`。

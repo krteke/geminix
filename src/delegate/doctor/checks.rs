@@ -158,8 +158,11 @@ fn delegate_mode_check(
 }
 
 fn cdp_launch_hint(cdp_port: u16) -> String {
+    let profile = crate::paths::AppPaths::resolve()
+        .map(|paths| paths.chrome_profile_dir().display().to_string())
+        .unwrap_or_else(|_| "$HOME/.cache/geminix/chrome-profile".to_owned());
     format!(
-        "Start Chrome with remote debugging: google-chrome --remote-debugging-port={cdp_port} --user-data-dir=\"$HOME/.geminix-chrome-profile\" (Chrome 136+ requires a dedicated --user-data-dir; use google-chrome-stable, chromium, or chromium-browser if google-chrome is unavailable)."
+        "Start Chrome with remote debugging: google-chrome --remote-debugging-port={cdp_port} --user-data-dir=\"{profile}\" (Chrome 136+ requires a dedicated --user-data-dir; use google-chrome-stable, chromium, or chromium-browser if google-chrome is unavailable)."
     )
 }
 

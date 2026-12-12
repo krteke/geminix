@@ -12,6 +12,7 @@ use geminix::delegate::{
 };
 use geminix::guard::ExecutionGuard;
 use geminix::install_rule::{InstallRuleOptions, run_install_rule};
+use geminix::paths::{AppPathOverrides, AppPaths};
 use geminix::tools::{AgentTools, McpServer, ToolOptions, tool_definitions_with_options};
 use tokio_util::sync::CancellationToken;
 
@@ -53,17 +54,23 @@ async fn run(cli: Cli) -> AppResult<()> {
     if !matches!(cli.host.as_str(), "127.0.0.1" | "localhost") {
         return Err(io::Error::other("--host must be exactly 127.0.0.1 or localhost").into());
     }
-    let exe_dir = std::env::current_exe()?
-        .parent()
-        .ok_or_else(|| io::Error::other("executable has no parent directory"))?
-        .to_path_buf();
-    let allowlist = std::fs::canonicalize(match cli.allowlist {
-        Some(path) => path,
-        None => exe_dir.join("allowlist.toml"),
+    let paths = AppPaths::resolve_with(&AppPathOverrides {
+        state_dir: cli.state_dir,
+        cache_dir: cli.cache_dir,
+        runtime_dir: cli.runtime_dir,
+        ..Default::default()
     })?;
+    let allowlist = match cli.allowlist {
+        Some(path) => std::fs::canonicalize(path)?,
+        None => {
+            let path = paths.allowlist_file();
+            AppPaths::ensure_default_allowlist(&path)?;
+            std::fs::canonicalize(path)?
+        }
+    };
     let key_file = std::path::absolute(match cli.key_file {
         Some(path) => path,
-        None => exe_dir.join("secret.key"),
+        None => paths.key_file(),
     })?;
     let cli_read_roots = cli
         .read_roots
@@ -72,6 +79,7 @@ async fn run(cli: Cli) -> AppResult<()> {
         .collect::<Result<Vec<_>, _>>()
         .map_err(io::Error::other)?;
     let mut protected_paths = vec![allowlist.clone(), key_file.clone()];
+    protected_paths.extend(paths.protected_dirs());
     for base in [&allowlist, &key_file] {
         if let Some(parent) = base.parent() {
             protected_paths.push(parent.join("current-mcp-url.txt"));
@@ -79,13 +87,14 @@ async fn run(cli: Cli) -> AppResult<()> {
         }
     }
     // Safe-by-default: shell_exec, delegate, read_image, and unrestricted_fs are on only when allowlist or CLI opts in.
-    let tools = AgentTools::new_with_read_options(
+    let tools = AgentTools::new_with_paths(
         &root,
         &allowlist,
         cli.unrestricted_fs,
         protected_paths.clone(),
         cli_read_roots.clone(),
         cli.allow_broad_read_root,
+        &paths,
     )?;
     let unrestricted_fs = tools.is_unrestricted();
     let allow_shell_exec = tools.allow_shell_exec() || cli.enable_shell_exec;
@@ -105,10 +114,9 @@ async fn run(cli: Cli) -> AppResult<()> {
     let key = load_key(&key_file, cli.rotate_key)?;
     let tools = tools.with_redaction(cli.no_redact, Some(key.as_str()))?;
     let runtime = if enable_delegate {
-        let parent = allowlist.parent().expect("absolute allowlist path");
         Some(Arc::new(geminix::runtime_state::RuntimeState::open(
-            parent,
-            address.port(),
+            &paths.port_state_dir(address.port()),
+            &paths.runtime_hooks_dir(address.port()),
         )?))
     } else {
         None
@@ -136,6 +144,7 @@ async fn run(cli: Cli) -> AppResult<()> {
         no_redact: cli.no_redact,
         redaction_key: Some(key.as_str().to_owned()),
         runtime,
+        paths,
     });
     let server = McpServer::from_shared(shared_tools, guard.clone(), tool_options);
     manager.resume_managed_workspace().await?;

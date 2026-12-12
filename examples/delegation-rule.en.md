@@ -56,7 +56,7 @@ geminix delegate-batch --batch-file .geminix/batch.json --target-dir "$(pwd)" --
 
 ## 4. Layered Verification & 2-Round Circuit Breaker
 
-1. **Read the compact JSON first (`<= 3 KB`)**: Inspect `status`, `exit_code`, `changed_files`, `acceptance_passed`/`acceptance_summary`, `risk_points`, and `review`. Full details (including `acceptance_history`) are persisted at `report_path` (`.mcp-trash/reports/<task_id>.json`) — read it only on demand instead of re-reading every modified file.
+1. **Read the compact JSON first (`<= 3 KB`)**: Inspect `status`, `exit_code`, `changed_files`, `acceptance_passed`/`acceptance_summary`, `risk_points`, and `review`. Full details (including `acceptance_history`) are persisted at `report_path` (`$XDG_STATE_HOME/geminix/workspaces/<hash>/reports/<task_id>.json`) — read it only on demand instead of re-reading every modified file.
 2. **Use `--cross-review` for high-risk changes**: Prefer `--cross-review --fail-on-review-blocker` to have a second read-only session inspect the diff instead of reading large diffs in the orchestrator.
 3. **2-round circuit breaker**: Cap rework for any subtask at `2` rounds; if round 2 still fails acceptance, stop delegating and finish locally.
 

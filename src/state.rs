@@ -9,10 +9,10 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 
 use crate::guard::truncate_utf8;
+use crate::paths::AppPaths;
 use crate::redact::{Redactor, TextKind};
 use crate::sandbox::{SandboxError, SandboxPath};
 
-const STATE_PATH: &str = ".mcp-trash/state.json";
 const RECENT_LIMIT: usize = 10;
 
 #[derive(Debug, Error)]
@@ -94,14 +94,30 @@ pub struct LedgerData {
 #[derive(Debug)]
 pub struct WorkspaceLedger {
     sandbox: SandboxPath,
+    storage_path: PathBuf,
     data: LedgerData,
     redactor: Arc<Redactor>,
 }
 
 impl WorkspaceLedger {
     pub fn load(root: impl AsRef<Path>) -> Result<Self, LedgerError> {
+        let sandbox = SandboxPath::new(root)?;
+        let storage_path = AppPaths::resolve()?.workspace_ledger_path(sandbox.root());
+        Self::load_with_sandbox(sandbox, storage_path)
+    }
+
+    pub fn load_at(
+        root: impl AsRef<Path>,
+        storage_path: impl Into<PathBuf>,
+    ) -> Result<Self, LedgerError> {
+        let sandbox = SandboxPath::new(root)?;
+        Self::load_with_sandbox(sandbox, storage_path.into())
+    }
+
+    fn load_with_sandbox(sandbox: SandboxPath, storage_path: PathBuf) -> Result<Self, LedgerError> {
         let mut ledger = Self {
-            sandbox: SandboxPath::new(root)?,
+            sandbox,
+            storage_path,
             data: LedgerData::default(),
             redactor: Arc::new(Redactor::default()),
         };
@@ -122,6 +138,10 @@ impl WorkspaceLedger {
             Err(error) => return Err(error.into()),
         }
         Ok(ledger)
+    }
+
+    pub fn storage_path_buf(&self) -> &Path {
+        &self.storage_path
     }
 
     pub fn with_unrestricted(mut self, enabled: bool) -> Self {
@@ -173,23 +193,15 @@ impl WorkspaceLedger {
             let relative = Path::new(path);
             let invalid = if self.sandbox.is_unrestricted() {
                 relative.as_os_str().is_empty()
-                    || relative.components().any(|part| {
-                        matches!(part, std::path::Component::ParentDir)
-                            || part
-                                .as_os_str()
-                                .to_string_lossy()
-                                .eq_ignore_ascii_case(".mcp-trash")
-                    })
+                    || relative
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
             } else {
                 relative.as_os_str().is_empty()
                     || relative.is_absolute()
-                    || relative.components().any(|part| {
-                        !matches!(part, std::path::Component::Normal(_))
-                            || part
-                                .as_os_str()
-                                .to_string_lossy()
-                                .eq_ignore_ascii_case(".mcp-trash")
-                    })
+                    || relative
+                        .components()
+                        .any(|part| !matches!(part, std::path::Component::Normal(_)))
             };
             if invalid {
                 return Err(LedgerError::InvalidPath(path.clone()));
@@ -382,23 +394,31 @@ impl WorkspaceLedger {
     }
 
     fn storage_path(&self) -> Result<PathBuf, LedgerError> {
-        for path in [
-            self.sandbox.root().join(".mcp-trash"),
-            self.sandbox.root().join(STATE_PATH),
-        ] {
-            if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-                return Err(LedgerError::UnsafeStorage(path));
-            }
+        if let Some(parent) = self.storage_path.parent()
+            && !parent.as_os_str().is_empty()
+            && fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(LedgerError::UnsafeStorage(parent.to_path_buf()));
         }
-        Ok(self.sandbox.resolve_for_write(STATE_PATH)?)
+        if fs::symlink_metadata(&self.storage_path).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(LedgerError::UnsafeStorage(self.storage_path.clone()));
+        }
+        Ok(self.storage_path.clone())
     }
 
     fn commit(&mut self, next: LedgerData) -> Result<(), LedgerError> {
         let path = self.storage_path()?;
-        let parent = path.parent().expect("state path has a parent");
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| LedgerError::UnsafeStorage(path.clone()))?;
         fs::create_dir_all(parent)?;
         let path = self.storage_path()?;
-        let mut temporary = NamedTempFile::new_in(path.parent().expect("state parent"))?;
+        if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.file_type().is_file()) {
+            return Err(LedgerError::UnsafeStorage(path));
+        }
+        let mut temporary = NamedTempFile::new_in(parent)?;
         let mut value = serde_json::to_value(&next)?;
         self.redactor.redact_value(&mut value);
         temporary.write_all(&serde_json::to_vec_pretty(&value)?)?;
@@ -425,8 +445,11 @@ mod tests {
     #[test]
     fn persists_rotates_and_renders_bounded_utf8_summary() {
         let temp = tempdir().unwrap();
-        let mut ledger = WorkspaceLedger::load(temp.path()).unwrap();
-        assert!(!temp.path().join(STATE_PATH).exists());
+        let state_dir = tempdir().unwrap();
+        let state_path = state_dir.path().join("workspace").join("state.json");
+        let mut ledger = WorkspaceLedger::load_at(temp.path(), &state_path).unwrap();
+        assert_eq!(ledger.storage_path_buf(), state_path.as_path());
+        assert!(!state_path.exists());
         for index in 0..12 {
             ledger
                 .record_edit(
@@ -437,7 +460,8 @@ mod tests {
                 .unwrap();
         }
         ledger.record_check(false, &"中文报错".repeat(200)).unwrap();
-        let ledger = WorkspaceLedger::load(temp.path()).unwrap();
+        assert!(!temp.path().join(".mcp-trash").exists());
+        let ledger = WorkspaceLedger::load_at(temp.path(), &state_path).unwrap();
         assert_eq!(ledger.data().recent_edits.len(), 10);
         assert_eq!(ledger.data().recent_edits[0].path, "资料/2.rs");
         assert_eq!(ledger.data().recent_edits[9].diff, "-old\n+new");
@@ -461,13 +485,15 @@ mod tests {
     #[test]
     fn rollback_and_edits_invalidate_old_check_without_erasing_history() {
         let temp = tempdir().unwrap();
-        let mut ledger = WorkspaceLedger::load(temp.path()).unwrap();
+        let state_dir = tempdir().unwrap();
+        let state_path = state_dir.path().join("workspace").join("state.json");
+        let mut ledger = WorkspaceLedger::load_at(temp.path(), &state_path).unwrap();
         ledger.record_check(true, "ok").unwrap();
         ledger.record_edit("main.rs", "id", "diff").unwrap();
         assert!(ledger.data().last_check.as_ref().unwrap().stale);
         ledger.record_check(true, "ok").unwrap();
         ledger.record_rollback("id").unwrap();
-        let ledger = WorkspaceLedger::load(temp.path()).unwrap();
+        let ledger = WorkspaceLedger::load_at(temp.path(), &state_path).unwrap();
         assert!(ledger.render_summary().contains("last_rollback: id"));
         assert!(ledger.data().last_check.as_ref().unwrap().stale);
         assert_eq!(ledger.data().recent_edits.len(), 1);
@@ -476,21 +502,46 @@ mod tests {
     #[test]
     fn corrupt_state_is_not_silently_overwritten() {
         let temp = tempdir().unwrap();
-        fs::create_dir(temp.path().join(".mcp-trash")).unwrap();
-        fs::write(temp.path().join(STATE_PATH), "not-json").unwrap();
-        assert!(WorkspaceLedger::load(temp.path()).is_err());
-        assert_eq!(
-            fs::read_to_string(temp.path().join(STATE_PATH)).unwrap(),
-            "not-json"
-        );
+        let state_dir = tempdir().unwrap();
+        let state_path = state_dir.path().join("workspace").join("state.json");
+        fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        fs::write(&state_path, "not-json").unwrap();
+        assert!(WorkspaceLedger::load_at(temp.path(), &state_path).is_err());
+        assert_eq!(fs::read_to_string(&state_path).unwrap(), "not-json");
     }
 
     #[test]
     fn failed_persist_does_not_advance_memory() {
         let temp = tempdir().unwrap();
-        let mut ledger = WorkspaceLedger::load(temp.path()).unwrap();
-        fs::create_dir_all(temp.path().join(STATE_PATH)).unwrap();
+        let state_dir = tempdir().unwrap();
+        let state_path = state_dir.path().join("workspace").join("state.json");
+        let mut ledger = WorkspaceLedger::load_at(temp.path(), &state_path).unwrap();
+        fs::create_dir_all(&state_path).unwrap();
         assert!(ledger.record_edit("main.rs", "id", "diff").is_err());
         assert!(ledger.data().recent_edits.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_storage_and_parent_directory() {
+        let temp = tempdir().unwrap();
+        let state_dir = tempdir().unwrap();
+        let real_file = state_dir.path().join("real.json");
+        fs::write(&real_file, "{}").unwrap();
+        let link_file = state_dir.path().join("link-state.json");
+        std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+        assert!(matches!(
+            WorkspaceLedger::load_at(temp.path(), &link_file),
+            Err(LedgerError::UnsafeStorage(_))
+        ));
+
+        let real_dir = state_dir.path().join("real-dir");
+        fs::create_dir(&real_dir).unwrap();
+        let link_dir = state_dir.path().join("link-dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        assert!(matches!(
+            WorkspaceLedger::load_at(temp.path(), link_dir.join("state.json")),
+            Err(LedgerError::UnsafeStorage(_))
+        ));
     }
 }

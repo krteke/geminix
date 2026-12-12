@@ -56,7 +56,7 @@ geminix delegate-batch --batch-file .geminix/batch.json --target-dir "$(pwd)" --
 
 ## 4. 分层轻量验收与 2 轮熔断
 
-1. **先看紧凑 JSON（`<= 3 KB`）**：优先检查 `status`、`exit_code`、`changed_files`、`acceptance_passed`/`acceptance_summary`、`risk_points` 与 `review`；完整详情已落盘至 `report_path`（`.mcp-trash/reports/<task_id>.json`），仅在排障时按需读取，不要全盘重读所有改动文件。
+1. **先看紧凑 JSON（`<= 3 KB`）**：优先检查 `status`、`exit_code`、`changed_files`、`acceptance_passed`/`acceptance_summary`、`risk_points` 与 `review`；完整详情已落盘至 `report_path`（`$XDG_STATE_HOME/geminix/workspaces/<hash>/reports/<task_id>.json`），仅在排障时按需读取，不要全盘重读所有改动文件。
 2. **高风险改动用 `--cross-review`**：优先让第二只读会话看 `git diff`（`--cross-review --fail-on-review-blocker`），替代主模型直接读大 diff。
 3. **2 轮熔断**：同一子任务最多打回返工 `2` 轮；第 2 轮仍不达标时立即熔断，由上层 Agent 直接接管收尾。
 

@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use thiserror::Error;
 
+use crate::paths::AppPaths;
 use crate::sandbox::{SandboxError, SandboxPath};
 
-const TRASH_DIR: &str = ".mcp-trash";
 const SNAPSHOT_RETENTION: usize = 20;
 const MANIFEST_FILE: &str = "manifest.json";
 const CONTENT_DIR: &str = "content";
@@ -53,17 +53,41 @@ struct SnapshotEntry {
 #[derive(Clone, Debug)]
 pub struct SnapshotManager {
     sandbox: SandboxPath,
+    snapshots_dir: PathBuf,
 }
 
 impl SnapshotManager {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, SnapshotError> {
+        Self::with_sandbox(SandboxPath::new(root)?)
+    }
+
+    pub fn new_at(
+        root: impl AsRef<Path>,
+        snapshots_dir: impl Into<PathBuf>,
+    ) -> Result<Self, SnapshotError> {
+        Ok(Self::with_sandbox_at(
+            SandboxPath::new(root)?,
+            snapshots_dir.into(),
+        ))
+    }
+
+    pub fn with_sandbox(sandbox: SandboxPath) -> Result<Self, SnapshotError> {
+        let snapshots_dir = AppPaths::resolve()?.workspace_snapshots_dir(sandbox.root());
         Ok(Self {
-            sandbox: SandboxPath::new(root)?,
+            sandbox,
+            snapshots_dir,
         })
     }
 
-    pub fn with_sandbox(sandbox: SandboxPath) -> Self {
-        Self { sandbox }
+    pub fn with_sandbox_at(sandbox: SandboxPath, snapshots_dir: PathBuf) -> Self {
+        Self {
+            sandbox,
+            snapshots_dir,
+        }
+    }
+
+    pub fn snapshots_dir(&self) -> &Path {
+        &self.snapshots_dir
     }
 
     pub fn create_snapshot(&self, files: &[PathBuf]) -> Result<String, SnapshotError> {
@@ -74,27 +98,26 @@ impl SnapshotManager {
             let mut manifest = SnapshotManifest { files: Vec::new() };
             for (index, requested_path) in files.iter().enumerate() {
                 let resolved = self.sandbox.resolve_for_write(requested_path)?;
-                let (relative, original_absolute_path) = if let Ok(rel) =
-                    resolved.strip_prefix(self.sandbox.root())
-                {
-                    let rel = rel.to_path_buf();
-                    validate_relative_path(&rel)?;
-                    (rel, None)
-                } else if self.sandbox.is_unrestricted() {
-                    let abs = crate::sandbox::strip_verbatim_prefix(&resolved)
-                        .display()
-                        .to_string();
-                    let file_name = resolved
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned())
-                        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case(TRASH_DIR))
-                        .unwrap_or_else(|| "file".to_owned());
-                    let safe_rel = PathBuf::from(format!("external/{index}_{file_name}"));
-                    validate_relative_path(&safe_rel)?;
-                    (safe_rel, Some(abs))
-                } else {
-                    return Err(SandboxError::OutsideRoot(resolved).into());
-                };
+                let (relative, original_absolute_path) =
+                    if let Ok(rel) = resolved.strip_prefix(self.sandbox.root()) {
+                        let rel = rel.to_path_buf();
+                        validate_relative_path(&rel)?;
+                        (rel, None)
+                    } else if self.sandbox.is_unrestricted() {
+                        let abs = crate::sandbox::strip_verbatim_prefix(&resolved)
+                            .display()
+                            .to_string();
+                        let file_name = resolved
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or_else(|| "file".to_owned());
+                        let safe_rel = PathBuf::from(format!("external/{index}_{file_name}"));
+                        validate_relative_path(&safe_rel)?;
+                        (safe_rel, Some(abs))
+                    } else {
+                        return Err(SandboxError::OutsideRoot(resolved).into());
+                    };
 
                 let exists = match fs::metadata(&resolved) {
                     Ok(metadata) if metadata.is_file() => true,
@@ -195,21 +218,37 @@ impl SnapshotManager {
     }
 
     fn trash_root(&self, create: bool) -> Result<PathBuf, SnapshotError> {
-        let lexical_trash = self.sandbox.root().join(TRASH_DIR);
-        if fs::symlink_metadata(&lexical_trash)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        if let Some(parent) = self.snapshots_dir.parent()
+            && !parent.as_os_str().is_empty()
+            && fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.file_type().is_symlink())
         {
-            return Err(SnapshotError::UnsafeSymlink(lexical_trash));
+            return Err(SnapshotError::UnsafeSymlink(parent.to_path_buf()));
+        }
+        match fs::symlink_metadata(&self.snapshots_dir) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(SnapshotError::UnsafeSymlink(self.snapshots_dir.clone()));
+            }
+            Ok(metadata) if !metadata.file_type().is_dir() => {
+                return Err(SnapshotError::NotAFile(self.snapshots_dir.clone()));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
 
-        let trash_root = self.sandbox.resolve_for_write(&lexical_trash)?;
         if create {
-            fs::create_dir_all(&trash_root)?;
+            fs::create_dir_all(&self.snapshots_dir)?;
+            match fs::symlink_metadata(&self.snapshots_dir)? {
+                metadata if metadata.file_type().is_symlink() => {
+                    return Err(SnapshotError::UnsafeSymlink(self.snapshots_dir.clone()));
+                }
+                metadata if !metadata.file_type().is_dir() => {
+                    return Err(SnapshotError::NotAFile(self.snapshots_dir.clone()));
+                }
+                _ => {}
+            }
         }
-        if trash_root.exists() && !trash_root.is_dir() {
-            return Err(SnapshotError::NotAFile(trash_root));
-        }
-        Ok(trash_root)
+        Ok(self.snapshots_dir.clone())
     }
 
     fn create_snapshot_dir(&self, trash_root: &Path) -> Result<(String, PathBuf), SnapshotError> {
@@ -318,13 +357,9 @@ fn valid_snapshot_id(id: &str) -> bool {
 fn validate_relative_path(path: &Path) -> Result<(), SnapshotError> {
     if path.as_os_str().is_empty()
         || path.is_absolute()
-        || path.components().any(|component| {
-            !matches!(component, Component::Normal(_))
-                || component
-                    .as_os_str()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(TRASH_DIR)
-        })
+        || path
+            .components()
+            .any(|component| !matches!(component, Component::Normal(_)))
     {
         return Err(SnapshotError::InvalidManifestPath(path.to_path_buf()));
     }
@@ -338,18 +373,23 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use super::SnapshotManager;
+    use super::{SnapshotError, SnapshotManager};
 
     #[test]
     fn creates_snapshot_and_restores_original_contents() {
         let temp = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let snapshots_dir = state.path().join("snapshots");
         let file = temp.path().join("资料.txt");
         fs::write(&file, "原始内容").unwrap();
-        let manager = SnapshotManager::new(temp.path()).unwrap();
+        let manager = SnapshotManager::new_at(temp.path(), &snapshots_dir).unwrap();
+        assert_eq!(manager.snapshots_dir(), snapshots_dir.as_path());
 
         let snapshot_id = manager
             .create_snapshot(std::slice::from_ref(&PathBuf::from("资料.txt")))
             .unwrap();
+        assert!(!temp.path().join(".mcp-trash").exists());
+        assert!(snapshots_dir.join(&snapshot_id).is_dir());
         fs::write(&file, "修改后的内容").unwrap();
         manager.restore_snapshot(Some(&snapshot_id)).unwrap();
 
@@ -359,7 +399,8 @@ mod tests {
     #[test]
     fn rollback_removes_files_that_did_not_exist_before_snapshot() {
         let temp = tempdir().unwrap();
-        let manager = SnapshotManager::new(temp.path()).unwrap();
+        let state = tempdir().unwrap();
+        let manager = SnapshotManager::new_at(temp.path(), state.path().join("snapshots")).unwrap();
         let target = PathBuf::from("new.txt");
         manager
             .create_snapshot(std::slice::from_ref(&target))
@@ -376,11 +417,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let temp = tempdir().unwrap();
+        let state = tempdir().unwrap();
         let file = temp.path().join("script.sh");
         fs::write(&file, "#!/bin/sh\necho v1\n").unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let manager = SnapshotManager::new(temp.path()).unwrap();
+        let manager = SnapshotManager::new_at(temp.path(), state.path().join("snapshots")).unwrap();
         let snapshot_id = manager
             .create_snapshot(std::slice::from_ref(&PathBuf::from("script.sh")))
             .unwrap();
@@ -394,5 +436,29 @@ mod tests {
             fs::metadata(&file).unwrap().permissions().mode() & 0o777,
             0o755
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_snapshots_dir_and_parent() {
+        let temp = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let real_dir = state.path().join("real");
+        fs::create_dir(&real_dir).unwrap();
+        let link_dir = state.path().join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let manager = SnapshotManager::new_at(temp.path(), &link_dir).unwrap();
+        assert!(matches!(
+            manager.create_snapshot(&[PathBuf::from("a.txt")]),
+            Err(SnapshotError::UnsafeSymlink(_))
+        ));
+
+        let parent_link_manager =
+            SnapshotManager::new_at(temp.path(), link_dir.join("snapshots")).unwrap();
+        assert!(matches!(
+            parent_link_manager.create_snapshot(&[PathBuf::from("a.txt")]),
+            Err(SnapshotError::UnsafeSymlink(_))
+        ));
     }
 }

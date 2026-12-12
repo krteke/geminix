@@ -6,16 +6,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use geminix::exec::{AllowlistExecutor, ExecStatus};
+use geminix::paths::AppPaths;
 use geminix::state::{CheckStatus, WorkspaceLedger};
 use geminix::tools::*;
 use tempfile::{TempDir, tempdir};
 use tokio_util::sync::CancellationToken;
 
 /// TempDir whose `path()` is the sandboxed workspace root, so existing tests keep
-/// writing fixtures "inside the workspace" while the allowlist sits outside it.
+/// writing fixtures "inside the workspace" while the allowlist and XDG state sit outside it.
 struct Workspace {
     _temp: TempDir,
     root: PathBuf,
+    paths: AppPaths,
 }
 
 impl Workspace {
@@ -23,11 +25,32 @@ impl Workspace {
         let temp = tempdir().unwrap();
         let root = temp.path().join("root");
         fs::create_dir(&root).unwrap();
-        Self { _temp: temp, root }
+        let paths = AppPaths::from_base(&temp.path().join("xdg"));
+        Self {
+            _temp: temp,
+            root,
+            paths,
+        }
     }
 
     fn path(&self) -> &Path {
         &self.root
+    }
+
+    fn canonical_root(&self) -> PathBuf {
+        fs::canonicalize(&self.root).unwrap()
+    }
+
+    fn ledger_path(&self) -> PathBuf {
+        self.paths.workspace_ledger_path(&self.canonical_root())
+    }
+
+    fn snapshots_dir(&self) -> PathBuf {
+        self.paths.workspace_snapshots_dir(&self.canonical_root())
+    }
+
+    fn load_ledger(&self) -> WorkspaceLedger {
+        WorkspaceLedger::load_at(&self.root, self.ledger_path()).unwrap()
     }
 }
 
@@ -42,7 +65,16 @@ fn workspace() -> (Workspace, AgentTools) {
     let temp = Workspace::new();
     let allowlist = temp._temp.path().join("allowlist.toml");
     fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
-    let tools = AgentTools::new(temp.path(), allowlist).unwrap();
+    let tools = AgentTools::new_with_paths(
+        temp.path(),
+        allowlist,
+        false,
+        temp.paths.protected_dirs(),
+        Vec::new(),
+        false,
+        &temp.paths,
+    )
+    .unwrap();
     (temp, tools)
 }
 
@@ -89,7 +121,16 @@ async fn shell_exec_opted_in_via_allowlist_config() {
     let source = include_str!("../allowlist.toml")
         .replace("allow_shell_exec = false", "allow_shell_exec = true");
     fs::write(&allowlist, source).unwrap();
-    let tools = AgentTools::new(temp.path(), allowlist).unwrap();
+    let tools = AgentTools::new_with_paths(
+        temp.path(),
+        allowlist,
+        false,
+        temp.paths.protected_dirs(),
+        Vec::new(),
+        false,
+        &temp.paths,
+    )
+    .unwrap();
     assert!(tools.allow_shell_exec());
     assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 9);
 }
@@ -131,13 +172,7 @@ fn crate_fixture(temp: &Workspace, source: &[u8]) {
 #[tokio::test]
 async fn snapshot_ignores_generated_and_gitignored_paths_and_reserves_ledger_tail() {
     let (temp, tools) = workspace();
-    for dir in [
-        "target",
-        "node_modules",
-        ".mcp-trash",
-        "nested/target",
-        "src",
-    ] {
+    for dir in ["target", "node_modules", "nested/target", "src"] {
         fs::create_dir_all(temp.path().join(dir)).unwrap();
         fs::write(
             temp.path().join(dir).join("excluded-or-source.rs"),
@@ -151,7 +186,7 @@ async fn snapshot_ignores_generated_and_gitignored_paths_and_reserves_ledger_tai
         .workspace_snapshot(WorkspaceSnapshotArgs::default())
         .await;
     assert!(result.contains("src/"), "{result}");
-    for excluded in ["target/", "node_modules/", ".mcp-trash/", "ignored.rs"] {
+    for excluded in ["target/", "node_modules/", "ignored.rs"] {
         assert!(!result.contains(excluded), "{result}");
     }
     assert!(result.ends_with("recent_edits (newest first):\n(none)\n"));
@@ -442,7 +477,11 @@ async fn patch_preflight_refuses_duplicate_matches_and_invalid_paths_without_any
         "same\nother\nsame\n"
     );
     assert!(!temp.path().join(".mcp-trash").exists());
-    for bad_path in ["../outside.rs", ".mcp-trash/state.json", ".git/config"] {
+    for bad_path in [
+        "../outside.rs",
+        &temp.ledger_path().display().to_string(),
+        ".git/config",
+    ] {
         let result = tools
             .safe_patch(
                 SafePatchArgs {
@@ -489,7 +528,7 @@ async fn patch_runs_real_cargo_check_persists_diff_and_rollback_restores_exact_o
         fs::read(temp.path().join("src/lib.rs")).unwrap(),
         b"pub fn answer() -> u8 { 2 }\r\n"
     );
-    let ledger = WorkspaceLedger::load(temp.path()).unwrap();
+    let ledger = temp.load_ledger();
     assert_eq!(ledger.data().recent_edits.len(), 1);
     assert!(
         ledger.data().recent_edits[0]
@@ -504,11 +543,20 @@ async fn patch_runs_real_cargo_check_persists_diff_and_rollback_restores_exact_o
     let id = ledger.data().recent_edits[0].snapshot_id.clone();
     // Reloading the context proves this is not merely in-memory rollback state.
     drop(tools);
-    let tools = AgentTools::new(temp.path(), allowlist_path(&temp)).unwrap();
+    let tools = AgentTools::new_with_paths(
+        temp.path(),
+        allowlist_path(&temp),
+        false,
+        temp.paths.protected_dirs(),
+        Vec::new(),
+        false,
+        &temp.paths,
+    )
+    .unwrap();
     let restored = tools.rollback_last(RollbackLastArgs::default()).await;
     assert!(restored.contains(&format!("[RESTORED] {id}")), "{restored}");
     assert_eq!(fs::read(temp.path().join("src/lib.rs")).unwrap(), original);
-    let ledger = WorkspaceLedger::load(temp.path()).unwrap();
+    let ledger = temp.load_ledger();
     assert_eq!(
         ledger.data().last_rollback.as_ref().unwrap().snapshot_id,
         id
@@ -540,7 +588,7 @@ async fn verify_failure_is_returned_and_ledgered_without_silent_rollback() {
             .unwrap()
             .contains("missing_symbol")
     );
-    let ledger = WorkspaceLedger::load(temp.path()).unwrap();
+    let ledger = temp.load_ledger();
     let check = ledger.data().last_check.as_ref().unwrap();
     assert_eq!(check.status, CheckStatus::Fail);
     assert!(check.summary.chars().count() <= 500);
@@ -568,7 +616,7 @@ async fn git_readonly_verify_returns_diff_snapshot_ledger_and_rollback() {
             .unwrap()
             .success()
     );
-    fs::write(temp.path().join(".gitignore"), ".mcp-trash/\n").unwrap();
+    fs::write(temp.path().join(".gitignore"), "").unwrap();
     let original = "DUP\r\nDUP\r\nUNIQUE\r\n";
     let file = temp.path().join("dup_fixture.txt");
     fs::write(&file, original).unwrap();
@@ -616,7 +664,7 @@ async fn git_readonly_verify_returns_diff_snapshot_ledger_and_rollback() {
         fs::read(&file).unwrap(),
         original.replace("UNIQUE", "PATCHED").as_bytes()
     );
-    let ledger = WorkspaceLedger::load(temp.path()).unwrap();
+    let ledger = temp.load_ledger();
     assert!(ledger.data().last_check.is_none());
     let verification = ledger.data().last_verification.as_ref().unwrap();
     assert_eq!(verification.preset, "git_readonly");
@@ -652,7 +700,16 @@ async fn custom_readonly_verify_and_large_diff_keep_verification_footer_visible(
         "\n[presets.rust_version]\nprogram='rustc'\nfixed_args=['--version']\nread_only=true\n",
     );
     fs::write(&path, source).unwrap();
-    let tools = AgentTools::new(temp.path(), path).unwrap();
+    let tools = AgentTools::new_with_paths(
+        temp.path(),
+        path,
+        false,
+        temp.paths.protected_dirs(),
+        Vec::new(),
+        false,
+        &temp.paths,
+    )
+    .unwrap();
     let original = "old\n".repeat(6000);
     let updated = "新内容\n".repeat(6000);
     fs::write(temp.path().join("large.txt"), &original).unwrap();
@@ -672,7 +729,7 @@ async fn custom_readonly_verify_and_large_diff_keep_verification_footer_visible(
         fs::read_to_string(temp.path().join("large.txt")).unwrap(),
         updated
     );
-    let ledger = WorkspaceLedger::load(temp.path()).unwrap();
+    let ledger = temp.load_ledger();
     assert!(
         ledger.data().last_check.is_none(),
         "rustc --version is not cargo_check"
@@ -725,7 +782,7 @@ async fn failed_ledger_commit_compensates_every_written_file() {
     fs::write(temp.path().join("a.rs"), "a-old\n").unwrap();
     fs::write(temp.path().join("b.rs"), "b-old\n").unwrap();
     // Deliberately make atomic state-file persist fail AFTER both file renames.
-    fs::create_dir_all(temp.path().join(".mcp-trash/state.json")).unwrap();
+    fs::create_dir_all(temp.ledger_path()).unwrap();
     let result = tools
         .safe_patch(
             SafePatchArgs {
@@ -744,7 +801,7 @@ async fn failed_ledger_commit_compensates_every_written_file() {
         fs::read_to_string(temp.path().join("b.rs")).unwrap(),
         "b-old\n"
     );
-    assert!(temp.path().join(".mcp-trash/state.json").is_dir());
+    assert!(temp.ledger_path().is_dir());
 }
 
 #[tokio::test]
@@ -816,14 +873,7 @@ async fn concurrent_patches_are_serialized_and_only_one_can_match_the_original()
         1,
         "{first}\n{second}"
     );
-    assert_eq!(
-        WorkspaceLedger::load(temp.path())
-            .unwrap()
-            .data()
-            .recent_edits
-            .len(),
-        1
-    );
+    assert_eq!(temp.load_ledger().data().recent_edits.len(), 1);
 }
 
 #[tokio::test]
@@ -861,8 +911,7 @@ async fn scoped_exec_rejects_unknown_commands_injection_and_updates_real_cargo_c
         .await;
     assert!(result.contains("status: Pass"), "{result}");
     assert_eq!(
-        WorkspaceLedger::load(temp.path())
-            .unwrap()
+        temp.load_ledger()
             .data()
             .last_check
             .as_ref()
@@ -929,7 +978,17 @@ async fn nested_git_workspace_does_not_leak_sibling_status() {
     fs::create_dir(&root).unwrap();
     let config = repo.path().join("allowlist.toml");
     fs::write(&config, include_str!("../allowlist.toml")).unwrap();
-    let tools = AgentTools::new(&root, config).unwrap();
+    let paths = AppPaths::from_base(&repo.path().join("xdg"));
+    let tools = AgentTools::new_with_paths(
+        &root,
+        config,
+        false,
+        paths.protected_dirs(),
+        Vec::new(),
+        false,
+        &paths,
+    )
+    .unwrap();
     let result = tools
         .workspace_snapshot(WorkspaceSnapshotArgs::default())
         .await;
@@ -1104,8 +1163,8 @@ async fn safe_patch_creates_nested_and_empty_files_with_verify_and_rollback() {
         .unwrap()
         .trim_start_matches("[SNAPSHOT] ");
     let manifest = fs::read_to_string(
-        temp.path()
-            .join(format!(".mcp-trash/{snapshot_id}/manifest.json")),
+        temp.snapshots_dir()
+            .join(format!("{snapshot_id}/manifest.json")),
     )
     .unwrap();
     assert!(manifest.contains("\"existed\": false"), "{manifest}");
@@ -1216,9 +1275,10 @@ async fn safe_patch_create_rejects_existing_invalid_and_protected_paths() {
     let secret = temp._temp.path().join("secret.key");
     fs::write(&secret, "top-secret").unwrap();
     let secret_str = secret.display().to_string();
+    let protected_state = temp.paths.state_dir.join("new_file").display().to_string();
     for bad_path in [
         ".git/new_file",
-        ".mcp-trash/new_file",
+        &protected_state,
         "target/new_file",
         "node_modules/new_file",
         "../outside_new.rs",
@@ -1245,7 +1305,7 @@ async fn failed_ledger_commit_compensates_created_and_modified_files() {
     let (temp, tools) = workspace();
     fs::write(temp.path().join("a.rs"), "a-old\n").unwrap();
     // Deliberately make atomic state-file persist fail AFTER both file writes.
-    fs::create_dir_all(temp.path().join(".mcp-trash/state.json")).unwrap();
+    fs::create_dir_all(temp.ledger_path()).unwrap();
     let result = tools
         .safe_patch(
             SafePatchArgs {

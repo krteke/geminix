@@ -32,7 +32,6 @@ pub(crate) async fn summarize_task(
         base.filter(|s| (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()));
     let paths = [
         ":(literal).".into(),
-        ":(exclude,glob)**/.mcp-trash/**".into(),
         ":(exclude,glob)**/target/**".into(),
         ":(exclude,glob)**/node_modules/**".into(),
     ];
@@ -105,7 +104,6 @@ pub(super) async fn summarize(
                 .components()
                 .all(|part| matches!(part, std::path::Component::Normal(_)))
                 || path.starts_with(".git")
-                || path.starts_with(".mcp-trash")
                 || crate::sandbox::is_sensitive_filename(path)
                 || sandbox.is_protected(&root.join(path))
             {

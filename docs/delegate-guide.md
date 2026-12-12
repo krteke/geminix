@@ -8,9 +8,7 @@ Geminix 提供 **本地任务总线 + 纯 Rust CDP 闭环委派 + 服务端验�
 
 ```bash
 # Linux
-google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.geminix-chrome-profile"
-# macOS（可选）
-open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.geminix-chrome-profile"
+google-chrome --remote-debugging-port=9222 --user-data-dir="${XDG_CACHE_HOME:-$HOME/.cache}/geminix/chrome-profile"
 ```
 
 > **Chrome 136+ 与安全提示**：自 Chrome 136 起，默认用户配置目录会静默忽略 `--remote-debugging-port`，因此必须配合独立 `--user-data-dir=<path>`，首次需在该独立 profile 中登录一次 Gemini。`--remote-debugging-port=9222` 默认仅绑定本机回环 `127.0.0.1`。Geminix 的 CDP 客户端严格拒绝任何非 `127.0.0.1`/`localhost` 地址，绝不外发公网请求，也不会绕过 Google 登录、人机校验或 Allow/Deny 确认卡片。
@@ -138,7 +136,7 @@ geminix delegate --task-file .geminix/task.md --mention geminix --ui-mode task -
 
 ### 2.2 `probe-cdp` 与委派报告新增字段
 
-`geminix task probe-cdp` 的 `probe` 对象、`delegate` 最终 JSON/Markdown 报告以及 `.mcp-trash/delegate-session.json` 均包含当前观测到的 `ui_mode` 与 `web_model`（不存在时在报告中自动省略）：
+`geminix task probe-cdp` 的 `probe` 对象、`delegate` 最终 JSON/Markdown 报告以及 `$XDG_STATE_HOME/geminix/workspaces/<hash>/delegate-session.json` 均包含当前观测到的 `ui_mode` 与 `web_model`（不存在时在报告中自动省略）：
 
 ```json
 // geminix task probe-cdp --cdp-port 9222（节选）
@@ -170,13 +168,13 @@ geminix delegate --task-file .geminix/task.md --mention geminix --ui-mode task -
 ### 2.3 本机热切工作区与显式 `--unrestricted-fs` 自由模式
 
 - **本机热切工作区（默认安全模式可用）**：通过 `POST /local/workspace`、`geminix workspace set <PATH>` 或 `geminix delegate --workspace <DIR>`（以及派单脚本 `--auto-switch-workspace`），可在**无活跃任务且无飞行中写入**时原子切换网关 `--root`（忙碌返回 `409 Conflict`，安全模式下目标目录包含 `allowlist.toml` / `secret.key` 返回 `400`；接口受 `local_only` 中间件保护，经公网隧道访问一律 `403`）。
-- **显式 `--unrestricted-fs` 自由模式（Safe-by-Default）**：默认关闭；仅当启动时显式传入 `--unrestricted-fs` 或在 `allowlist.toml` 中设置 `allow_unrestricted_fs = true` 时启用。开启后允许工具使用绝对路径与 `..` 跨目录/跨盘读写，并支持省略 `--root`（默认当前目录）；但 **`allowlist.toml`、`secret.key`、`.git`、`.mcp-trash` 与 NTFS ADS (`:`) 仍强制受保护并拒绝访问**。
+- **显式 `--unrestricted-fs` 自由模式（Safe-by-Default）**：默认关闭；仅当启动时显式传入 `--unrestricted-fs` 或在 `allowlist.toml` 中设置 `allow_unrestricted_fs = true` 时启用。开启后允许工具使用绝对路径与 `..` 跨目录/跨盘读写，并支持省略 `--root`（默认当前目录）；但 **XDG 控制与状态目录（`config_dir` / `data_dir` / `state_dir` / `runtime_dir`、`allowlist.toml`、`secret.key`）、`.git` 与 `:` 仍强制受保护并拒绝访问**。
 
 ### 2.4 核心特性速览
 
 - **任务书模板（`--template recon|build|test|review`）**：由服务端在 `get_pending_task` 中自动注入标准化工具约束与汇报规范。
 - **服务端验收门（`--acceptance` / `--acceptance-note` / `--acceptance-cwd` / `--acceptance-timeout-sec` / `--max-acceptance-retries`）**：`report_task_done` 触发服务端真实执行命令（支持 `preset:<name>`），失败则自动打回 Web 端修错直至通过或耗尽重试上限。
-- **两层汇报（`--max-stdout-bytes` 默认 `3072` + `--report-path`）**：stdout 严格控制在 `<= 3 KB` 内，完整报告自动落盘至 `.mcp-trash/reports/<task_id>.json` 按需读取。
+- **两层汇报（`--max-stdout-bytes` 默认 `3072` + `--report-path`）**：stdout 严格控制在 `<= 3 KB` 内，完整报告自动落盘至 `$XDG_STATE_HOME/geminix/workspaces/<hash>/reports/<task_id>.json` 按需读取。
 - **第二会话交叉审查（`--cross-review` / `--review-model` / `--review-timeout-sec` / `--fail-on-review-blocker`）**：任务完成后另开独立只读会话审查 `git diff`，不污染主任务会话；若发现 `BLOCKER` 或 `CHANGES_REQUESTED` 且开启 `--fail-on-review-blocker`，返回退出码 `14`。
 - **批量队列（`geminix delegate-batch --batch-file`）**：顺序执行 JSON 清单中的多个独立子任务，支持 `--stop-on-error` 与优先级退出码聚合（单个任务项支持 `"attach": [...]` 与 `"attach_any": true/false`）。
 
@@ -270,6 +268,6 @@ geminix wait <task_id> --timeout 600 --format json
 
 隔离 checkout 在系统缓存目录中从 `HEAD` 或 `--base-ref` 建立。原工作区的未提交改动不会进入 checkout。网关同一时刻持有一个租约，隔离期间外部工作区切换返回 `409 workspace_conflict`。`--share-cargo-target` 可复用原仓库的 Cargo 构建目录。
 
-成功改动提交到 `geminix/<task_id>`，报告包含 `commit_sha`、`diff_stat` 和 `merge_command`。可用 `--export-patch-only` 导出文本补丁，含脱敏标记的补丁仅供检查。失败改动保存在网关的 `.runtime/<port>/reports/<task_id>.failed.patch`，避免在原仓库生成未跟踪文件。完整报告和冷却状态同样位于网关的 `.runtime/<port>/`。
+成功改动提交到 `geminix/<task_id>`，报告包含 `commit_sha`、`diff_stat` 和 `merge_command`。可用 `--export-patch-only` 导出文本补丁，含脱敏标记的补丁仅供检查。失败改动保存在网关的 `$XDG_STATE_HOME/geminix/ports/<port>/reports/<task_id>.failed.patch`，避免在原仓库生成未跟踪文件。完整报告和冷却状态同样位于 `$XDG_STATE_HOME/geminix/ports/<port>/`。
 
 `--detach` 输出任务 ID 和后台 worker PID。`wait` 仅读取回环长轮询和已持久化的报告，可反复运行。`wait` 超时会返回退出码 `5`，后台任务仍可继续。登录、CAPTCHA 和审批卡返回 `4`。模型限流返回 `15` 与 `retry_after_sec`，下次派单会跳过冷却中的 `--web-model` 候选项。

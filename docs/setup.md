@@ -17,10 +17,14 @@ Download the matching archive from [GitHub Releases](https://github.com/krteke/g
 
 | Platform | Archive | How to start |
 |---|---|---|
-| Linux (x86_64) | `geminix-<version>-linux-x86_64.tar.gz` | `./geminix --root <project> --allowlist ./allowlist.toml --key-file ./secret.key` |
-| macOS (Apple Silicon) | `geminix-<version>-macos-aarch64.tar.gz` | `./geminix --root <project> --allowlist ./allowlist.toml --key-file ./secret.key` |
+| Linux (x86_64) | `geminix-<version>-linux-x86_64.tar.gz` | `./geminix --root <project>` |
 
-Portable & key-file note: manual CLI (`--key-file ./secret.key`, or omitted to default to `secret.key` next to the binary) **auto-generates** a 256-bit key file on first run (`0600` permissions).
+XDG directory defaults on Linux (all overridable via `--allowlist`, `--key-file`, `--state-dir`, `--cache-dir`, `--runtime-dir` or `GEMINIX_*_DIR`):
+- **Config** (`$XDG_CONFIG_HOME/geminix/`, default `~/.config/geminix/`): `allowlist.toml` (auto-initialized from the safe read-only default template on first run if omitted).
+- **Data** (`$XDG_DATA_HOME/geminix/`, default `~/.local/share/geminix/`): `secret.key` (`0600` permissions, auto-generated on first run).
+- **State** (`$XDG_STATE_HOME/geminix/`, default `~/.local/state/geminix/`): per-port runtime bus & reports (`ports/<port>/`) and per-workspace ledger, snapshots, sessions & reports (`workspaces/<hash>/` — no files are written inside target repos).
+- **Cache** (`$XDG_CACHE_HOME/geminix/`, default `~/.cache/geminix/`): isolated git worktrees (`worktrees/`) and Chrome CDP profile (`chrome-profile/`).
+- **Runtime** (`$XDG_RUNTIME_DIR/geminix/`, fallback `state_dir/run/`): `empty-hooks/`, tunnel metadata (`processes.json`, `0700`).
 
 **Two tunnel paths**:
 - **30-second tryout (no signup)**: install `cloudflared` for instant Quick Tunnels (note: the URL changes on each restart).
@@ -42,22 +46,20 @@ Produces `target/release/geminix` (Linux/macOS).
 |---|---|---|
 | `examples/` | **Opt-in delegation & allowlist templates** — copied/adapted for host agents (Claude Code / Cursor / Antigravity) | `delegation-rule*.md`, `allowlist.*.toml` (see [examples/README.md](../examples/README.md)) |
 
-Runtime artifacts (`.runtime/secret.key`, `.runtime/current-mcp-url.txt`, logs, PIDs) are stored under `.runtime/` (gitignored).
-
 ```bash
-./target/release/geminix --root /path/to/your/project --allowlist ./allowlist.toml --key-file ./secret.key --host 127.0.0.1 --port 3006
-./target/release/geminix --root /path/to/your/project --allowlist ./allowlist.toml --key-file ./secret.key --enable-delegate  # Subagent delegation (10 tools)
-./target/release/geminix --unrestricted-fs --root /path/to/projects --allowlist ./allowlist.toml                              # Optional cross-directory browsing/editing without delegation
+./target/release/geminix --root /path/to/your/project --host 127.0.0.1 --port 3006
+./target/release/geminix --root /path/to/your/project --enable-delegate                                                       # Subagent delegation (10 tools)
+./target/release/geminix --unrestricted-fs --root /path/to/projects                                                           # Optional cross-directory browsing/editing without delegation
 ./target/release/geminix install-rule --agent antigravity --mention <AppName>                                                 # Install host-agent delegation rule (antigravity | claude | cursor)
 ./target/release/geminix doctor --port 3006 --cdp-port 9222                                                                   # One-command health check (add --skip-cdp for Mode 1 only)
 ```
 
-Keep `--allowlist` outside `--root` (startup fails closed otherwise). If `./secret.key` does not exist yet, `geminix` auto-creates it on first run with `0600` permissions (omit `--key-file` to default to `secret.key` alongside the binary). In a second terminal, run `ngrok http 127.0.0.1:3006` (recommended) or `cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate`, then combine `https://<your-domain>` with the 43-char key in `./secret.key`: `https://<your-domain>/mcp/<43-char-key>`.
+Keep any custom `--allowlist` outside `--root` (the default `~/.config/geminix/allowlist.toml` is already outside every project). If the key file does not exist yet, `geminix` auto-creates `~/.local/share/geminix/secret.key` on first run with `0600` permissions. In a second terminal, run `ngrok http 127.0.0.1:3006` (recommended) or `cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate`, then combine `https://<your-domain>` with the 43-char key in `secret.key`: `https://<your-domain>/mcp/<43-char-key>`.
 
 To launch Chrome 136+ with CDP 9222 and a dedicated profile:
 
 ```bash
-google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.geminix-chrome-profile"
+google-chrome --remote-debugging-port=9222 --user-data-dir="${XDG_CACHE_HOME:-$HOME/.cache}/geminix/chrome-profile"
 # use google-chrome-stable, chromium, or chromium-browser if google-chrome is unavailable
 ```
 
@@ -78,7 +80,7 @@ For host-agent subagent wiring (Chrome 136 CDP, `examples/delegation-rule*.md`, 
 ## Troubleshooting
 
 - **Cloudflare Quick Tunnel rate limits & conflicts**: free Quick Tunnels issue a new `*.trycloudflare.com` hostname on every restart and may hit `HTTP 429` when restarted rapidly. Prefer **ngrok's free static domain** or a **Cloudflare Named Tunnel** (`https://mcp.yourdomain.com/mcp/<key>`). Quick Tunnel also fails if `~/.cloudflared/config.yml` or `config.yaml` exists; abort without editing your config in that case.
-- **Target repo `.gitignore`**: add `.mcp-trash/` to your target workspace's `.gitignore` so snapshots and `state.json` stay local.
+- **Target repo `.gitignore`**: no longer needs a `.mcp-trash/` ignore entry — all Geminix snapshots, ledger state, sessions, and reports live under `$XDG_STATE_HOME/geminix/`.
 - **Frequent Allow / Deny popups in Gemini Web**: see the [Allow / Deny popup FAQ in delegate-guide.md](delegate-guide.md#6-faq为什么-gemini-网页端会一直弹-allow--deny-授权窗口如何减少弹窗) for why Google Developer Mode prompts on writes and how to minimize popups compliantly.
 
 ## Testing & Verification

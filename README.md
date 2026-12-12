@@ -33,15 +33,15 @@ Google also requires a **public HTTPS Streamable HTTP** endpoint (MCP `2025-03-2
 Download the archive for your platform from [GitHub Releases](https://github.com/krteke/geminix/releases/latest), extract it, and run:
 
 ```bash
-# Linux — auto-creates ./secret.key (0600) on first run
-./geminix --root /path/to/your/project --allowlist ./allowlist.toml --key-file ./secret.key
+# Linux — auto-creates ~/.config/geminix/allowlist.toml and ~/.local/share/geminix/secret.key (0600) on first run
+./geminix --root /path/to/your/project
 ```
 
 For building from source (`Rust 1.96+`) and tunnel setup, see [docs/setup.md](docs/setup.md).
 
 ## Quick Start
 
-1. **Expose the gateway over HTTPS**: start `geminix` (port `3006`) and run `ngrok http 127.0.0.1:3006` (or `cloudflared tunnel --url http://127.0.0.1:3006`), then combine your domain with the auto-generated 43-char key in `./secret.key`: `https://<your-domain>/mcp/<key>`.
+1. **Expose the gateway over HTTPS**: start `geminix` (port `3006`) and run `ngrok http 127.0.0.1:3006` (or `cloudflared tunnel --url http://127.0.0.1:3006`), then combine your domain with the auto-generated 43-char key in `~/.local/share/geminix/secret.key` (or custom `--key-file`): `https://<your-domain>/mcp/<key>`.
 2. **Open Developer Mode in Gemini Web**: switch your Google account language to English (US), open [gemini.google.com](https://gemini.google.com), and click `</> Developer Mode` in the sidebar under **Preferences**.
 3. **Register the Custom MCP App**: paste your full `https://.../mcp/<key>` URL, select `Streamable HTTP`, and save — confirm **8 tools** appear by default (`9` with `--enable-shell-exec`, `10` with `--enable-delegate`, up to `12` with `--enable-read-image`).
 4. **Run your first local Coding Agent task**: open a new Gemini Web chat, mention `@<Your App Name>` once (not needed on follow-up turns in the same chat), and ask Gemini to inspect your repo with `workspace_snapshot` or `code_outline`. Mutating tools trigger Gemini's native **Allow / Deny** card.
@@ -70,7 +70,7 @@ Chat with Gemini Web about your local repo over official Streamable HTTP MCP wit
 
 This mode adds `get_pending_task`, `report_task_done`, and loopback Chrome CDP for single-command delegation from Claude Code, Cursor, or Antigravity. `geminix delegate --attach <FILE>` sends local images, PDFs, or documents directly to Gemini Web. Tool calls use official MCP, and the host receives a JSON report of up to 3 KiB while spending `0` tokens waiting. The signed-in browser handles credentials. Sign-in blocks, CAPTCHA, and Allow/Deny timeouts return `needs_human` (exit code `4`). Run `geminix doctor` to check the gateway, delegation, Chrome CDP, and Gemini Web readiness. See [docs/delegate-guide.md](docs/delegate-guide.md).
 
-- **Worktree isolation** in v0.6.0 uses `--isolate` to create a clean `git worktree` outside the repository from `HEAD` or `--base-ref`. Use `--export-patch-only` to export a patch or `--share-cargo-target` to reuse the original Cargo build directory. When the task commits changes, the report includes `isolation_branch`, `commit_sha`, and a `git cherry-pick` command. Failed-task patches are saved under `.runtime/<port>/reports/`.
+- **Worktree isolation** in v0.6.0 uses `--isolate` to create a clean `git worktree` under `$XDG_CACHE_HOME/geminix/worktrees/` from `HEAD` or `--base-ref`. Use `--export-patch-only` to export a patch or `--share-cargo-target` to reuse the original Cargo build directory. When the task commits changes, the report includes `isolation_branch`, `commit_sha`, and a `git cherry-pick` command. Failed-task patches are saved under `$XDG_STATE_HOME/geminix/ports/<port>/reports/`.
 - **Detached execution** with `--detach` returns a task ID and worker PID. `geminix wait <task_id>` reads the report over loopback with `0` host tokens spent waiting. The gateway recovers orphaned leases after a crash.
 - **Per-task write fences** from `--allow-write` and `--forbid-write` further constrain `safe_patch` alongside the gateway's write fences.
 - **Global model cooldowns** persist across workspaces. A rate-limited dispatch returns `rate_limited` (exit code `15`) with `retry_after_sec`.

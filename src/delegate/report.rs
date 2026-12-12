@@ -428,10 +428,20 @@ fn format_acceptance_summary(history: &[AcceptanceAttempt]) -> Vec<String> {
 }
 
 fn default_report_path(workspace_root: &Path, task_id: &str) -> PathBuf {
-    workspace_root
-        .join(".mcp-trash")
-        .join("reports")
-        .join(format!("{task_id}.json"))
+    let canonical_root = fs::canonicalize(workspace_root)
+        .or_else(|_| std::path::absolute(workspace_root))
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    crate::paths::AppPaths::resolve()
+        .map(|paths| {
+            paths
+                .workspace_reports_dir(&canonical_root)
+                .join(format!("{task_id}.json"))
+        })
+        .unwrap_or_else(|_| {
+            std::env::temp_dir()
+                .join("geminix-reports")
+                .join(format!("{task_id}.json"))
+        })
 }
 
 fn persist_with_recovery(

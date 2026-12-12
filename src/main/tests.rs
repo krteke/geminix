@@ -138,6 +138,13 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         no_redact: false,
         redaction_key: None,
         runtime: None,
+        paths: AppPaths {
+            config_dir: dir.path().join("cfg"),
+            data_dir: dir.path().join("data"),
+            state_dir: dir.path().join("state"),
+            cache_dir: dir.path().join("cache"),
+            runtime_dir: dir.path().join("run"),
+        },
     });
     let server = McpServer::from_shared(shared, guard, ToolOptions::default());
 
@@ -336,6 +343,13 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
         no_redact: false,
         redaction_key: None,
         runtime: None,
+        paths: AppPaths {
+            config_dir: dir.path().join("cfg"),
+            data_dir: dir.path().join("data"),
+            state_dir: dir.path().join("state"),
+            cache_dir: dir.path().join("cache"),
+            runtime_dir: dir.path().join("run"),
+        },
     };
 
     manager.switch_root(&root2).await.unwrap();

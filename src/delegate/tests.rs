@@ -2,8 +2,8 @@ use serde_json::Value;
 use tempfile::tempdir;
 
 use super::session::{
-    DelegateSession, is_fresh_gemini_app_url, load_session, maybe_update_session_chat_url,
-    save_session,
+    DelegateSession, is_fresh_gemini_app_url, load_session_at, maybe_update_session_chat_url_at,
+    save_session_at,
 };
 use super::*;
 use crate::task_bus::TaskStatus;
@@ -63,13 +63,14 @@ fn session_chat_url_updates_only_for_specific_urls_without_regression() {
         web_model: Some("Hydrogen".into()),
         updated_at: "t0".into(),
     };
-    save_session(dir.path(), &session).unwrap();
+    let session_file = dir.path().join("delegate-session.json");
+    save_session_at(&session_file, &session).unwrap();
     let mut last_saved = String::new();
 
     // Bare /app never overwrites.
-    maybe_update_session_chat_url(
+    maybe_update_session_chat_url_at(
         true,
-        Some(dir.path()),
+        Some(&session_file),
         &mut session,
         &mut last_saved,
         "https://gemini.google.com/app?hl=en",
@@ -79,39 +80,39 @@ fn session_chat_url_updates_only_for_specific_urls_without_regression() {
 
     // Redirect to specific /app/<id> updates disk and memory.
     let specific = "https://gemini.google.com/app/9f3eb000901ad530";
-    maybe_update_session_chat_url(
+    maybe_update_session_chat_url_at(
         true,
-        Some(dir.path()),
+        Some(&session_file),
         &mut session,
         &mut last_saved,
         specific,
     );
     assert_eq!(session.chat_url, specific);
     assert_eq!(last_saved, specific);
-    let reloaded = load_session(dir.path()).unwrap();
+    let reloaded = load_session_at(&session_file).unwrap();
     assert_eq!(reloaded.chat_url, specific);
 
     // Subsequent bare /app never regresses saved specific URL.
-    maybe_update_session_chat_url(
+    maybe_update_session_chat_url_at(
         true,
-        Some(dir.path()),
+        Some(&session_file),
         &mut session,
         &mut last_saved,
         "https://gemini.google.com/app",
     );
     assert_eq!(session.chat_url, specific);
-    assert_eq!(load_session(dir.path()).unwrap().chat_url, specific);
+    assert_eq!(load_session_at(&session_file).unwrap().chat_url, specific);
 
     // persist_session = false updates in-memory only, never overwrites disk.
     let other = "https://gemini.google.com/app/1111111111111111";
-    maybe_update_session_chat_url(
+    maybe_update_session_chat_url_at(
         false,
-        Some(dir.path()),
+        Some(&session_file),
         &mut session,
         &mut last_saved,
         other,
     );
-    assert_eq!(load_session(dir.path()).unwrap().chat_url, specific);
+    assert_eq!(load_session_at(&session_file).unwrap().chat_url, specific);
 }
 
 #[test]

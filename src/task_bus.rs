@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -7,17 +7,16 @@ use std::time::Duration;
 use chrono::{SecondsFormat, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use tempfile::NamedTempFile;
 use thiserror::Error;
 use tokio::sync::watch;
 
 use crate::guard::truncate_utf8;
+use crate::paths::AppPaths;
 use crate::redact::{Redactor, TextKind};
 use crate::runtime_state::ManagedTaskRequest;
 use crate::sandbox::{SandboxError, SandboxPath};
 use crate::write_fence::WriteFence;
 
-const TASKS_PATH: &str = ".mcp-trash/tasks.json";
 const MAX_TASK_HISTORY: usize = 20;
 const MAX_RECENT_TOOLS: usize = 16;
 const MAX_REPORT_SUMMARY_BYTES: usize = 8 * 1024;
@@ -362,27 +361,40 @@ struct BusState {
 
 pub struct TaskBus {
     sandbox: SandboxPath,
+    storage_path: PathBuf,
     state: Mutex<BusState>,
     notify_tx: watch::Sender<u64>,
     redactor: RwLock<Arc<Redactor>>,
-    global_storage: Option<PathBuf>,
 }
 
 impl TaskBus {
     pub fn load(root: impl AsRef<Path>) -> Result<Self, TaskBusError> {
         let sandbox = SandboxPath::new(root)?;
-        let path = storage_path(&sandbox)?;
-        let mut data = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice::<TaskStoreData>(&bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => TaskStoreData::default(),
-            Err(error) => return Err(error.into()),
-        };
+        let storage_path = AppPaths::resolve()?.workspace_tasks_path(sandbox.root());
+        Self::load_with_sandbox(sandbox, storage_path)
+    }
+
+    pub fn load_at(
+        root: impl AsRef<Path>,
+        storage_path: impl Into<PathBuf>,
+    ) -> Result<Self, TaskBusError> {
+        let sandbox = SandboxPath::new(root)?;
+        Self::load_with_sandbox(sandbox, storage_path.into())
+    }
+
+    fn load_with_sandbox(
+        sandbox: SandboxPath,
+        storage_path: PathBuf,
+    ) -> Result<Self, TaskBusError> {
+        validate_storage_path(&storage_path)?;
+        let mut data = read_store(&storage_path)?.unwrap_or_default();
         let excess = data.tasks.len().saturating_sub(MAX_TASK_HISTORY);
         data.tasks.drain(..excess);
         let initial_seq = data.tasks.iter().map(|task| task.seq).max().unwrap_or(0);
         let (notify_tx, _) = watch::channel(initial_seq);
         Ok(Self {
             sandbox,
+            storage_path,
             state: Mutex::new(BusState {
                 data,
                 heartbeat: McpHeartbeat::default(),
@@ -390,19 +402,23 @@ impl TaskBus {
             }),
             notify_tx,
             redactor: RwLock::new(Arc::new(Redactor::default())),
-            global_storage: None,
         })
+    }
+
+    pub fn storage_path(&self) -> &Path {
+        &self.storage_path
     }
 
     /// Opens the gateway store, using pre-upgrade workspace history on first use.
     pub fn with_global_storage(mut self, path: PathBuf) -> Result<Self, TaskBusError> {
+        validate_storage_path(&path)?;
         if let Some(data) = read_store(&path)? {
             let guard = self.state.get_mut().expect("task bus mutex poisoned");
             guard.data = data;
             guard.seq = guard.data.tasks.iter().map(|t| t.seq).max().unwrap_or(0);
             self.notify_tx.send_replace(guard.seq);
         }
-        self.global_storage = Some(path);
+        self.storage_path = path;
         Ok(self)
     }
 
@@ -482,12 +498,7 @@ impl TaskBus {
         for task in &mut safe.tasks {
             Self::redact_task(&redactor, task);
         }
-        if let Some(path) = &self.global_storage {
-            crate::runtime_state::write_json(path, &safe)?;
-            Ok(())
-        } else {
-            persist_store(&self.sandbox, &safe)
-        }
+        persist_store(&self.storage_path, &safe)
     }
 
     pub fn submit_task(&self, req: SubmitTaskRequest) -> Result<TaskRecord, TaskBusError> {
@@ -1154,16 +1165,23 @@ fn task_write_fence(allowed: &[String], forbidden: &[String]) -> Result<WriteFen
         .map_err(|error| TaskBusError::InvalidInput(error.to_string()))
 }
 
-fn storage_path(sandbox: &SandboxPath) -> Result<PathBuf, TaskBusError> {
-    for path in [
-        sandbox.root().join(".mcp-trash"),
-        sandbox.root().join(TASKS_PATH),
-    ] {
-        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
-            return Err(TaskBusError::UnsafeStorage(path));
+fn validate_storage_path(path: &Path) -> Result<(), TaskBusError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_dir() => {}
+            Ok(_) => return Err(TaskBusError::UnsafeStorage(parent.to_path_buf())),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
         }
     }
-    Ok(sandbox.resolve_for_write(TASKS_PATH)?)
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(()),
+        Ok(_) => Err(TaskBusError::UnsafeStorage(path.to_path_buf())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn read_store(path: &Path) -> Result<Option<TaskStoreData>, TaskBusError> {
@@ -1177,18 +1195,15 @@ fn read_store(path: &Path) -> Result<Option<TaskStoreData>, TaskBusError> {
     }
 }
 
-fn persist_store(sandbox: &SandboxPath, data: &TaskStoreData) -> Result<(), TaskBusError> {
-    let path = storage_path(sandbox)?;
-    let parent = path.parent().expect("tasks path has a parent");
+fn persist_store(path: &Path, data: &TaskStoreData) -> Result<(), TaskBusError> {
+    validate_storage_path(path)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| TaskBusError::UnsafeStorage(path.to_path_buf()))?;
     fs::create_dir_all(parent)?;
-    let path = storage_path(sandbox)?;
-    let mut temporary = NamedTempFile::new_in(path.parent().expect("tasks parent"))?;
-    temporary.write_all(&serde_json::to_vec_pretty(data)?)?;
-    temporary.as_file().sync_all()?;
-    if storage_path(sandbox)? != path {
-        return Err(TaskBusError::UnsafeStorage(path));
-    }
-    temporary.persist(&path).map_err(|error| error.error)?;
+    validate_storage_path(path)?;
+    crate::runtime_state::write_json(path, data)?;
     Ok(())
 }
 
@@ -1248,10 +1263,14 @@ mod tests {
     #[test]
     fn read_only_result_nonce_is_unique_and_survives_claim_and_reload() {
         let temp = tempdir().unwrap();
-        let bus = TaskBus::load(temp.path()).unwrap();
+        let state = tempdir().unwrap();
+        let store = state.path().join("tasks.json");
+        let bus = TaskBus::load_at(temp.path(), &store).unwrap();
+        assert_eq!(bus.storage_path(), store.as_path());
         let mut recon = sample_req("Recon", false);
         recon.template = Some(TaskTemplate::Recon);
         let first = bus.submit_task(recon).unwrap();
+        assert!(!temp.path().join(".mcp-trash").exists());
         let nonce = first.nonce.as_deref().unwrap();
         assert_eq!(nonce.len(), 16);
         assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
@@ -1260,7 +1279,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(claimed.nonce, first.nonce);
-        let reloaded = TaskBus::load(temp.path()).unwrap();
+        let reloaded = TaskBus::load_at(temp.path(), &store).unwrap();
         let reclaimed = reloaded
             .claim_pending_task(Some(&first.task_id))
             .unwrap()
@@ -1281,7 +1300,8 @@ mod tests {
     #[test]
     fn readonly_templates_block_mutation_until_terminal() {
         let temp = tempdir().unwrap();
-        let bus = TaskBus::load(temp.path()).unwrap();
+        let state = tempdir().unwrap();
+        let bus = TaskBus::load_at(temp.path(), state.path().join("tasks.json")).unwrap();
         for template in [TaskTemplate::Recon, TaskTemplate::Review] {
             let mut request = sample_req("Read-only task", false);
             request.template = Some(template);
@@ -1317,7 +1337,8 @@ mod tests {
     #[test]
     fn readonly_templates_reject_write_fence_configuration() {
         let temp = tempdir().unwrap();
-        let bus = TaskBus::load(temp.path()).unwrap();
+        let state = tempdir().unwrap();
+        let bus = TaskBus::load_at(temp.path(), state.path().join("tasks.json")).unwrap();
         for template in [TaskTemplate::Recon, TaskTemplate::Review] {
             let mut allowed = sample_req("Read-only task", false);
             allowed.template = Some(template);
@@ -1346,7 +1367,8 @@ mod tests {
     #[test]
     fn detected_approval_card_overrides_a_concurrent_completion() {
         let temp = tempdir().unwrap();
-        let bus = TaskBus::load(temp.path()).unwrap();
+        let state = tempdir().unwrap();
+        let bus = TaskBus::load_at(temp.path(), state.path().join("tasks.json")).unwrap();
         let id = bus.submit_task(sample_req("Build", false)).unwrap().task_id;
         for (request, expected) in [
             (r#"{"status":"completed"}"#, TaskStatus::Completed),
@@ -1368,7 +1390,8 @@ mod tests {
     #[tokio::test]
     async fn submit_claim_report_wakes_waiter_immediately() {
         let temp = tempdir().unwrap();
-        let bus = Arc::new(TaskBus::load(temp.path()).unwrap());
+        let state = tempdir().unwrap();
+        let bus = Arc::new(TaskBus::load_at(temp.path(), state.path().join("tasks.json")).unwrap());
         let created = bus
             .submit_task(sample_req("Implement feature", false))
             .unwrap();
@@ -1421,7 +1444,8 @@ mod tests {
     #[test]
     fn conflict_and_force_override_work() {
         let temp = tempdir().unwrap();
-        let bus = TaskBus::load(temp.path()).unwrap();
+        let state = tempdir().unwrap();
+        let bus = TaskBus::load_at(temp.path(), state.path().join("tasks.json")).unwrap();
         let first = bus.submit_task(sample_req("First", false)).unwrap();
         let err = bus.submit_task(sample_req("Second", false)).unwrap_err();
         assert!(matches!(err, TaskBusError::Conflict(id) if id == first.task_id));
@@ -1439,19 +1463,18 @@ mod tests {
     #[test]
     fn corrupt_tasks_json_fails_closed() {
         let temp = tempdir().unwrap();
-        fs::create_dir_all(temp.path().join(".mcp-trash")).unwrap();
-        fs::write(temp.path().join(TASKS_PATH), "{not-valid-json").unwrap();
-        assert!(TaskBus::load(temp.path()).is_err());
-        assert_eq!(
-            fs::read_to_string(temp.path().join(TASKS_PATH)).unwrap(),
-            "{not-valid-json"
-        );
+        let state = tempdir().unwrap();
+        let store = state.path().join("tasks.json");
+        fs::write(&store, "{not-valid-json").unwrap();
+        assert!(TaskBus::load_at(temp.path(), &store).is_err());
+        assert_eq!(fs::read_to_string(&store).unwrap(), "{not-valid-json");
     }
 
     #[test]
     fn heartbeat_tracks_inflight_and_promotes_claimed_to_running() {
         let temp = tempdir().unwrap();
-        let bus = TaskBus::load(temp.path()).unwrap();
+        let state = tempdir().unwrap();
+        let bus = TaskBus::load_at(temp.path(), state.path().join("tasks.json")).unwrap();
         let task = bus.submit_task(sample_req("Analyze", false)).unwrap();
         bus.claim_pending_task(None).unwrap();
         bus.on_tool_start("code_search");
@@ -1469,7 +1492,8 @@ mod tests {
     #[test]
     fn legacy_tasks_json_deserializes_with_serde_defaults() {
         let temp = tempdir().unwrap();
-        fs::create_dir_all(temp.path().join(".mcp-trash")).unwrap();
+        let state = tempdir().unwrap();
+        let store = state.path().join("tasks.json");
         let legacy = serde_json::json!({
             "tasks": [{
                 "task_id": "task_legacy_1",
@@ -1497,12 +1521,8 @@ mod tests {
                 "seq": 1
             }]
         });
-        fs::write(
-            temp.path().join(TASKS_PATH),
-            serde_json::to_string_pretty(&legacy).unwrap(),
-        )
-        .unwrap();
-        let bus = TaskBus::load(temp.path()).unwrap();
+        fs::write(&store, serde_json::to_string_pretty(&legacy).unwrap()).unwrap();
+        let bus = TaskBus::load_at(temp.path(), &store).unwrap();
         let snap = bus.get_task("task_legacy_1").unwrap();
         assert_eq!(
             snap.task.acceptance_timeout_sec,
@@ -1528,7 +1548,8 @@ mod tests {
         fs::create_dir_all(&sub).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
-        let sandbox_bus = TaskBus::load(&root).unwrap();
+        let store = temp.path().join("tasks.json");
+        let sandbox_bus = TaskBus::load_at(&root, &store).unwrap();
         let mut bad_rel = sample_req("bad cwd", false);
         bad_rel.acceptance_cwd = Some("../outside".into());
         assert!(matches!(
@@ -1547,10 +1568,36 @@ mod tests {
         good.acceptance_cwd = Some("sub".into());
         assert!(sandbox_bus.submit_task(good).is_ok());
 
-        let unrestricted_bus = TaskBus::load(&root).unwrap().with_unrestricted(true);
+        let unrestricted_bus = TaskBus::load_at(&root, &store)
+            .unwrap()
+            .with_unrestricted(true);
         let mut abs = sample_req("abs cwd", true);
         abs.acceptance_cwd = Some(outside.display().to_string());
         assert!(unrestricted_bus.submit_task(abs).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_task_storage_and_parent() {
+        let temp = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let real_file = state.path().join("real.json");
+        fs::write(&real_file, "{\"tasks\":[]}").unwrap();
+        let link_file = state.path().join("link-tasks.json");
+        std::os::unix::fs::symlink(&real_file, &link_file).unwrap();
+        assert!(matches!(
+            TaskBus::load_at(temp.path(), &link_file),
+            Err(TaskBusError::UnsafeStorage(_))
+        ));
+
+        let real_dir = state.path().join("real-dir");
+        fs::create_dir(&real_dir).unwrap();
+        let link_dir = state.path().join("link-dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        assert!(matches!(
+            TaskBus::load_at(temp.path(), link_dir.join("tasks.json")),
+            Err(TaskBusError::UnsafeStorage(_))
+        ));
     }
 
     #[test]

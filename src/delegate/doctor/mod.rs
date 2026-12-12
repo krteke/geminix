@@ -140,9 +140,8 @@ fn process_alive(id: u32) -> bool {
         || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-async fn read_runtime_tunnel(base: &Path) -> Option<TunnelProbe> {
-    let path = base.join(".runtime").join("processes.json");
-    if !tokio::fs::symlink_metadata(&path).await.ok()?.is_file() {
+async fn read_runtime_tunnel_file(path: &Path) -> Option<TunnelProbe> {
+    if !tokio::fs::symlink_metadata(path).await.ok()?.is_file() {
         return None;
     }
     let bytes = tokio::fs::read(path).await.ok()?;
@@ -180,6 +179,10 @@ async fn read_runtime_tunnel(base: &Path) -> Option<TunnelProbe> {
     })
 }
 
+async fn read_runtime_tunnel(base: &Path) -> Option<TunnelProbe> {
+    read_runtime_tunnel_file(&base.join(".runtime").join("processes.json")).await
+}
+
 async fn probe_local_tunnel(gateway_ok: bool) -> Option<TunnelProbe> {
     if let Some(tunnel) = probe_ngrok(4040).await {
         return Some(tunnel);
@@ -187,13 +190,15 @@ async fn probe_local_tunnel(gateway_ok: bool) -> Option<TunnelProbe> {
     if !gateway_ok {
         return None;
     }
-    if let Ok(cwd) = env::current_dir()
-        && let Some(tunnel) = read_runtime_tunnel(&cwd).await
+    if let Some(path) = crate::paths::AppPaths::resolve()
+        .ok()
+        .map(|p| p.runtime_processes_file())
+        && let Some(tunnel) = read_runtime_tunnel_file(&path).await
     {
         return Some(tunnel);
     }
-    let exe = env::current_exe().ok()?;
-    read_runtime_tunnel(exe.parent()?).await
+    let cwd = env::current_dir().ok()?;
+    read_runtime_tunnel(&cwd).await
 }
 
 pub async fn run_doctor(opts: DoctorOptions) -> i32 {

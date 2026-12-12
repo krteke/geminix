@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::exec::AllowlistExecutor;
 pub use crate::git_diff::GitDiffArgs;
 use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS};
+use crate::paths::AppPaths;
 use crate::redact::Redactor;
 use crate::sandbox::{ReadRoot, ReadRootSpec, SandboxPath};
 use crate::snapshot::SnapshotManager;
@@ -33,7 +34,7 @@ const MUTATION_RESPONSE_BYTES: usize = 32 * 1024;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const TRUNCATED: &str =
     "\n[output truncated at configured byte limit; narrow the requested range/subpath]";
-const EXCLUDED: &[&str] = &[".git", ".mcp-trash", "target", "node_modules"];
+const EXCLUDED: &[&str] = &[".git", "target", "node_modules"];
 type ToolError = Box<dyn std::error::Error + Send + Sync>;
 type ToolResult<T> = Result<T, ToolError>;
 
@@ -671,6 +672,7 @@ pub struct AgentTools {
     isolation_branch: Option<String>,
     cargo_target_dir: Option<PathBuf>,
     retired: std::sync::atomic::AtomicBool,
+    paths: AppPaths,
 }
 
 impl AgentTools {
@@ -702,6 +704,27 @@ impl AgentTools {
         cli_read_roots: Vec<ReadRootSpec>,
         allow_broad_read_root: bool,
     ) -> ToolResult<Self> {
+        let paths = AppPaths::resolve()?;
+        Self::new_with_paths(
+            root,
+            allowlist,
+            cli_unrestricted_fs,
+            protected_paths,
+            cli_read_roots,
+            allow_broad_read_root,
+            &paths,
+        )
+    }
+
+    pub fn new_with_paths(
+        root: impl AsRef<Path>,
+        allowlist: impl AsRef<Path>,
+        cli_unrestricted_fs: bool,
+        protected_paths: Vec<PathBuf>,
+        cli_read_roots: Vec<ReadRootSpec>,
+        allow_broad_read_root: bool,
+        paths: &AppPaths,
+    ) -> ToolResult<Self> {
         let root = root.as_ref();
         // Fail closed before the caller can expose any tool endpoint.
         let executor =
@@ -714,8 +737,11 @@ impl AgentTools {
             .with_allow_broad_read_root(allow_broad_read_root)
             .with_protected_paths(protected_paths.clone())
             .with_read_roots(combined_read_roots)?;
-        let snapshots = SnapshotManager::with_sandbox(sandbox.clone());
-        let ledger = WorkspaceLedger::load(root)?
+        let snapshots = SnapshotManager::with_sandbox_at(
+            sandbox.clone(),
+            paths.workspace_snapshots_dir(sandbox.root()),
+        );
+        let ledger = WorkspaceLedger::load_at(root, paths.workspace_ledger_path(sandbox.root()))?
             .with_unrestricted(unrestricted)
             .with_protected_paths(protected_paths);
         let allow_shell_exec = executor.allow_shell_exec();
@@ -724,6 +750,15 @@ impl AgentTools {
         let redactor = Arc::new(Redactor::new(executor.redaction_config(), Some(root))?);
         let fence = executor.write_fence();
         let ledger = ledger.with_redactor(redactor.clone());
+        let task_bus = if enable_delegate {
+            Some(Arc::new(
+                TaskBus::load_at(root, paths.workspace_tasks_path(sandbox.root()))?
+                    .with_unrestricted(unrestricted)
+                    .with_redactor(redactor.clone()),
+            ))
+        } else {
+            None
+        };
         Ok(Self {
             sandbox,
             snapshots,
@@ -734,20 +769,13 @@ impl AgentTools {
             allow_shell_exec,
             enable_delegate,
             allow_read_image,
-            task_bus: if enable_delegate {
-                Some(Arc::new(
-                    TaskBus::load(root)?
-                        .with_unrestricted(unrestricted)
-                        .with_redactor(redactor.clone()),
-                ))
-            } else {
-                None
-            },
+            task_bus,
             redactor,
             fence,
             isolation_branch: None,
             cargo_target_dir: None,
             retired: std::sync::atomic::AtomicBool::new(false),
+            paths: paths.clone(),
         })
     }
 
@@ -884,9 +912,12 @@ impl AgentTools {
         self.enable_delegate = enabled;
         if enabled && self.task_bus.is_none() {
             self.task_bus = Some(Arc::new(
-                TaskBus::load(self.sandbox.root())?
-                    .with_unrestricted(self.sandbox.is_unrestricted())
-                    .with_redactor(self.redactor.clone()),
+                TaskBus::load_at(
+                    self.sandbox.root(),
+                    self.paths.workspace_tasks_path(self.sandbox.root()),
+                )?
+                .with_unrestricted(self.sandbox.is_unrestricted())
+                .with_redactor(self.redactor.clone()),
             ));
         } else if !enabled {
             self.task_bus = None;

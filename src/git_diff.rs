@@ -211,7 +211,7 @@ pub async fn diff(
     }
     // Exclude generated/internal paths even in an unfiltered diff. Pathspec magic
     // comes only from us; callers' strings above are always literal pathspecs.
-    for name in [".git", ".mcp-trash", "target", "node_modules"] {
+    for name in [".git", "target", "node_modules"] {
         pathspecs.push(format!(":(exclude,glob)**/{name}/**"));
         pathspecs.push(format!(":(exclude,glob){name}/**"));
     }

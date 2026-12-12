@@ -243,14 +243,26 @@ fn write_batch_report(
     workspace_root: Option<&Path>,
     override_path: Option<&Path>,
 ) -> Option<String> {
+    let root = workspace_root.unwrap_or(Path::new("."));
     let raw_target = match override_path {
         Some(p) if p.is_absolute() => p.to_path_buf(),
-        Some(p) => workspace_root.unwrap_or(Path::new(".")).join(p),
-        None => workspace_root
-            .unwrap_or(Path::new("."))
-            .join(".mcp-trash")
-            .join("reports")
-            .join(format!("{}.json", report.batch_id)),
+        Some(p) => root.join(p),
+        None => {
+            let canonical_root = fs::canonicalize(root)
+                .or_else(|_| std::path::absolute(root))
+                .unwrap_or_else(|_| root.to_path_buf());
+            crate::paths::AppPaths::resolve()
+                .map(|paths| {
+                    paths
+                        .workspace_reports_dir(&canonical_root)
+                        .join(format!("{}.json", report.batch_id))
+                })
+                .unwrap_or_else(|_| {
+                    std::env::temp_dir()
+                        .join("geminix-reports")
+                        .join(format!("{}.json", report.batch_id))
+                })
+        }
     };
     let parent = raw_target.parent()?;
     if fs::create_dir_all(parent).is_err() {

@@ -19,7 +19,7 @@ use crate::runtime_state::{
 use crate::sandbox::strip_verbatim_prefix;
 
 const MAX_PATCH_BYTES: usize = 8 * 1024 * 1024;
-const WORKTREE_OPTIONS: &[&str] = &["--", ".", ":(exclude,glob)**/.mcp-trash/**"];
+const WORKTREE_OPTIONS: &[&str] = &["--", "."];
 
 pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io::Result<Lease> {
     crate::runtime_state::validate_task_id(id)?;
@@ -106,27 +106,7 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
 }
 
 fn cache_dir() -> io::Result<PathBuf> {
-    if let Some(path) = env::var_os("GEMINIX_WORKTREE_CACHE") {
-        let path = PathBuf::from(path);
-        if path.is_absolute() {
-            return Ok(path);
-        }
-        return Err(io::Error::other(
-            "GEMINIX_WORKTREE_CACHE must be an absolute path",
-        ));
-    }
-    let base = if cfg!(target_os = "macos") {
-        env::home_dir().map(|home| home.join("Library/Caches"))
-    } else {
-        env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| env::home_dir().map(|home| home.join(".cache")))
-    };
-    let base = base
-        .filter(|base| base.is_absolute())
-        .ok_or_else(|| io::Error::other("could not resolve the local worktree cache"))?;
-    Ok(base.join("geminix/worktrees"))
+    crate::paths::AppPaths::resolve()?.worktrees_dir()
 }
 
 fn isolation_git(root: &Path, runtime: &RuntimeState) -> Command {

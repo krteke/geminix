@@ -8,6 +8,7 @@ use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use geminix::exec::AllowlistExecutor;
+use geminix::paths::AppPaths;
 use geminix::runtime_state::RuntimeState;
 use geminix::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use geminix::task_bus::{CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError};
@@ -71,6 +72,7 @@ pub(super) struct WorkspaceManager {
     pub(super) no_redact: bool,
     pub(super) runtime: Option<Arc<RuntimeState>>,
     pub(super) redaction_key: Option<String>,
+    pub(super) paths: AppPaths,
 }
 
 impl WorkspaceManager {
@@ -88,13 +90,14 @@ impl WorkspaceManager {
     }
 
     pub(super) fn build_tools(&self, root: &Path) -> super::AppResult<AgentTools> {
-        let tools = AgentTools::new_with_read_options(
+        let tools = AgentTools::new_with_paths(
             root,
             &self.allowlist_path,
             self.unrestricted_fs,
             self.protected_paths.clone(),
             self.cli_read_roots.clone(),
             self.allow_broad_read_root,
+            &self.paths,
         )?
         .with_shell_exec(self.allow_shell_exec)
         .with_read_image(self.allow_read_image)

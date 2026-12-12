@@ -20,7 +20,17 @@ mod mcp_tests {
         fs::create_dir(&root).unwrap();
         let allowlist = directory.path().join("allowlist.toml");
         fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
-        let core = AgentTools::new(&root, allowlist).unwrap();
+        let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
+        let core = AgentTools::new_with_paths(
+            &root,
+            allowlist,
+            false,
+            Vec::new(),
+            Vec::new(),
+            false,
+            &paths,
+        )
+        .unwrap();
         (directory, McpServer::new(core, ExecutionGuard::new()))
     }
 
@@ -30,9 +40,18 @@ mod mcp_tests {
         fs::create_dir(&root).unwrap();
         let allowlist = directory.path().join("allowlist.toml");
         fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
-        let core = AgentTools::new(&root, allowlist)
-            .unwrap()
-            .with_shell_exec(true);
+        let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
+        let core = AgentTools::new_with_paths(
+            &root,
+            allowlist,
+            false,
+            Vec::new(),
+            Vec::new(),
+            false,
+            &paths,
+        )
+        .unwrap()
+        .with_shell_exec(true);
         (directory, McpServer::new(core, ExecutionGuard::new()))
     }
 
@@ -49,11 +68,22 @@ mod mcp_tests {
         fs::write(root.join("note.txt"), "Inspect this read-only content").unwrap();
         let allowlist = directory.path().join("allowlist.toml");
         fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
-        let bus = std::sync::Arc::new(TaskBus::load(&root).unwrap());
-        let core = AgentTools::new(&root, allowlist)
-            .unwrap()
-            .with_shell_exec(true)
-            .with_task_bus(bus.clone());
+        let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
+        let bus = std::sync::Arc::new(
+            TaskBus::load_at(&root, directory.path().join("xdg/state/tasks.json")).unwrap(),
+        );
+        let core = AgentTools::new_with_paths(
+            &root,
+            allowlist,
+            false,
+            Vec::new(),
+            Vec::new(),
+            false,
+            &paths,
+        )
+        .unwrap()
+        .with_shell_exec(true)
+        .with_task_bus(bus.clone());
         let cancel = CancellationToken::new();
 
         for (template, label) in [

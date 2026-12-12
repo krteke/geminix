@@ -2,6 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use geminix::paths::AppPaths;
 use geminix::state::WorkspaceLedger;
 use geminix::tools::*;
 use tempfile::{TempDir, tempdir};
@@ -11,6 +12,7 @@ struct Workspace {
     _temp: TempDir,
     root: PathBuf,
     config: PathBuf,
+    paths: AppPaths,
 }
 impl Workspace {
     fn new(config: Option<&str>) -> (Self, AgentTools) {
@@ -19,15 +21,38 @@ impl Workspace {
         fs::create_dir(&root).unwrap();
         let path = temp.path().join("allowlist.toml");
         fs::write(&path, config.unwrap_or(include_str!("../allowlist.toml"))).unwrap();
-        let tools = AgentTools::new(&root, &path).unwrap();
+        let paths = AppPaths::from_base(&temp.path().join("xdg"));
+        let tools = AgentTools::new_with_paths(
+            &root,
+            &path,
+            false,
+            paths.protected_dirs(),
+            Vec::new(),
+            false,
+            &paths,
+        )
+        .unwrap();
         (
             Self {
                 _temp: temp,
                 root,
                 config: path,
+                paths,
             },
             tools,
         )
+    }
+    fn canonical_root(&self) -> PathBuf {
+        fs::canonicalize(&self.root).unwrap()
+    }
+    fn ledger_path(&self) -> PathBuf {
+        self.paths.workspace_ledger_path(&self.canonical_root())
+    }
+    fn tasks_path(&self) -> PathBuf {
+        self.paths.workspace_tasks_path(&self.canonical_root())
+    }
+    fn load_ledger(&self) -> WorkspaceLedger {
+        WorkspaceLedger::load_at(&self.root, self.ledger_path()).unwrap()
     }
     fn with_shell() -> (Self, AgentTools) {
         let config = include_str!("../allowlist.toml")
@@ -83,16 +108,17 @@ async fn external_reads_redact_before_slicing_and_patch_checks_original_hash() {
         "private-key-fixture-line-that-should-never-leave-the-file"
     );
     fs::write(external.join("memory.txt"), pem).unwrap();
-    let tools = AgentTools::new_with_read_options(
+    let tools = AgentTools::new_with_paths(
         root,
         &workspace.config,
         false,
-        vec![],
+        workspace.paths.protected_dirs(),
         vec![geminix::sandbox::ReadRootSpec {
             alias: Some("fixtures".into()),
             path: external,
         }],
         false,
+        &workspace.paths,
     )
     .unwrap()
     .with_delegate(true)
@@ -243,8 +269,8 @@ async fn redaction_keeps_tool_json_and_gateway_key_out_of_audit_and_tasks() {
     let parsed: serde_json::Value = serde_json::from_str(&pending).unwrap();
     assert_eq!(parsed["has_task"], true);
     assert!(parsed["redacted_secrets"].as_u64().unwrap() >= 2);
-    for file in ["state.json", "tasks.json"] {
-        let stored = fs::read_to_string(workspace.root.join(".mcp-trash").join(file)).unwrap();
+    for path in [workspace.ledger_path(), workspace.tasks_path()] {
+        let stored = fs::read_to_string(path).unwrap();
         assert!(!stored.contains(&fixture) && !stored.contains(&mock_token));
     }
 }
@@ -466,13 +492,7 @@ async fn git_diff_single_file_staged_base_deleted_paths_and_truncation() {
     assert_eq!(meta["path"], "other.txt");
     assert!(meta["remaining_diff_bytes"].as_u64().unwrap() > 0);
     assert!(meta["last_hunk"].as_str().unwrap().starts_with("@@ "));
-    for path in [
-        "../outside",
-        ".git/config",
-        ".mcp-trash/state.json",
-        ":(glob)**",
-        "target/test",
-    ] {
+    for path in ["../outside", ".git/config", ":(glob)**", "target/test"] {
         let output = tools
             .git_diff(
                 GitDiffArgs {
@@ -506,7 +526,16 @@ async fn git_diff_cannot_escape_a_workspace_nested_in_a_repository() {
     workspace.git(&["add", "."]);
     fs::write(workspace.root.join("nested/inside.txt"), "INSIDE\n").unwrap();
     fs::write(workspace.root.join("outside.txt"), "OUTSIDE_SECRET\n").unwrap();
-    let tools = AgentTools::new(workspace.root.join("nested"), &workspace.config).unwrap();
+    let tools = AgentTools::new_with_paths(
+        workspace.root.join("nested"),
+        &workspace.config,
+        false,
+        workspace.paths.protected_dirs(),
+        Vec::new(),
+        false,
+        &workspace.paths,
+    )
+    .unwrap();
     let output = tools
         .git_diff(GitDiffArgs::default(), CancellationToken::new())
         .await;
@@ -610,7 +639,7 @@ async fn shell_tool_returns_json_and_persists_audit_on_success_failure_timeout()
                 "{output}"
             );
         }
-        let ledger = WorkspaceLedger::load(&workspace.root).unwrap();
+        let ledger = workspace.load_ledger();
         let audit = ledger.data().recent_commands.last().unwrap();
         assert_eq!(audit.command, command);
         assert_eq!(audit.timed_out, timed_out);
@@ -623,7 +652,7 @@ async fn shell_tool_returns_json_and_persists_audit_on_success_failure_timeout()
 fn ledger_accepts_and_persists_a_shell_audit_record() {
     use geminix::state::CommandRecord;
     let (workspace, _) = Workspace::new(None);
-    let mut ledger = WorkspaceLedger::load(&workspace.root).unwrap();
+    let mut ledger = workspace.load_ledger();
     ledger
         .record_command(CommandRecord {
             command: "test".into(),
@@ -638,11 +667,7 @@ fn ledger_accepts_and_persists_a_shell_audit_record() {
         })
         .unwrap();
     assert_eq!(
-        WorkspaceLedger::load(&workspace.root)
-            .unwrap()
-            .data()
-            .recent_commands[0]
-            .duration_ms,
+        workspace.load_ledger().data().recent_commands[0].duration_ms,
         42
     );
 }
@@ -665,11 +690,17 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
     let ext_allowlist = external.join("allowlist.toml");
     fs::write(&ext_allowlist, "not-protected-copy").unwrap();
 
-    let tools = AgentTools::new_with_options(
+    let paths = AppPaths::from_base(&temp.path().join("xdg"));
+    let mut protected = vec![allowlist.clone(), secret.clone()];
+    protected.extend(paths.protected_dirs());
+    let tools = AgentTools::new_with_paths(
         &root,
         &allowlist,
         true,
-        vec![allowlist.clone(), secret.clone()],
+        protected.clone(),
+        Vec::new(),
+        false,
+        &paths,
     )
     .unwrap();
 
@@ -758,7 +789,16 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
     assert!(fs::read_to_string(&ext_file).unwrap().contains("42"));
 
     // Safe mode refuses to roll back external absolute snapshot entries.
-    let safe_tools = AgentTools::new(&root, &allowlist).unwrap();
+    let safe_tools = AgentTools::new_with_paths(
+        &root,
+        &allowlist,
+        false,
+        protected,
+        Vec::new(),
+        false,
+        &paths,
+    )
+    .unwrap();
     let denied_rb = safe_tools.rollback_last(RollbackLastArgs::default()).await;
     assert!(denied_rb.contains("[ERROR]"), "{denied_rb}");
 

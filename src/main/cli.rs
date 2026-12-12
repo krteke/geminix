@@ -26,13 +26,21 @@ pub(super) struct Cli {
     pub(super) host: String,
     #[arg(long, default_value_t = 3006)]
     pub(super) port: u16,
-    /// Defaults to allowlist.toml alongside the executable, not in the workspace.
+    /// Defaults to ~/.config/geminix/allowlist.toml, not in the workspace.
     #[arg(long)]
     pub(super) allowlist: Option<PathBuf>,
-    /// Defaults to secret.key alongside the executable, not in the workspace.
-    /// Required to be passed explicitly by local launch scripts.
+    /// Defaults to ~/.local/share/geminix/secret.key, not in the workspace.
     #[arg(long)]
     pub(super) key_file: Option<PathBuf>,
+    /// Override the XDG state directory (default: ~/.local/state/geminix).
+    #[arg(long)]
+    pub(super) state_dir: Option<PathBuf>,
+    /// Override the XDG cache directory (default: ~/.cache/geminix).
+    #[arg(long)]
+    pub(super) cache_dir: Option<PathBuf>,
+    /// Override the XDG runtime directory (default: $XDG_RUNTIME_DIR/geminix).
+    #[arg(long)]
+    pub(super) runtime_dir: Option<PathBuf>,
     /// Opt into unrestricted shell_exec. Off by default (safe-by-default).
     #[arg(long)]
     pub(super) enable_shell_exec: bool,
@@ -326,7 +334,7 @@ pub(super) struct DelegateArgs {
     /// Only run gateway health and workspace preflight checks, print JSON, and exit.
     #[arg(long)]
     pub(super) check_only: bool,
-    /// Optional path overriding full report JSON output (defaults to .mcp-trash/reports/<task_id>.json).
+    /// Optional path overriding full report JSON output (defaults to ~/.local/state/geminix/workspaces/<hash>/reports/<task_id>.json).
     #[arg(long)]
     pub(super) report_path: Option<PathBuf>,
     /// Maximum UTF-8 bytes for compact stdout report (default 3072).

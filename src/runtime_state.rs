@@ -86,11 +86,10 @@ pub struct RuntimeState {
 }
 
 impl RuntimeState {
-    pub fn open(parent: &Path, port: u16) -> io::Result<Self> {
-        let root = make_directory(&parent.join(".runtime"))?;
-        let dir = make_directory(&root.join(port.to_string()))?;
+    pub fn open(state_port_dir: &Path, hooks_dir: &Path) -> io::Result<Self> {
+        let dir = make_directory(state_port_dir)?;
         let reports = make_directory(&dir.join("reports"))?;
-        let hooks = make_directory(&dir.join("empty-hooks"))?;
+        let hooks = make_directory_with_mode(hooks_dir, 0o700)?;
         if hooks.read_dir()?.next().is_some() {
             return Err(io::Error::other(
                 "runtime empty-hooks directory must be empty",
@@ -288,6 +287,18 @@ pub fn make_directory(path: &Path) -> io::Result<PathBuf> {
             ));
         }
     }
+    Ok(canonical)
+}
+
+fn make_directory_with_mode(path: &Path, mode: u32) -> io::Result<PathBuf> {
+    let canonical = make_directory(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&canonical, fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
     Ok(canonical)
 }
 

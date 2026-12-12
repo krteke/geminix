@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use geminix::delegate::{DelegateReport, serialize_bounded_json};
 use geminix::local_http::get_json;
+use geminix::paths::AppPaths;
 use geminix::task_bus::TaskStatus;
 use serde_json::{Value, json};
 use tempfile::{TempDir, tempdir};
@@ -46,6 +47,7 @@ struct GatewayGuard {
     child: Child,
     port: u16,
     key: String,
+    paths: AppPaths,
 }
 
 impl GatewayGuard {
@@ -62,6 +64,7 @@ impl GatewayGuard {
         let key_file = dir.path().join("secret.key");
         let worktree_cache = dir.path().join("worktree-cache");
         fs::create_dir(&worktree_cache).unwrap();
+        let paths = AppPaths::from_base(&dir.path().join("xdg"));
         let port = free_port();
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_geminix"));
@@ -76,6 +79,12 @@ impl GatewayGuard {
             allowlist.to_str().unwrap(),
             "--key-file",
             key_file.to_str().unwrap(),
+            "--state-dir",
+            paths.state_dir.to_str().unwrap(),
+            "--cache-dir",
+            paths.cache_dir.to_str().unwrap(),
+            "--runtime-dir",
+            paths.runtime_dir.to_str().unwrap(),
         ]);
         for rr in read_roots {
             cmd.args(["--read-root", rr]);
@@ -83,7 +92,12 @@ impl GatewayGuard {
         if enable_delegate {
             cmd.arg("--enable-delegate");
         }
-        cmd.env("GEMINIX_WORKTREE_CACHE", &worktree_cache);
+        cmd.env("GEMINIX_WORKTREE_CACHE", &worktree_cache)
+            .env("GEMINIX_CONFIG_DIR", &paths.config_dir)
+            .env("GEMINIX_DATA_DIR", &paths.data_dir)
+            .env("GEMINIX_STATE_DIR", &paths.state_dir)
+            .env("GEMINIX_CACHE_DIR", &paths.cache_dir)
+            .env("GEMINIX_RUNTIME_DIR", &paths.runtime_dir);
         let mut child = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -109,6 +123,7 @@ impl GatewayGuard {
             child,
             port,
             key,
+            paths,
         }
     }
 
@@ -120,10 +135,29 @@ impl GatewayGuard {
     }
 
     fn runtime_dir(&self) -> PathBuf {
-        self._dir
-            .path()
-            .join(".runtime")
-            .join(self.port.to_string())
+        self.paths.port_state_dir(self.port)
+    }
+
+    async fn run_cli(&self, args: Vec<String>) -> std::process::Output {
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || {
+            Command::new(env!("CARGO_BIN_EXE_geminix"))
+                .args(&args)
+                .env("GEMINIX_NO_NOTIFY", "1")
+                .env("GEMINIX_CONFIG_DIR", &paths.config_dir)
+                .env("GEMINIX_DATA_DIR", &paths.data_dir)
+                .env("GEMINIX_STATE_DIR", &paths.state_dir)
+                .env("GEMINIX_CACHE_DIR", &paths.cache_dir)
+                .env("GEMINIX_RUNTIME_DIR", &paths.runtime_dir)
+                .env_remove("GEMINIX_MENTION")
+                .env_remove("GEMINIX_UI_MODE")
+                .env_remove("GEMINIX_WEB_MODEL")
+                .env_remove("GEMINIX_READY_TIMEOUT_SEC")
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap()
     }
 }
 
@@ -600,11 +634,23 @@ async fn spawn_mock_chrome(
 
     (http_port, inserted_texts)
 }
+fn shared_cli_xdg() -> AppPaths {
+    static XDG_DIR: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    let dir = XDG_DIR.get_or_init(|| tempdir().unwrap());
+    AppPaths::from_base(dir.path())
+}
+
 async fn run_cli(args: Vec<String>) -> std::process::Output {
     tokio::task::spawn_blocking(move || {
+        let paths = shared_cli_xdg();
         Command::new(env!("CARGO_BIN_EXE_geminix"))
             .args(&args)
             .env("GEMINIX_NO_NOTIFY", "1")
+            .env("GEMINIX_CONFIG_DIR", &paths.config_dir)
+            .env("GEMINIX_DATA_DIR", &paths.data_dir)
+            .env("GEMINIX_STATE_DIR", &paths.state_dir)
+            .env("GEMINIX_CACHE_DIR", &paths.cache_dir)
+            .env("GEMINIX_RUNTIME_DIR", &paths.runtime_dir)
             .env_remove("GEMINIX_MENTION")
             .env_remove("GEMINIX_UI_MODE")
             .env_remove("GEMINIX_WEB_MODEL")
@@ -1943,21 +1989,22 @@ async fn cli_version_and_watchdog_session_url_update_work() {
     let gw = GatewayGuard::spawn(true).await;
     let (cdp_port, _) =
         spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::RedirectToSpecificChat).await;
-    let out = run_cli(vec![
-        "delegate".into(),
-        "--prompt".into(),
-        "verify session url writeback".into(),
-        "--port".into(),
-        gw.port.to_string(),
-        "--cdp-port".into(),
-        cdp_port.to_string(),
-        "--mention".into(),
-        "geminix".into(),
-        "--new-chat".into(),
-        "--timeout-sec".into(),
-        "15".into(),
-    ])
-    .await;
+    let out = gw
+        .run_cli(vec![
+            "delegate".into(),
+            "--prompt".into(),
+            "verify session url writeback".into(),
+            "--port".into(),
+            gw.port.to_string(),
+            "--cdp-port".into(),
+            cdp_port.to_string(),
+            "--mention".into(),
+            "geminix".into(),
+            "--new-chat".into(),
+            "--timeout-sec".into(),
+            "15".into(),
+        ])
+        .await;
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -1969,10 +2016,10 @@ async fn cli_version_and_watchdog_session_url_update_work() {
         report["chat_url"],
         "https://gemini.google.com/app/9f3eb000901ad530"
     );
-    let saved: Value = serde_json::from_slice(
-        &fs::read(gw._dir.path().join("root/.mcp-trash/delegate-session.json")).unwrap(),
-    )
-    .unwrap();
+    let session_file = gw
+        .paths
+        .workspace_session_path(&fs::canonicalize(gw._dir.path().join("root")).unwrap());
+    let saved: Value = serde_json::from_slice(&fs::read(session_file).unwrap()).unwrap();
     assert_eq!(
         saved["chat_url"],
         "https://gemini.google.com/app/9f3eb000901ad530"
@@ -1986,25 +2033,26 @@ async fn delegate_with_workspace_flag_auto_switches_gateway_before_submit() {
     fs::create_dir_all(&target_ws).unwrap();
 
     let (cdp_port, _) = spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::NormalMcp).await;
-    let out = run_cli(vec![
-        "delegate".into(),
-        "--prompt".into(),
-        "Run in switched workspace".into(),
-        "--workspace".into(),
-        target_ws.display().to_string(),
-        "--port".into(),
-        gw.port.to_string(),
-        "--cdp-port".into(),
-        cdp_port.to_string(),
-        "--mention".into(),
-        "geminix".into(),
-        "--new-chat".into(),
-        "--timeout-sec".into(),
-        "15".into(),
-        "--format".into(),
-        "json".into(),
-    ])
-    .await;
+    let out = gw
+        .run_cli(vec![
+            "delegate".into(),
+            "--prompt".into(),
+            "Run in switched workspace".into(),
+            "--workspace".into(),
+            target_ws.display().to_string(),
+            "--port".into(),
+            gw.port.to_string(),
+            "--cdp-port".into(),
+            cdp_port.to_string(),
+            "--mention".into(),
+            "geminix".into(),
+            "--new-chat".into(),
+            "--timeout-sec".into(),
+            "15".into(),
+            "--format".into(),
+            "json".into(),
+        ])
+        .await;
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -2018,7 +2066,10 @@ async fn delegate_with_workspace_flag_auto_switches_gateway_before_submit() {
         health["root"].as_str().unwrap().ends_with("other_project"),
         "{health}"
     );
-    assert!(target_ws.join(".mcp-trash/delegate-session.json").is_file());
+    let target_session = gw
+        .paths
+        .workspace_session_path(&fs::canonicalize(&target_ws).unwrap());
+    assert!(target_session.is_file());
 }
 
 #[tokio::test]
@@ -2160,20 +2211,21 @@ async fn candidate_model_fallback_cross_review_and_batch_queue_work() {
     // 2. Cross-review APPROVE: exit 0, primary session URL NOT overwritten by review session.
     let (rev_ok_cdp, _) =
         spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::CrossReviewApprove).await;
-    let rev_ok_out = run_cli(vec![
-        "delegate".into(),
-        "--prompt".into(),
-        "cross review approve test".into(),
-        "--port".into(),
-        gw.port.to_string(),
-        "--cdp-port".into(),
-        rev_ok_cdp.to_string(),
-        "--cross-review".into(),
-        "--fail-on-review-blocker".into(),
-        "--timeout-sec".into(),
-        "15".into(),
-    ])
-    .await;
+    let rev_ok_out = gw
+        .run_cli(vec![
+            "delegate".into(),
+            "--prompt".into(),
+            "cross review approve test".into(),
+            "--port".into(),
+            gw.port.to_string(),
+            "--cdp-port".into(),
+            rev_ok_cdp.to_string(),
+            "--cross-review".into(),
+            "--fail-on-review-blocker".into(),
+            "--timeout-sec".into(),
+            "15".into(),
+        ])
+        .await;
     assert_eq!(
         rev_ok_out.status.code(),
         Some(0),
@@ -2183,10 +2235,10 @@ async fn candidate_model_fallback_cross_review_and_batch_queue_work() {
     assert!(rev_ok_out.stdout.len() <= 3072);
     let rev_ok_rep: Value = serde_json::from_slice(&rev_ok_out.stdout).unwrap();
     assert_eq!(rev_ok_rep["review"]["verdict"], "APPROVE");
-    let saved_sess: Value = serde_json::from_slice(
-        &fs::read(gw._dir.path().join("root/.mcp-trash/delegate-session.json")).unwrap(),
-    )
-    .unwrap();
+    let session_file = gw
+        .paths
+        .workspace_session_path(&fs::canonicalize(gw._dir.path().join("root")).unwrap());
+    let saved_sess: Value = serde_json::from_slice(&fs::read(session_file).unwrap()).unwrap();
     assert_ne!(
         saved_sess["chat_url"],
         "https://gemini.google.com/app/review_session_999"
@@ -3008,6 +3060,7 @@ async fn new_tab_ready_timeout_closes_leaked_tab_with_diagnostics() {
     let task_file = task_dir.path().join("timeout-task.md");
     fs::write(&task_file, "Timeout test").unwrap();
     let task_file_str = task_file.to_str().unwrap().to_owned();
+    let paths = gw.paths.clone();
     let out = tokio::task::spawn_blocking(move || {
         Command::new(env!("CARGO_BIN_EXE_geminix"))
             .args([
@@ -3023,6 +3076,8 @@ async fn new_tab_ready_timeout_closes_leaked_tab_with_diagnostics() {
                 "json",
             ])
             .env("GEMINIX_NO_NOTIFY", "1")
+            .env("GEMINIX_STATE_DIR", &paths.state_dir)
+            .env("GEMINIX_RUNTIME_DIR", &paths.runtime_dir)
             .env("GEMINIX_READY_TIMEOUT_SEC", "1")
             .env_remove("GEMINIX_MENTION")
             .env_remove("GEMINIX_UI_MODE")
@@ -3271,6 +3326,7 @@ async fn delegate_attach_validates_policy_uploads_before_send_and_fails_closed_o
 
     // 3. Stalled preview readiness fails with exit code 12, cancels task, and sends zero prompts.
     let (cdp_port_fail, events_fail) = spawn_attach_e2e_chrome(gw.port, gw.key.clone(), true).await;
+    let paths = gw.paths.clone();
     let out_fail = tokio::task::spawn_blocking(move || {
         Command::new(env!("CARGO_BIN_EXE_geminix"))
             .args([
@@ -3287,6 +3343,8 @@ async fn delegate_attach_validates_policy_uploads_before_send_and_fails_closed_o
                 "json",
             ])
             .env("GEMINIX_NO_NOTIFY", "1")
+            .env("GEMINIX_STATE_DIR", &paths.state_dir)
+            .env("GEMINIX_RUNTIME_DIR", &paths.runtime_dir)
             .env("GEMINIX_ATTACH_TIMEOUT_SEC", "1")
             .env_remove("GEMINIX_MENTION")
             .env_remove("GEMINIX_UI_MODE")

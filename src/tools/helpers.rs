@@ -213,10 +213,7 @@ pub(super) fn reject_external_reserved(path: &Path) -> ToolResult<()> {
     for component in path.components() {
         if let Component::Normal(part) = component {
             let name = part.to_string_lossy();
-            if name.eq_ignore_ascii_case(".git")
-                || name.eq_ignore_ascii_case(".mcp-trash")
-                || name.contains(':')
-            {
+            if name.eq_ignore_ascii_case(".git") || name.contains(':') {
                 return Err(problem(format!(
                     "reserved/generated workspace path: {}",
                     path.display()
