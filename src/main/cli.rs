@@ -125,7 +125,7 @@ pub(super) enum Commands {
     },
     /// Diagnose the local gateway, public tunnel, Chrome CDP, and Gemini Web readiness.
     Doctor(DoctorArgs),
-    /// Install a Geminix delegation rule for Antigravity, Claude Code, or Cursor.
+    /// Install a GemiNix delegation rule for Antigravity, Claude Code, or Cursor.
     InstallRule(InstallRuleArgs),
 }
 

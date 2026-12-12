@@ -1,10 +1,10 @@
 ---
 trigger: always_on
-description: "Quota-first orchestration rule: reserve the host agent for planning, task specs, and lightweight acceptance while delegating heavy reading, multi-file edits, and build/test loops to Gemini Web via Geminix."
+description: "Quota-first orchestration rule: reserve the host agent for planning, task specs, and lightweight acceptance while delegating heavy reading, multi-file edits, and build/test loops to Gemini Web via GemiNix."
 ---
-# Geminix Token-Saving 5-Rule Delegation Template
+# GemiNix Token-Saving 5-Rule Delegation Template
 
-> **One-command install (recommended)**: Run from your Geminix root directory:
+> **One-command install (recommended)**: Run from your GemiNix root directory:
 > ```bash
 > geminix install-rule --agent antigravity --mention <YourAppName>
 > ```
@@ -28,7 +28,7 @@ description: "Quota-first orchestration rule: reserve the host agent for plannin
 ## 2. Two-Phase Funnel (Zero-Popup Recon -> Targeted Build + Server Acceptance Gate)
 
 1. **Phase 1 (Read-Only Recon)**: Pass `--template recon` so Gemini Web uses only `workspace_snapshot` / `code_outline` / `code_search` / `batch_read` to map exact paths, line numbers, and edge cases with zero Allow popups.
-2. **Phase 2 (Targeted Implementation)**: Pass `--template build` (or `test`) with `--acceptance` server-side acceptance commands. Instruct Gemini Web to batch edits into minimal `safe_patch` calls to minimize Allow/Deny prompts; if local acceptance fails, Geminix automatically bounces the error back to Gemini Web until it passes or exhausts retries.
+2. **Phase 2 (Targeted Implementation)**: Pass `--template build` (or `test`) with `--acceptance` server-side acceptance commands. Instruct Gemini Web to batch edits into minimal `safe_patch` calls to minimize Allow/Deny prompts; if local acceptance fails, GemiNix automatically bounces the error back to Gemini Web until it passes or exhausts retries.
 
 ## 3. Single-Turn Write + Dispatch (No Split Turns, No Polling)
 

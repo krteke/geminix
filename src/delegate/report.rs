@@ -630,7 +630,7 @@ pub(super) fn emit_report(report: &DelegateReport, format: OutputFormat, max_std
         }
         OutputFormat::Markdown => {
             let mut out = format!(
-                "## Geminix Delegate Report (`{}`)\n- **Status**: `{:?}` (exit={})\n- **Duration**: {} ms\n- **MCP calls**: {}\n",
+                "## GemiNix Delegate Report (`{}`)\n- **Status**: `{:?}` (exit={})\n- **Duration**: {} ms\n- **MCP calls**: {}\n",
                 report.task_id,
                 report.status,
                 report.exit_code,

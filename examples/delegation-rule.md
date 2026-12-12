@@ -1,10 +1,10 @@
 ---
 trigger: always_on
-description: "Quota-first orchestration rule: reserve the host agent for planning, task specs, and lightweight acceptance while delegating heavy reading, multi-file edits, and build/test loops to Gemini Web via Geminix."
+description: "Quota-first orchestration rule: reserve the host agent for planning, task specs, and lightweight acceptance while delegating heavy reading, multi-file edits, and build/test loops to Gemini Web via GemiNix."
 ---
-# Geminix 省额 5 法则 Delegation Rule 模板
+# GemiNix 省额 5 法则 Delegation Rule 模板
 
-> **一键安装（推荐）**：在 Geminix 解压或仓库根目录执行：
+> **一键安装（推荐）**：在 GemiNix 解压或仓库根目录执行：
 > ```bash
 > geminix install-rule --agent antigravity --mention <YourAppName>
 > ```

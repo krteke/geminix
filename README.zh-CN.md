@@ -1,6 +1,6 @@
 **简体中文** | [English](README.md)
 
-# Geminix
+# GemiNix
 
 [![CI](https://github.com/krteke/geminix/actions/workflows/ci.yml/badge.svg)](https://github.com/krteke/geminix/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/krteke/geminix?sort=semver)](https://github.com/krteke/geminix/releases/latest)
@@ -10,16 +10,9 @@
 
 让 Claude Code、Cursor 或 Antigravity（反重力）把重活派给 Gemini 网页端，自己等待期 `0` Token 等结果——或通过官方 MCP Developer Mode 直接把 Gemini 网页端变成你的本地 Coding Agent。
 
-<p align="center">
-  <img src="docs/images/demo-2-subagent-split.gif" alt="Geminix 子代理闭环委派演示" width="820">
-</p>
-<p align="center">
-  <img src="docs/images/quota-comparison-zh.png" alt="Geminix 主代理额度对比与双模式架构" width="820">
-</p>
-
 ## 适用前提
 
-Geminix 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[gemini.google.com/devmode](https://gemini.google.com/devmode)）。按 Google 要求，以下 **4 项条件缺一不可**，否则网页端不会显示 Developer Mode 入口：
+GemiNix 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[gemini.google.com/devmode](https://gemini.google.com/devmode)）。按 Google 要求，以下 **4 项条件缺一不可**，否则网页端不会显示 Developer Mode 入口：
 
 1. **界面语言必须切换为 English**（`English` / `United States`），简体中文等非英文界面下入口隐藏。
 2. **账号与网络处于美国（US）地区，且年满 18 岁。**
@@ -49,6 +42,7 @@ Geminix 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[
 6. **接入主 Agent 自动外包**：运行 `geminix install-rule --agent antigravity --mention <应用名>`（同样支持 `claude` / `cursor`，自动写入对应规则位置并填入绝对路径与 App 名），随后在主 Agent 中**新开一个对话**即可自动生效（首次从 8 工具切到 10 工具需在 Developer Mode 刷新保存一次）。
 
 > [!IMPORTANT]
+>
 > - **在 Gemini 网页端必须 `@<你的应用名>` 才会调用 MCP 工具**：每次在 Gemini 网页端**新开对话**时，首条消息务必输入 `@<你的应用名>`（你在 Developer Mode 里填的 Custom MCP App 名称）激活工具，否则 Gemini 不会调用本地工具；同一对话内后续追问无需重复 `@`。子代理模式（`delegate` / `install-rule`）请在 `--mention <应用名>` 中填同一个名字（不带 `@`）。
 > - **主 Agent 自动调用的前提**：完成第 6 步 `geminix install-rule` 后，务必在 Antigravity / Claude Code / Cursor 中**新开一个对话**，全局规则才会加载并开始自动派单。
 
@@ -77,24 +71,24 @@ Geminix 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[
 
 ## 文档索引
 
-| 文档 | 说明 |
-|---|---|
-| [docs/setup.md](docs/setup.md) | 预编译包、源码构建、ngrok/cloudflared 隧道、Gemini 绑定步骤、测试与排障 |
-| [docs/reference.md](docs/reference.md) | 双模式架构、8 个默认与 4 个选配工具、`allowlist.toml` 与 `extra_read_roots`、密钥脱敏、写入围栏、比较并交换（CAS）、符号摘要与预检 |
-| [docs/delegate-guide.md](docs/delegate-guide.md) | Chrome 136 CDP 配置、`--ui-mode` 与 `--web-model` 门禁、验收、交叉审查、批量队列、`--isolate`、`--detach` 与 `wait`、退出码（含 `15`）和 `selectors.toml` |
-| [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | 内部开发参考：Chrome CDP 协议契约与 Gemini Web DOM 选择器基线 |
-| [examples/README.md](examples/README.md) | 多语言 `allowlist` 变体、宿主 Agent 委派规则与派单脚本模板说明 |
-| [CHANGELOG.md](CHANGELOG.md) | 版本发布历史与逐版变更记录 |
+| 文档                                                           | 说明                                                                                                                                                      |
+| -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [docs/setup.md](docs/setup.md)                                 | 预编译包、源码构建、ngrok/cloudflared 隧道、Gemini 绑定步骤、测试与排障                                                                                   |
+| [docs/reference.md](docs/reference.md)                         | 双模式架构、8 个默认与 4 个选配工具、`allowlist.toml` 与 `extra_read_roots`、密钥脱敏、写入围栏、比较并交换（CAS）、符号摘要与预检                        |
+| [docs/delegate-guide.md](docs/delegate-guide.md)               | Chrome 136 CDP 配置、`--ui-mode` 与 `--web-model` 门禁、验收、交叉审查、批量队列、`--isolate`、`--detach` 与 `wait`、退出码（含 `15`）和 `selectors.toml` |
+| [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | 内部开发参考：Chrome CDP 协议契约与 Gemini Web DOM 选择器基线                                                                                             |
+| [examples/README.md](examples/README.md)                       | 多语言 `allowlist` 变体、宿主 Agent 委派规则与派单脚本模板说明                                                                                            |
+| [CHANGELOG.md](CHANGELOG.md)                                   | 版本发布历史与逐版变更记录                                                                                                                                |
 
 ## 配套项目
 
-| 项目 | 用途 |
-|---|---|
-| Geminix | 面向本地编程和 Gemini Web 多模态委派的单二进制 MCP 网关（GemLatch 的 Linux-first 分支）。 |
-| GemLatch | 上游项目。 [DicSeek/gemlatch](https://github.com/DicSeek/gemlatch) |
-| OrchRuntime | 基于 SQLite 的 DAG 调度，支持 Codex 与 Geminix 并行任务。 [DicSeek/orch-runtime](https://github.com/DicSeek/orch-runtime) |
-| tracejit | 确定性仓库预检、加密轨迹和发布合规门禁。 [DicSeek/tracejit](https://github.com/DicSeek/tracejit) |
-| mergetx | Rust 声明级三路合并、Cargo 校验和 Git 引用原子推进。 [DicSeek/mergetx](https://github.com/DicSeek/mergetx) |
+| 项目        | 用途                                                                                                                      |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------- |
+| GemiNix     | 面向本地编程和 Gemini Web 多模态委派的单二进制 MCP 网关（GemLatch 的 Linux-first 分支）。                                 |
+| GemLatch    | 上游项目。 [DicSeek/gemlatch](https://github.com/DicSeek/gemlatch)                                                        |
+| OrchRuntime | 基于 SQLite 的 DAG 调度，支持 Codex 与 GemiNix 并行任务。 [DicSeek/orch-runtime](https://github.com/DicSeek/orch-runtime) |
+| tracejit    | 确定性仓库预检、加密轨迹和发布合规门禁。 [DicSeek/tracejit](https://github.com/DicSeek/tracejit)                          |
+| mergetx     | Rust 声明级三路合并、Cargo 校验和 Git 引用原子推进。 [DicSeek/mergetx](https://github.com/DicSeek/mergetx)                |
 
 ## 开源协议
 

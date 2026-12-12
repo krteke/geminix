@@ -714,7 +714,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         }
         OutputFormat::Markdown => {
             let mut out = format!(
-                "## Geminix Batch Report (`{}`)\n- **Status**: `{}` (exit={} `{}`)\n- **Counts**: {}/{} succeeded, {} failed, {} skipped\n",
+                "## GemiNix Batch Report (`{}`)\n- **Status**: `{}` (exit={} `{}`)\n- **Counts**: {}/{} succeeded, {} failed, {} skipped\n",
                 report.batch_id,
                 report.status,
                 report.exit_code,

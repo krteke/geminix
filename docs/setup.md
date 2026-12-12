@@ -80,7 +80,7 @@ For host-agent subagent wiring (Chrome 136 CDP, `examples/delegation-rule*.md`, 
 ## Troubleshooting
 
 - **Cloudflare Quick Tunnel rate limits & conflicts**: free Quick Tunnels issue a new `*.trycloudflare.com` hostname on every restart and may hit `HTTP 429` when restarted rapidly. Prefer **ngrok's free static domain** or a **Cloudflare Named Tunnel** (`https://mcp.yourdomain.com/mcp/<key>`). Quick Tunnel also fails if `~/.cloudflared/config.yml` or `config.yaml` exists; abort without editing your config in that case.
-- **Target repo `.gitignore`**: no longer needs a `.mcp-trash/` ignore entry — all Geminix snapshots, ledger state, sessions, and reports live under `$XDG_STATE_HOME/geminix/`.
+- **Target repo `.gitignore`**: no longer needs a `.mcp-trash/` ignore entry — all GemiNix snapshots, ledger state, sessions, and reports live under `$XDG_STATE_HOME/geminix/`.
 - **Frequent Allow / Deny popups in Gemini Web**: see the [Allow / Deny popup FAQ in delegate-guide.md](delegate-guide.md#6-faq为什么-gemini-网页端会一直弹-allow--deny-授权窗口如何减少弹窗) for why Google Developer Mode prompts on writes and how to minimize popups compliantly.
 
 ## Testing & Verification

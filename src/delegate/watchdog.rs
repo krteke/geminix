@@ -207,7 +207,7 @@ impl DelegatePage<'_> {
         let approval_card = matches!(block, HumanBlock::ApprovalCard);
         if approval_card {
             eprintln!(
-                "\x07[Geminix] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny."
+                "\x07[GemiNix] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny."
             );
             notify_approval_required();
         }
@@ -853,7 +853,7 @@ fn notify_approval_required() {
             let mut command = Command::new("osascript");
             command.args([
                 "-e",
-                r#"display notification "Gemini Web is waiting for your Allow / Deny decision in Chrome." with title "Geminix - Approval Required""#,
+                r#"display notification "Gemini Web is waiting for your Allow / Deny decision in Chrome." with title "GemiNix - Approval Required""#,
             ]);
             command
         };
@@ -862,7 +862,7 @@ fn notify_approval_required() {
         let mut command = {
             let mut command = Command::new("notify-send");
             command.args([
-                "Geminix - Approval Required",
+                "GemiNix - Approval Required",
                 "Gemini Web is waiting for your Allow / Deny decision in Chrome.",
             ]);
             command

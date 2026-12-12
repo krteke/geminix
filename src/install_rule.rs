@@ -63,7 +63,7 @@ fn install_rule(opts: &InstallRuleOptions, stdout: &mut impl Write) -> io::Resul
             .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", target.display())))?;
         writeln!(
             stdout,
-            "Installed Geminix delegation rule at {}",
+            "Installed GemiNix delegation rule at {}",
             target.display()
         )
     }
@@ -303,7 +303,7 @@ GEMINIX_TASK
     );
     let body = match opts.lang {
         RuleLanguage::Zh => format!(
-            r#"# Geminix 委派规则
+            r#"# GemiNix 委派规则
 
 ## 任务分流
 
@@ -350,7 +350,7 @@ GEMINIX_TASK
 "#
         ),
         RuleLanguage::En => format!(
-            r#"# Geminix delegation rule
+            r#"# GemiNix delegation rule
 
 ## Turn threshold
 
@@ -433,8 +433,8 @@ mod tests {
         let dir = tempdir().unwrap();
         for agent in [RuleAgent::Antigravity, RuleAgent::Claude, RuleAgent::Cursor] {
             for (lang, heading) in [
-                (RuleLanguage::Zh, "# Geminix 委派规则"),
-                (RuleLanguage::En, "# Geminix delegation rule"),
+                (RuleLanguage::Zh, "# GemiNix 委派规则"),
+                (RuleLanguage::En, "# GemiNix delegation rule"),
             ] {
                 let mut opts = options(agent, dir.path());
                 opts.lang = lang;
@@ -618,7 +618,7 @@ mod tests {
         install_rule(&opts, &mut Vec::new()).unwrap();
         let updated = fs::read_to_string(&path).unwrap();
         assert!(updated.starts_with(&format!(
-            "{prefix}\r\n\r\n{CLAUDE_START}\r\n# Geminix delegation rule\r\n"
+            "{prefix}\r\n\r\n{CLAUDE_START}\r\n# GemiNix delegation rule\r\n"
         )));
         assert!(updated.ends_with(&format!("{CLAUDE_END}\r\n{suffix}")));
         assert_eq!(updated.matches(CLAUDE_START).count(), 1);

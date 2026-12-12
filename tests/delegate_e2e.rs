@@ -1167,7 +1167,7 @@ async fn delegate_new_chat_continue_markdown_and_selectors_work() {
         "stderr: {}",
         String::from_utf8_lossy(&out2.stderr)
     );
-    assert!(String::from_utf8_lossy(&out2.stdout).contains("## Geminix Delegate Report"));
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("## GemiNix Delegate Report"));
     assert!(!inserted.lock().unwrap().iter().any(|s| s == "@"));
 }
 
@@ -1229,7 +1229,7 @@ async fn login_approval_and_timeout_exit_cleanly_without_leaking_active_task() {
         String::from_utf8_lossy(&out2.stderr)
     );
     let stderr = String::from_utf8_lossy(&out2.stderr);
-    let notice = "\x07[Geminix] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny.";
+    let notice = "\x07[GemiNix] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny.";
     assert_eq!(stderr.lines().filter(|line| *line == notice).count(), 1);
     let report: Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert_eq!(report["exit_code"], 4);

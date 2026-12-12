@@ -2,7 +2,7 @@
 
 ## Architecture & Modes
 
-Geminix is a single Rust binary (`rmcp` + `axum` + `tokio` + `syn` + `ignore`) that exposes a stateless Streamable HTTP MCP gateway (`2025-11-25` and `2025-03-26`) usable with **any codebase** (Python, TypeScript/JS, Go, Rust, C++, etc.). On `initialize`, `SERVER_INSTRUCTIONS` is automatically injected into the model context.
+GemiNix is a single Rust binary (`rmcp` + `axum` + `tokio` + `syn` + `ignore`) that exposes a stateless Streamable HTTP MCP gateway (`2025-11-25` and `2025-03-26`) usable with **any codebase** (Python, TypeScript/JS, Go, Rust, C++, etc.). On `initialize`, `SERVER_INSTRUCTIONS` is automatically injected into the model context.
 
 ```mermaid
 flowchart TD
@@ -67,13 +67,13 @@ Shipped [`allowlist.toml`](../allowlist.toml) includes only non-mutating presets
 
 ## Compliance & Security Guardrails
 
-Geminix is **not** a private-API wrapper (`batchexecute`), cookie/token harvester (`SNlM0e` / OAuth), multi-account proxy pool, or DOM-injecting browser extension:
+GemiNix is **not** a private-API wrapper (`batchexecute`), cookie/token harvester (`SNlM0e` / OAuth), multi-account proxy pool, or DOM-injecting browser extension:
 
-| Dimension | Geminix Design |
+| Dimension | GemiNix Design |
 |---|---|
 | **Protocol Layer** | **Core MCP Gateway**: 100% official Streamable HTTP MCP (`rmcp` + native `readOnlyHint`/`destructiveHint` + Allow/Deny cards). **Optional `delegate` layer**: loopback-only Chrome CDP (`127.0.0.1`/`localhost`) for prompt input/polling — all tool calls still run over official MCP. |
 | **Credentials & Concurrency** | **Zero credential touch** (never reads cookies/tokens/passwords); single personal signed-in Chrome profile; local task bus enforces one active task at a time (`409 Conflict` on overlap). |
-| **Human-in-the-Loop Red Lines** | Geminix uses the signed-in browser and leaves sign-in, CAPTCHA, and Allow/Deny actions to the user. Sign-in or CAPTCHA blocks and approval timeouts return code `4` (`needs_human`). Model rate limits return code `15` (`rate_limited`). |
+| **Human-in-the-Loop Red Lines** | GemiNix uses the signed-in browser and leaves sign-in, CAPTCHA, and Allow/Deny actions to the user. Sign-in or CAPTCHA blocks and approval timeouts return code `4` (`needs_human`). Model rate limits return code `15` (`rate_limited`). |
 | **Data Path** | Pure local binary, zero third-party relay or telemetry; direct traffic over your own HTTPS tunnel. |
 
 1. **Mode Boundary & ToS Note**: Mode 1 (Local Coding Agent) uses **zero CDP / zero browser automation** and follows [Google's Custom Connected Apps docs](https://support.google.com/gemini/answer/17209137). Mode 2 adds local real-browser input assistance on top of official MCP; platform policies remain governed by Google's Terms of Service — use strictly with your own personal account for normal development.

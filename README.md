@@ -1,6 +1,6 @@
 [简体中文](README.zh-CN.md) | **English**
 
-# Geminix
+# GemiNix
 
 [![CI](https://github.com/krteke/geminix/actions/workflows/ci.yml/badge.svg)](https://github.com/krteke/geminix/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/krteke/geminix?sort=semver)](https://github.com/krteke/geminix/releases/latest)
@@ -10,23 +10,16 @@
 
 Let Claude Code, Cursor, or Antigravity delegate heavy repo work to Gemini Web while spending `0` host tokens waiting — or use Gemini Web directly as your local Coding Agent via official MCP Developer Mode.
 
-<p align="center">
-  <img src="docs/images/demo-2-subagent-split.gif" alt="Geminix subagent delegation demo" width="820">
-</p>
-<p align="center">
-  <img src="docs/images/quota-comparison.png" alt="Geminix quota comparison and dual-mode architecture" width="820">
-</p>
-
 ## Prerequisites
 
-Geminix relies on Google's official Custom MCP Apps / Gemini Apps Developer Mode ([gemini.google.com/devmode](https://gemini.google.com/devmode)). Per Google's requirements, **all four** are mandatory or the Developer Mode entry stays hidden:
+GemiNix relies on Google's official Custom MCP Apps / Gemini Apps Developer Mode ([gemini.google.com/devmode](https://gemini.google.com/devmode)). Per Google's requirements, **all four** are mandatory or the Developer Mode entry stays hidden:
 
 1. **Gemini / Google Account UI language set to English** (`English` / `United States`).
 2. **Account and network in the US region, age 18+.**
 3. **Personal Google account only** (Google Workspace business/education accounts are not supported).
 4. **Gemini Apps Activity / History enabled.**
 
-Google also requires a **public HTTPS Streamable HTTP** endpoint (MCP `2025-03-26`–`2025-11-25`) — direct `localhost` URLs and legacy SSE are not accepted, so pair Geminix with an HTTPS tunnel (`ngrok` recommended, or `cloudflared`). Optional `delegate` mode additionally requires Chrome launched with `--remote-debugging-port=9222` and a separate `--user-data-dir` (required since Chrome 136).
+Google also requires a **public HTTPS Streamable HTTP** endpoint (MCP `2025-03-26`–`2025-11-25`) — direct `localhost` URLs and legacy SSE are not accepted, so pair GemiNix with an HTTPS tunnel (`ngrok` recommended, or `cloudflared`). Optional `delegate` mode additionally requires Chrome launched with `--remote-debugging-port=9222` and a separate `--user-data-dir` (required since Chrome 136).
 
 ## Installation
 
@@ -49,7 +42,8 @@ For building from source (`Rust 1.96+`) and tunnel setup, see [docs/setup.md](do
 6. **Wire up your host agent for automatic delegation**: run `geminix install-rule --agent antigravity --mention <AppName>` (also supports `claude` / `cursor` — writes the rule file with resolved absolute paths and app name), then **start a new chat** in your host agent so it loads the rule automatically (the first time you switch from 8 to 10 tools, refresh/save the app once in Developer Mode).
 
 > [!IMPORTANT]
-> - **You must mention `@<Your App Name>` to invoke MCP tools**: in Gemini Web, include `@<Your App Name>` (the exact Custom MCP App name you registered in Developer Mode) in the **first message of every new chat** to activate Geminix tools; follow-up turns in the same chat do not need `@`. In `delegate` / `install-rule`, pass the same name without `@` via `--mention <AppName>`.
+>
+> - **You must mention `@<Your App Name>` to invoke MCP tools**: in Gemini Web, include `@<Your App Name>` (the exact Custom MCP App name you registered in Developer Mode) in the **first message of every new chat** to activate GemiNix tools; follow-up turns in the same chat do not need `@`. In `delegate` / `install-rule`, pass the same name without `@` via `--mention <AppName>`.
 > - **Host-agent auto-delegation requires installing the rule + opening a new chat**: after running Step 6 (`geminix install-rule`), open a new conversation in Antigravity, Claude Code, or Cursor for automatic delegation to take effect.
 
 > **Troubleshooting**: For Mode 1 (Local Coding Agent), run `geminix doctor --skip-cdp` to check the local gateway (verify the public HTTPS tunnel by requesting `https://<your-domain>/mcp/<key>`); for Mode 2 (`--enable-delegate`), run `geminix doctor` for an end-to-end check.
@@ -77,24 +71,24 @@ This mode adds `get_pending_task`, `report_task_done`, and loopback Chrome CDP f
 
 ## Documentation
 
-| Document | Description |
-|---|---|
-| [docs/setup.md](docs/setup.md) | Prebuilt archives, source builds, ngrok/cloudflared, Gemini Web connection, testing, and troubleshooting |
-| [docs/reference.md](docs/reference.md) | Dual-mode architecture, 8 default and 4 opt-in tools, `allowlist.toml` and `extra_read_roots`, secret redaction, write fences, compare-and-swap (CAS), symbol summaries, and preflight |
-| [docs/delegate-guide.md](docs/delegate-guide.md) | Chrome 136 CDP setup, `--ui-mode` and `--web-model` gates, acceptance, cross-review, batch queues, `--isolate`, `--detach` and `wait`, exit codes including `15`, and `selectors.toml` |
-| [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | Internal developer reference: Chrome CDP contract and DOM selector baseline |
-| [examples/README.md](examples/README.md) | Multi-language `allowlist` variants, host-agent rules, and dispatch script templates |
-| [CHANGELOG.md](CHANGELOG.md) | Release history and version-by-version changes |
+| Document                                                       | Description                                                                                                                                                                            |
+| -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [docs/setup.md](docs/setup.md)                                 | Prebuilt archives, source builds, ngrok/cloudflared, Gemini Web connection, testing, and troubleshooting                                                                               |
+| [docs/reference.md](docs/reference.md)                         | Dual-mode architecture, 8 default and 4 opt-in tools, `allowlist.toml` and `extra_read_roots`, secret redaction, write fences, compare-and-swap (CAS), symbol summaries, and preflight |
+| [docs/delegate-guide.md](docs/delegate-guide.md)               | Chrome 136 CDP setup, `--ui-mode` and `--web-model` gates, acceptance, cross-review, batch queues, `--isolate`, `--detach` and `wait`, exit codes including `15`, and `selectors.toml` |
+| [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | Internal developer reference: Chrome CDP contract and DOM selector baseline                                                                                                            |
+| [examples/README.md](examples/README.md)                       | Multi-language `allowlist` variants, host-agent rules, and dispatch script templates                                                                                                   |
+| [CHANGELOG.md](CHANGELOG.md)                                   | Release history and version-by-version changes                                                                                                                                         |
 
 ## Ecosystem
 
-| Project | Role |
-|---|---|
-| Geminix | Single-binary MCP gateway for local coding and multimodal Gemini Web delegation (Linux-first fork of GemLatch). |
-| GemLatch | Upstream project. [DicSeek/gemlatch](https://github.com/DicSeek/gemlatch) |
-| OrchRuntime | SQLite-backed DAG scheduling for concurrent Codex and Geminix tasks. [DicSeek/orch-runtime](https://github.com/DicSeek/orch-runtime) |
-| tracejit | Deterministic repository preflight, encrypted traces, and release compliance gates. [DicSeek/tracejit](https://github.com/DicSeek/tracejit) |
-| mergetx | Rust declaration-level three-way merges, Cargo validation, and atomic Git ref updates. [DicSeek/mergetx](https://github.com/DicSeek/mergetx) |
+| Project     | Role                                                                                                                                         |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| GemiNix     | Single-binary MCP gateway for local coding and multimodal Gemini Web delegation (Linux-first fork of GemLatch).                              |
+| GemLatch    | Upstream project. [DicSeek/gemlatch](https://github.com/DicSeek/gemlatch)                                                                    |
+| OrchRuntime | SQLite-backed DAG scheduling for concurrent Codex and GemiNix tasks. [DicSeek/orch-runtime](https://github.com/DicSeek/orch-runtime)         |
+| tracejit    | Deterministic repository preflight, encrypted traces, and release compliance gates. [DicSeek/tracejit](https://github.com/DicSeek/tracejit)  |
+| mergetx     | Rust declaration-level three-way merges, Cargo validation, and atomic Git ref updates. [DicSeek/mergetx](https://github.com/DicSeek/mergetx) |
 
 ## License
 
