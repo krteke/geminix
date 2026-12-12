@@ -8,14 +8,14 @@ description: "Quota-first orchestration rule: reserve the host agent for plannin
 > ```bash
 > geminix install-rule --agent antigravity --mention <YourAppName>
 > ```
-> Also supports `--agent claude` and `--agent cursor`, automatically writing to the target rule location with the resolved `<GEMINIX_DIR>` absolute path and app name.
+> Also supports `--agent claude` and `--agent cursor`, automatically writing to the target rule location with the app name and invoking `geminix` directly from `PATH` (no wrapper script required).
 >
 > **Manual install**:
 > - **Antigravity**: When copying to `~/.gemini/config/rules/geminix-delegation.md`, **keep the top YAML frontmatter** (otherwise it is silently ignored); or place directly into `~/.gemini/config/GEMINI.md` without frontmatter.
 > - **Claude Code**: Strip the top YAML frontmatter when pasting into `~/.claude/CLAUDE.md` or project `CLAUDE.md`.
 > - **Cursor**: Save as `.cursor/rules/geminix-delegation.mdc` and adjust the frontmatter to Cursor's format (e.g. `alwaysApply: true`).
 >
-> **Global rule path warning**: When used as a global rule across projects, **you must replace `<GEMINIX_DIR>` with the actual absolute path** to your Geminix folder; otherwise switching to another repository will fail to locate the script. Adjust `--mention` and `--ui-mode` / `--web-model` gates as needed.
+> **Cross-project usage**: Ensure `geminix` is on `PATH`, and adjust `--mention` and `--ui-mode` / `--web-model` gates as needed.
 
 ## 1. Turn Threshold (Direct Execution vs. Delegation)
 
@@ -32,7 +32,7 @@ description: "Quota-first orchestration rule: reserve the host agent for plannin
 
 ## 3. Single-Turn Write + Dispatch (No Split Turns, No Polling)
 
-Combine writing the UTF-8 task file and running the dispatch script into **one shell command** (0 orchestrator tokens spent while waiting; **never** split file creation and dispatch into separate turns, and **never** poll in the background):
+Combine writing the UTF-8 task file and running `geminix delegate` into **one shell command** (0 orchestrator tokens spent while waiting; **never** split file creation and dispatch into separate turns, and **never** poll in the background):
 
 ```bash
 # Linux (Bash): heredoc write + dispatch in one command
@@ -41,13 +41,13 @@ cat <<'EOF' > .geminix/task.md
 # Task Goal
 ...
 EOF
-"<GEMINIX_DIR>/examples/dispatch-delegate.sh" --task-file .geminix/task.md --target-dir "$(pwd)" --mode new --template recon --mention <YourAppName> --auto-switch-workspace --ui-mode task --web-model "Pro,Thinking"
+geminix delegate --task-file .geminix/task.md --target-dir "$(pwd)" --mode new --template recon --mention <YourAppName> --auto-switch-workspace --ui-mode task --web-model "Pro,Thinking"
 
 # Build + acceptance gate + cross-review + fallback models (adjust --web-model to models available in your account, or omit to not enforce)
-"<GEMINIX_DIR>/examples/dispatch-delegate.sh" --task-file .geminix/build.md --target-dir "$(pwd)" --mode new --template build --acceptance "preset:cargo_check" --acceptance "cargo test --locked" --cross-review --fail-on-review-blocker --mention <YourAppName> --auto-switch-workspace --ui-mode task --web-model "Pro,Thinking"
+geminix delegate --task-file .geminix/build.md --target-dir "$(pwd)" --mode new --template build --acceptance "preset:cargo_check" --acceptance "cargo test --locked" --cross-review --fail-on-review-blocker --mention <YourAppName> --auto-switch-workspace --ui-mode task --web-model "Pro,Thinking"
 
 # Sequential batch queue (wakes orchestrator only once when all finish)
-"<GEMINIX_DIR>/examples/dispatch-delegate.sh" --batch-file .geminix/batch.json --stop-on-error --mention <YourAppName> --web-model "Pro,Thinking"
+geminix delegate-batch --batch-file .geminix/batch.json --target-dir "$(pwd)" --auto-switch-workspace --stop-on-error --mention <YourAppName> --web-model "Pro,Thinking"
 ```
 
 - Pass `--mode continue` on rework rounds to reuse the active chat tab without `@`-mentioning again.

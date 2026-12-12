@@ -104,7 +104,6 @@ jobs:
           chmod +x "build/${LINUX_DIR}/geminix"
           cp allowlist.toml "build/${LINUX_DIR}/allowlist.toml"
           cp -r examples/. "build/${LINUX_DIR}/examples/"
-          chmod +x "build/${LINUX_DIR}/examples/dispatch-delegate.sh"
           cp docs/*.md "build/${LINUX_DIR}/docs/"
           cp README.md README.zh-CN.md LICENSE NOTICE "build/${LINUX_DIR}/"
           ( cd build && tar -czf "../out/${LINUX_DIR}.tar.gz" "${LINUX_DIR}" )
@@ -116,7 +115,6 @@ jobs:
           chmod +x "build/${MAC_DIR}/geminix"
           cp allowlist.toml "build/${MAC_DIR}/allowlist.toml"
           cp -r examples/. "build/${MAC_DIR}/examples/"
-          chmod +x "build/${MAC_DIR}/examples/dispatch-delegate.sh"
           cp docs/*.md "build/${MAC_DIR}/docs/"
           cp README.md README.zh-CN.md LICENSE NOTICE "build/${MAC_DIR}/"
           ( cd build && tar -czf "../out/${MAC_DIR}.tar.gz" "${MAC_DIR}" )

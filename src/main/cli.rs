@@ -136,9 +136,6 @@ pub(super) struct InstallRuleArgs {
     /// Project directory for project scope (defaults to the working directory).
     #[arg(long)]
     pub(super) project_dir: Option<PathBuf>,
-    /// Path to the dispatch script (auto-detected alongside the executable or in the source tree).
-    #[arg(long)]
-    pub(super) dispatch_script: Option<PathBuf>,
     #[arg(long)]
     pub(super) ui_mode: Option<String>,
     #[arg(long)]
@@ -200,13 +197,19 @@ pub(super) enum CliFormat {
     Markdown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum CliChatMode {
+    New,
+    Continue,
+}
+
 #[derive(Args)]
 pub(super) struct DelegateArgs {
     /// Path to a markdown/text task specification file.
     #[arg(long, conflicts_with = "prompt")]
     pub(super) task_file: Option<PathBuf>,
     /// Inline task prompt.
-    #[arg(long, conflicts_with = "task_file")]
+    #[arg(long, alias = "task-text", conflicts_with = "task_file")]
     pub(super) prompt: Option<String>,
     /// Repeatable task constraint.
     #[arg(long = "constraint")]
@@ -279,11 +282,14 @@ pub(super) struct DelegateArgs {
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
     /// Start a fresh Gemini Web chat (default).
-    #[arg(long, conflicts_with = "continue_chat")]
+    #[arg(long, conflicts_with_all = ["continue_chat", "mode"])]
     pub(super) new_chat: bool,
     /// Reuse the previous Gemini Web chat tab and skip @-mention.
-    #[arg(long = "continue", conflicts_with = "new_chat")]
+    #[arg(long = "continue", conflicts_with_all = ["new_chat", "mode"])]
     pub(super) continue_chat: bool,
+    /// Chat session mode (`new` or `continue`).
+    #[arg(long, value_enum, conflicts_with_all = ["new_chat", "continue_chat"])]
+    pub(super) mode: Option<CliChatMode>,
     /// Cancel any currently active task before submitting this one.
     #[arg(long)]
     pub(super) force: bool,
@@ -306,8 +312,20 @@ pub(super) struct DelegateArgs {
     #[arg(long)]
     pub(super) selectors: Option<PathBuf>,
     /// Optional target workspace directory; auto-switches gateway before delegating if different.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "target_dir")]
     pub(super) workspace: Option<PathBuf>,
+    /// Target workspace directory for containment preflight (use with --auto-switch-workspace or --allow-cross-root).
+    #[arg(long, conflicts_with = "workspace")]
+    pub(super) target_dir: Option<PathBuf>,
+    /// Automatically switch the gateway workspace if --target-dir is outside the current root.
+    #[arg(long)]
+    pub(super) auto_switch_workspace: bool,
+    /// Allow running even when --target-dir is outside the gateway root (without switching).
+    #[arg(long)]
+    pub(super) allow_cross_root: bool,
+    /// Only run gateway health and workspace preflight checks, print JSON, and exit.
+    #[arg(long)]
+    pub(super) check_only: bool,
     /// Optional path overriding full report JSON output (defaults to .mcp-trash/reports/<task_id>.json).
     #[arg(long)]
     pub(super) report_path: Option<PathBuf>,
@@ -331,8 +349,20 @@ pub(super) struct DelegateArgs {
 #[derive(Args)]
 pub(super) struct DelegateBatchArgs {
     /// Path to JSON batch manifest file.
+    #[arg(long, required_unless_present = "check_only")]
+    pub(super) batch_file: Option<PathBuf>,
+    /// Target workspace directory for containment preflight (use with --auto-switch-workspace or --allow-cross-root).
     #[arg(long)]
-    pub(super) batch_file: PathBuf,
+    pub(super) target_dir: Option<PathBuf>,
+    /// Automatically switch the gateway workspace if --target-dir is outside the current root.
+    #[arg(long)]
+    pub(super) auto_switch_workspace: bool,
+    /// Allow running even when --target-dir is outside the gateway root (without switching).
+    #[arg(long)]
+    pub(super) allow_cross_root: bool,
+    /// Only run gateway health and workspace preflight checks, print JSON, and exit.
+    #[arg(long)]
+    pub(super) check_only: bool,
     /// Local geminix gateway port.
     #[arg(long, default_value_t = 3006)]
     pub(super) port: u16,

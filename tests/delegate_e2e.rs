@@ -2567,9 +2567,6 @@ async fn install_rule_dry_run_and_output_install_the_same_rule() {
     let dir = TempDir::new().unwrap();
     let output_dir = dir.path().join("editor rules");
     let target = output_dir.join("delegation.mdc");
-    let (script_name, mention_flag) = ("dispatch-delegate.sh", "--mention");
-    let script = dir.path().join(script_name);
-    fs::write(&script, "").unwrap();
     let args = vec![
         "install-rule".into(),
         "--agent".into(),
@@ -2578,8 +2575,6 @@ async fn install_rule_dry_run_and_output_install_the_same_rule() {
         "en".into(),
         "--mention".into(),
         "@MY".into(),
-        "--dispatch-script".into(),
-        script.display().to_string(),
         "--output".into(),
         target.display().to_string(),
     ];
@@ -2593,12 +2588,105 @@ async fn install_rule_dry_run_and_output_install_the_same_rule() {
     let rendered = dry_text.strip_prefix(&target_line).unwrap();
     assert!(rendered.starts_with("---\ndescription:"));
     assert!(rendered.contains("alwaysApply: true"));
-    assert!(rendered.contains(script.to_str().unwrap()));
-    assert!(rendered.contains(&format!("{mention_flag} 'MY'")));
+    assert!(rendered.contains("geminix delegate"));
+    assert!(rendered.contains("--mention 'MY'"));
 
     let install = run_cli(args).await;
     assert_eq!(install.status.code(), Some(0));
     assert_eq!(fs::read_to_string(target).unwrap(), rendered);
+}
+
+#[tokio::test]
+async fn delegate_target_dir_check_only_and_batch_auto_switch_work_natively() {
+    let gw = GatewayGuard::spawn(true).await;
+    let outside_ws = TempDir::new().unwrap();
+    let subdir = gw._dir.path().join("root").join("packages").join("sub");
+    fs::create_dir_all(&subdir).unwrap();
+
+    // 1. --check-only on outside dir without flags -> exit 11 (workspace_conflict).
+    let blocked = run_cli(vec![
+        "delegate".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--target-dir".into(),
+        outside_ws.path().display().to_string(),
+        "--check-only".into(),
+    ])
+    .await;
+    assert_eq!(blocked.status.code(), Some(11));
+
+    // 2. --check-only on outside dir with --auto-switch-workspace -> exit 0, will_switch=true.
+    let allowed = run_cli(vec![
+        "delegate".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--target-dir".into(),
+        outside_ws.path().display().to_string(),
+        "--auto-switch-workspace".into(),
+        "--check-only".into(),
+    ])
+    .await;
+    assert_eq!(allowed.status.code(), Some(0));
+    let preflight: Value = serde_json::from_slice(&allowed.stdout).unwrap();
+    assert_eq!(preflight["will_switch"], true);
+    assert_eq!(preflight["is_subdir"], false);
+
+    // 3. --check-only on subdir -> exit 0, is_subdir=true.
+    let sub_check = run_cli(vec![
+        "delegate".into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--target-dir".into(),
+        subdir.display().to_string(),
+        "--check-only".into(),
+    ])
+    .await;
+    assert_eq!(sub_check.status.code(), Some(0));
+    let sub_preflight: Value = serde_json::from_slice(&sub_check.stdout).unwrap();
+    assert_eq!(sub_preflight["is_subdir"], true);
+    assert_eq!(sub_preflight["will_switch"], false);
+
+    // 4. delegate-batch with --target-dir + --auto-switch-workspace switches gateway root.
+    let (batch_cdp, _) = spawn_mock_chrome(gw.port, gw.key.clone(), MockMode::NormalMcp).await;
+    let manifest = gw._dir.path().join("switch_batch.json");
+    fs::write(
+        &manifest,
+        json!({
+            "batch_id": "batch_native_switch",
+            "tasks": [
+                { "id": "step1", "prompt": "Switched batch task", "timeout_sec": 15 }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let batch_out = run_cli(vec![
+        "delegate-batch".into(),
+        "--batch-file".into(),
+        manifest.to_str().unwrap().into(),
+        "--port".into(),
+        gw.port.to_string(),
+        "--cdp-port".into(),
+        batch_cdp.to_string(),
+        "--target-dir".into(),
+        outside_ws.path().display().to_string(),
+        "--auto-switch-workspace".into(),
+    ])
+    .await;
+    assert_eq!(
+        batch_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&batch_out.stderr)
+    );
+    let ws_now =
+        geminix::local_http::get_json::<Value>(gw.port, "/local/workspace", Duration::from_secs(3))
+            .await
+            .unwrap();
+    assert_eq!(
+        fs::canonicalize(ws_now["root"].as_str().unwrap()).unwrap(),
+        fs::canonicalize(outside_ws.path()).unwrap()
+    );
 }
 
 #[tokio::test]

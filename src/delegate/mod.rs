@@ -22,7 +22,7 @@ pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, ru
 pub use report::update_managed_full_report;
 pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
 pub use review::{CrossReviewSummary, parse_review_findings};
-pub use session::is_specific_gemini_chat_url;
+pub use session::{WorkspacePreflight, is_specific_gemini_chat_url};
 pub use worker::{run_delegate_worker, run_wait};
 
 use std::fs;
@@ -98,6 +98,7 @@ pub struct DelegateError {
     pub kind: DelegateErrorKind,
     pub message: String,
     pub retry_after_sec: Option<u64>,
+    pub retryable_cold_start: bool,
 }
 
 impl DelegateError {
@@ -106,7 +107,13 @@ impl DelegateError {
             kind,
             message: message.into(),
             retry_after_sec: None,
+            retryable_cold_start: false,
         }
+    }
+
+    pub fn with_retryable_cold_start(mut self) -> Self {
+        self.retryable_cold_start = true;
+        self
     }
 }
 
@@ -180,6 +187,9 @@ pub struct DelegateOptions {
     pub format: OutputFormat,
     pub selectors_path: Option<PathBuf>,
     pub workspace: Option<PathBuf>,
+    pub target_dir: Option<PathBuf>,
+    pub auto_switch_workspace: bool,
+    pub allow_cross_root: bool,
     pub report_path: Option<PathBuf>,
     pub max_stdout_bytes: usize,
     pub cross_review: bool,
@@ -450,6 +460,58 @@ pub fn emit_error_json(err: &DelegateError) -> String {
         value["retry_after_sec"] = retry.into();
     }
     value.to_string()
+}
+
+pub async fn run_delegate_check_only(
+    port: u16,
+    target_dir: Option<PathBuf>,
+    auto_switch_workspace: bool,
+    allow_cross_root: bool,
+    format: OutputFormat,
+) -> i32 {
+    let resolved_target = match target_dir {
+        Some(dir) => dir,
+        None => match std::env::current_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                let err = DelegateError::new(
+                    DelegateErrorKind::LocalError,
+                    format!("cannot determine working directory: {err}"),
+                );
+                eprintln!("geminix delegate: {}", err.message);
+                if format == OutputFormat::Json {
+                    println!("{}", emit_error_json(&err));
+                }
+                return err.kind.exit_code();
+            }
+        },
+    };
+    let result = async {
+        let health = session::check_gateway_health(port).await?;
+        session::preflight_workspace(
+            &health,
+            Some(&resolved_target),
+            auto_switch_workspace,
+            allow_cross_root,
+        )
+    }
+    .await;
+    match result {
+        Ok(plan) => {
+            println!(
+                "{}",
+                serde_json::to_string(&plan.preflight).unwrap_or_else(|_| "{}".into())
+            );
+            EXIT_COMPLETED
+        }
+        Err(err) => {
+            eprintln!("geminix delegate: {}", err.message);
+            if format == OutputFormat::Json {
+                println!("{}", emit_error_json(&err));
+            }
+            err.kind.exit_code()
+        }
+    }
 }
 
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {

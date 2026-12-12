@@ -6,8 +6,8 @@ use clap::Parser;
 use geminix::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
     DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
-    run_delegate, run_delegate_batch, run_delegate_worker, run_doctor, run_probe_cdp,
-    run_task_cancel, run_task_status, run_task_submit, run_wait, run_workspace_get,
+    run_delegate, run_delegate_batch, run_delegate_check_only, run_delegate_worker, run_doctor,
+    run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait, run_workspace_get,
     run_workspace_set,
 };
 use geminix::guard::ExecutionGuard;
@@ -203,6 +203,17 @@ async fn main() {
                 CliFormat::Json => OutputFormat::Json,
                 CliFormat::Markdown => OutputFormat::Markdown,
             };
+            if args.check_only {
+                let code = run_delegate_check_only(
+                    args.port,
+                    args.target_dir,
+                    args.auto_switch_workspace,
+                    args.allow_cross_root,
+                    format,
+                )
+                .await;
+                std::process::exit(code);
+            }
             let prompt = match resolve_prompt(args.task_file, args.prompt) {
                 Ok(p) => p,
                 Err(error) => {
@@ -214,6 +225,8 @@ async fn main() {
                     std::process::exit(1);
                 }
             };
+            let continue_chat =
+                args.continue_chat || matches!(args.mode, Some(CliChatMode::Continue));
             let mention = args
                 .mention
                 .or_else(|| std::env::var("GEMINIX_MENTION").ok());
@@ -270,7 +283,7 @@ async fn main() {
                 mention,
                 ui_mode,
                 web_model_candidates,
-                continue_chat: args.continue_chat,
+                continue_chat,
                 force: args.force,
                 timeout_sec: args.timeout_sec,
                 approval_timeout_sec: args.approval_timeout_sec,
@@ -279,6 +292,9 @@ async fn main() {
                 format,
                 selectors_path: args.selectors,
                 workspace: args.workspace,
+                target_dir: args.target_dir,
+                auto_switch_workspace: args.auto_switch_workspace,
+                allow_cross_root: args.allow_cross_root,
                 report_path: args.report_path,
                 max_stdout_bytes: args.max_stdout_bytes,
                 cross_review: args.cross_review,
@@ -302,6 +318,28 @@ async fn main() {
                 CliFormat::Json => OutputFormat::Json,
                 CliFormat::Markdown => OutputFormat::Markdown,
             };
+            if args.check_only {
+                let code = run_delegate_check_only(
+                    args.port,
+                    args.target_dir,
+                    args.auto_switch_workspace,
+                    args.allow_cross_root,
+                    format,
+                )
+                .await;
+                std::process::exit(code);
+            }
+            let Some(batch_file) = args.batch_file else {
+                let err = DelegateError::new(
+                    DelegateErrorKind::LocalError,
+                    "--batch-file is required unless --check-only is set",
+                );
+                eprintln!("geminix delegate-batch: {}", err.message);
+                if format == OutputFormat::Json {
+                    println!("{}", emit_error_json(&err));
+                }
+                std::process::exit(1);
+            };
             let mention = args
                 .mention
                 .or_else(|| std::env::var("GEMINIX_MENTION").ok());
@@ -318,7 +356,7 @@ async fn main() {
                 Vec::new()
             };
             let code = run_delegate_batch(BatchCliOptions {
-                batch_file: args.batch_file,
+                batch_file,
                 port: args.port,
                 cdp_port: args.cdp_port,
                 mention,
@@ -329,6 +367,9 @@ async fn main() {
                 report_path: args.report_path,
                 format,
                 selectors_path: args.selectors,
+                target_dir: args.target_dir,
+                auto_switch_workspace: args.auto_switch_workspace,
+                allow_cross_root: args.allow_cross_root,
             })
             .await;
             std::process::exit(code);
@@ -362,7 +403,6 @@ async fn main() {
                 lang: args.lang,
                 scope: args.scope,
                 project_dir: args.project_dir,
-                dispatch_script: args.dispatch_script,
                 ui_mode: args.ui_mode,
                 web_model: args.web_model,
                 output: args.output,

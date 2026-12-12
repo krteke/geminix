@@ -397,6 +397,7 @@ mod tests {
             redaction: None,
             root: Some("/home/user/repo".into()),
             fs_mode: Some("sandbox".into()),
+            unrestricted_fs: Some(false),
         })
     }
 

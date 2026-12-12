@@ -12,7 +12,9 @@ use crate::local_http::get_json;
 use crate::sandbox::strip_verbatim_prefix;
 use crate::task_bus::TaskTemplate;
 
-use super::session::HealthResponse;
+use super::session::{
+    HealthResponse, check_gateway_health, preflight_workspace, switch_gateway_workspace,
+};
 use super::watchdog::execute_delegate_internal;
 use super::{
     DelegateError, DelegateErrorKind, EXIT_CANCELLED, EXIT_CDP_UNAVAILABLE, EXIT_COMPLETED,
@@ -107,6 +109,9 @@ pub struct BatchCliOptions {
     pub report_path: Option<PathBuf>,
     pub format: OutputFormat,
     pub selectors_path: Option<PathBuf>,
+    pub target_dir: Option<PathBuf>,
+    pub auto_switch_workspace: bool,
+    pub allow_cross_root: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -400,12 +405,64 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         .unwrap_or_else(generate_batch_id);
     let global_stop_on_error = cli.stop_on_error || manifest.stop_on_error.unwrap_or(false);
 
+    let mut auto_acceptance_cwd = None;
+    let mut switched_root: Option<PathBuf> = None;
+    if cli.target_dir.is_some() || cli.auto_switch_workspace || cli.allow_cross_root {
+        let target_dir = match cli.target_dir.clone() {
+            Some(dir) => dir,
+            None => match std::env::current_dir() {
+                Ok(dir) => dir,
+                Err(err) => {
+                    let de = DelegateError::new(
+                        DelegateErrorKind::LocalError,
+                        format!("cannot determine working directory: {err}"),
+                    );
+                    eprintln!("geminix delegate-batch: {}", de.message);
+                    if cli.format == OutputFormat::Json {
+                        println!("{}", emit_error_json(&de));
+                    }
+                    return de.kind.exit_code();
+                }
+            },
+        };
+        let preflight_res = async {
+            let health = check_gateway_health(cli.port).await?;
+            let plan = preflight_workspace(
+                &health,
+                Some(&target_dir),
+                cli.auto_switch_workspace,
+                cli.allow_cross_root,
+            )?;
+            let switched = match plan.will_switch_to {
+                Some(ref target) => Some(switch_gateway_workspace(cli.port, target).await?),
+                None => None,
+            };
+            Ok::<_, DelegateError>((plan.auto_acceptance_cwd, switched))
+        }
+        .await;
+        match preflight_res {
+            Ok((auto_cwd, switched)) => {
+                auto_acceptance_cwd = auto_cwd;
+                switched_root = switched;
+            }
+            Err(de) => {
+                eprintln!("geminix delegate-batch: {}", de.message);
+                if cli.format == OutputFormat::Json {
+                    println!("{}", emit_error_json(&de));
+                }
+                return de.kind.exit_code();
+            }
+        }
+    }
+
     let health_root = get_json::<HealthResponse>(cli.port, "/health", Duration::from_secs(2))
         .await
         .ok()
         .and_then(|h| h.root)
         .map(PathBuf::from);
-    let report_workspace_root = manifest.defaults.workspace.clone().or(health_root);
+    let report_workspace_root = switched_root
+        .or(manifest.defaults.workspace.clone())
+        .or(health_root);
 
     let default_models = if !cli.web_model_candidates.is_empty() {
         cli.web_model_candidates.clone()
@@ -469,12 +526,19 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             .attach_any
             .or(manifest.defaults.attach_any)
             .unwrap_or(false);
+        let item_acceptance_cwd = item.acceptance_cwd.or_else(|| {
+            if item.workspace.is_none() && !item.acceptance.is_empty() {
+                auto_acceptance_cwd.clone()
+            } else {
+                None
+            }
+        });
         let item_opts = super::DelegateOptions {
             prompt,
             constraints: item.constraint,
             acceptance_criteria: item.acceptance_note,
             acceptance_commands: item.acceptance,
-            acceptance_cwd: item.acceptance_cwd,
+            acceptance_cwd: item_acceptance_cwd,
             acceptance_timeout_sec: item
                 .acceptance_timeout_sec
                 .or(manifest.defaults.acceptance_timeout_sec)
@@ -513,6 +577,9 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             workspace: item
                 .workspace
                 .or_else(|| manifest.defaults.workspace.clone()),
+            target_dir: None,
+            auto_switch_workspace: false,
+            allow_cross_root: false,
             report_path: None,
             max_stdout_bytes: cli.max_stdout_bytes,
             cross_review: item

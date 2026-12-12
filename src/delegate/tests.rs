@@ -223,3 +223,57 @@ fn parses_and_clamps_ready_timeout_secs() {
     assert_eq!(parse_ready_timeout_secs(Some("45")), 45);
     assert_eq!(parse_ready_timeout_secs(Some("999")), 300);
 }
+
+#[test]
+fn preflight_workspace_checks_containment_subdirs_and_switch_flags() {
+    use super::session::{HealthResponse, preflight_workspace};
+
+    let root = tempdir().unwrap();
+    let subdir = root.path().join("crates").join("app");
+    fs::create_dir_all(&subdir).unwrap();
+    let outside = tempdir().unwrap();
+
+    let health = HealthResponse {
+        status: "ok".into(),
+        version: Some("0.6.5".into()),
+        tools: Some(10),
+        delegate: Some(true),
+        redaction: Some(true),
+        root: Some(root.path().display().to_string()),
+        fs_mode: Some("sandbox".into()),
+        unrestricted_fs: Some(false),
+    };
+
+    // Subdirectory inside root sets is_subdir and auto_acceptance_cwd.
+    let sub_plan = preflight_workspace(&health, Some(&subdir), false, false).unwrap();
+    assert!(sub_plan.preflight.is_subdir);
+    assert!(!sub_plan.preflight.will_switch);
+    assert_eq!(sub_plan.auto_acceptance_cwd.as_deref(), Some("crates/app"));
+
+    // Outside root without override fails with WorkspaceConflict (exit 11).
+    let err = preflight_workspace(&health, Some(outside.path()), false, false).unwrap_err();
+    assert_eq!(err.kind, DelegateErrorKind::WorkspaceConflict);
+    assert_eq!(err.kind.exit_code(), EXIT_WORKSPACE_CONFLICT);
+
+    // Outside root with auto_switch_workspace schedules hot-switch.
+    let switch_plan = preflight_workspace(&health, Some(outside.path()), true, false).unwrap();
+    assert!(switch_plan.preflight.will_switch);
+    assert_eq!(
+        switch_plan.will_switch_to,
+        Some(fs::canonicalize(outside.path()).unwrap())
+    );
+
+    // Outside root with allow_cross_root succeeds without switching.
+    let cross_plan = preflight_workspace(&health, Some(outside.path()), false, true).unwrap();
+    assert!(!cross_plan.preflight.will_switch);
+    assert!(cross_plan.will_switch_to.is_none());
+
+    // Unrestricted fs skips containment rejection.
+    let mut unrestricted = health.clone();
+    unrestricted.fs_mode = Some("unrestricted".into());
+    unrestricted.unrestricted_fs = Some(true);
+    let unrestricted_plan =
+        preflight_workspace(&unrestricted, Some(outside.path()), false, false).unwrap();
+    assert!(!unrestricted_plan.preflight.will_switch);
+    assert!(unrestricted_plan.preflight.unrestricted_fs);
+}

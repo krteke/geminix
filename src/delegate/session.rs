@@ -10,7 +10,8 @@ use tempfile::NamedTempFile;
 
 use crate::cdp::{CdpClient, CdpTarget, open_tab};
 use crate::gemini_dom::{DomError, DomSelectors, probe_page};
-use crate::local_http::{LocalHttpError, post_json};
+use crate::local_http::{LocalHttpError, get_json, post_json};
+use crate::sandbox::strip_verbatim_prefix;
 use crate::task_bus::{McpHeartbeat, TaskRecord, TaskStatus};
 
 use super::{DelegateError, DelegateErrorKind, GEMINI_APP_URL};
@@ -48,6 +49,194 @@ pub(super) struct HealthResponse {
     pub(super) root: Option<String>,
     #[serde(default)]
     pub(super) fs_mode: Option<String>,
+    #[serde(default)]
+    pub(super) unrestricted_fs: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkspacePreflight {
+    pub ok: bool,
+    pub gateway_root: String,
+    pub target_dir: String,
+    pub fs_mode: String,
+    pub unrestricted_fs: bool,
+    pub will_switch: bool,
+    pub is_subdir: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct WorkspacePreflightPlan {
+    pub(super) preflight: WorkspacePreflight,
+    pub(super) will_switch_to: Option<PathBuf>,
+    pub(super) auto_acceptance_cwd: Option<String>,
+}
+
+pub(super) async fn check_gateway_health(port: u16) -> Result<HealthResponse, DelegateError> {
+    let health = match get_json::<HealthResponse>(port, "/health", Duration::from_secs(3)).await {
+        Ok(h) if h.status == "ok" => h,
+        Ok(_) => {
+            return Err(DelegateError::new(
+                DelegateErrorKind::GatewayUnreachable,
+                format!("gateway on port {port} is not healthy"),
+            ));
+        }
+        Err(err) => {
+            return Err(DelegateError::new(
+                DelegateErrorKind::GatewayUnreachable,
+                format!("cannot reach gateway on 127.0.0.1:{port}: {err}"),
+            ));
+        }
+    };
+    if !health.delegate.unwrap_or(false) {
+        return Err(DelegateError::new(
+            DelegateErrorKind::GatewayUnreachable,
+            format!("gateway on port {port} has delegate disabled; restart with --enable-delegate"),
+        ));
+    }
+    Ok(health)
+}
+
+pub(super) fn preflight_workspace(
+    health: &HealthResponse,
+    target_dir: Option<&Path>,
+    auto_switch_workspace: bool,
+    allow_cross_root: bool,
+) -> Result<WorkspacePreflightPlan, DelegateError> {
+    let unrestricted_fs = health.unrestricted_fs.unwrap_or(false)
+        || health.fs_mode.as_deref() == Some("unrestricted");
+    let fs_mode = health.fs_mode.clone().unwrap_or_else(|| {
+        if unrestricted_fs {
+            "unrestricted"
+        } else {
+            "sandbox"
+        }
+        .to_owned()
+    });
+    let gateway_root_raw = health.root.clone().unwrap_or_default();
+
+    let Some(target) = target_dir else {
+        return Ok(WorkspacePreflightPlan {
+            preflight: WorkspacePreflight {
+                ok: true,
+                gateway_root: gateway_root_raw.clone(),
+                target_dir: gateway_root_raw,
+                fs_mode,
+                unrestricted_fs,
+                will_switch: false,
+                is_subdir: false,
+            },
+            will_switch_to: None,
+            auto_acceptance_cwd: None,
+        });
+    };
+
+    let target_real = match fs::canonicalize(target) {
+        Ok(p) if p.is_dir() => strip_verbatim_prefix(p),
+        Ok(p) => {
+            return Err(DelegateError::new(
+                DelegateErrorKind::LocalError,
+                format!("--target-dir is not a directory: {}", p.display()),
+            ));
+        }
+        Err(err) => {
+            return Err(DelegateError::new(
+                DelegateErrorKind::LocalError,
+                format!("target directory not found ({}): {err}", target.display()),
+            ));
+        }
+    };
+
+    let mut will_switch = false;
+    let mut is_subdir = false;
+    let mut auto_acceptance_cwd = None;
+    let mut will_switch_to = None;
+
+    if !gateway_root_raw.is_empty() {
+        let root_path = Path::new(&gateway_root_raw);
+        let root_real = fs::canonicalize(root_path)
+            .map(strip_verbatim_prefix)
+            .unwrap_or_else(|_| strip_verbatim_prefix(root_path));
+        is_subdir = target_real != root_real && target_real.starts_with(&root_real);
+        let inside = target_real == root_real || is_subdir;
+        if is_subdir {
+            auto_acceptance_cwd = target_real
+                .strip_prefix(&root_real)
+                .ok()
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty());
+        }
+        if !inside && !unrestricted_fs {
+            if auto_switch_workspace {
+                will_switch = true;
+                will_switch_to = Some(target_real.clone());
+            } else if !allow_cross_root {
+                return Err(DelegateError::new(
+                    DelegateErrorKind::WorkspaceConflict,
+                    format!(
+                        "TargetDir '{}' is outside gateway root '{}'. Pass --auto-switch-workspace or --allow-cross-root to override.",
+                        target_real.display(),
+                        root_real.display()
+                    ),
+                ));
+            }
+        }
+    }
+
+    Ok(WorkspacePreflightPlan {
+        preflight: WorkspacePreflight {
+            ok: true,
+            gateway_root: gateway_root_raw,
+            target_dir: target_real.display().to_string(),
+            fs_mode,
+            unrestricted_fs,
+            will_switch,
+            is_subdir,
+        },
+        will_switch_to,
+        auto_acceptance_cwd,
+    })
+}
+
+pub(super) async fn switch_gateway_workspace(
+    port: u16,
+    target_dir: &Path,
+) -> Result<PathBuf, DelegateError> {
+    let canonical_target = match fs::canonicalize(target_dir) {
+        Ok(p) if p.is_dir() => strip_verbatim_prefix(p),
+        Ok(p) => {
+            return Err(DelegateError::new(
+                DelegateErrorKind::LocalError,
+                format!("workspace is not a directory: {}", p.display()),
+            ));
+        }
+        Err(err) => {
+            return Err(DelegateError::new(
+                DelegateErrorKind::LocalError,
+                format!("invalid workspace {}: {err}", target_dir.display()),
+            ));
+        }
+    };
+    match post_json::<Value>(
+        port,
+        "/local/workspace",
+        &json!({ "root": canonical_target.display().to_string() }),
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(resp) => Ok(resp
+            .get("root")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or(canonical_target)),
+        Err(err) => Err(classify_http_error(
+            &err,
+            &format!(
+                "failed to switch workspace to {}",
+                canonical_target.display()
+            ),
+        )),
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]

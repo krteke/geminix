@@ -6,11 +6,8 @@ use std::path::{Path, PathBuf, absolute};
 use clap::ValueEnum;
 use tempfile::NamedTempFile;
 
-use crate::sandbox::strip_verbatim_prefix;
-
 const CLAUDE_START: &str = "<!-- GEMINIX_DELEGATION_RULE:START -->";
 const CLAUDE_END: &str = "<!-- GEMINIX_DELEGATION_RULE:END -->";
-const DISPATCH_SCRIPT: &str = "dispatch-delegate.sh";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum RuleAgent {
@@ -38,7 +35,6 @@ pub struct InstallRuleOptions {
     pub lang: RuleLanguage,
     pub scope: Option<RuleScope>,
     pub project_dir: Option<PathBuf>,
-    pub dispatch_script: Option<PathBuf>,
     pub ui_mode: Option<String>,
     pub web_model: Option<String>,
     pub output: Option<PathBuf>,
@@ -58,26 +54,8 @@ pub fn run_install_rule(opts: InstallRuleOptions) -> i32 {
 
 fn install_rule(opts: &InstallRuleOptions, stdout: &mut impl Write) -> io::Result<()> {
     let target = resolve_target(opts)?;
-    let script = match &opts.dispatch_script {
-        Some(path) => absolute(path).map(strip_verbatim_prefix)?,
-        None => {
-            let exe = env::current_exe()?;
-            let exe_dir = exe
-                .parent()
-                .ok_or_else(|| io::Error::other("executable has no parent directory"))?;
-            let (path, found) = find_dispatch_script(exe_dir);
-            if !found {
-                eprintln!(
-                    "geminix install-rule: warning: dispatch script was not found. Using {}. Pass --dispatch-script <path> to override.",
-                    path.display()
-                );
-            }
-            path
-        }
-    };
     guard_runtime_credentials(&target)?;
-    guard_runtime_credentials(&script)?;
-    let rule = render_rule(opts, &script)?;
+    let rule = render_rule(opts)?;
     if opts.dry_run {
         write!(stdout, "Target: {}\n\n{rule}", target.display())
     } else {
@@ -143,24 +121,6 @@ fn home_dir() -> io::Result<PathBuf> {
     absolute(home)
 }
 
-fn find_dispatch_script(exe_dir: &Path) -> (PathBuf, bool) {
-    let local = exe_dir.join("examples").join(DISPATCH_SCRIPT);
-    if local.is_file() {
-        return (strip_verbatim_prefix(local), true);
-    }
-    if matches!(
-        exe_dir.file_name().and_then(|n| n.to_str()),
-        Some("debug" | "release")
-    ) && let Some(root) = exe_dir.ancestors().nth(2)
-    {
-        let in_source_tree = root.join("examples").join(DISPATCH_SCRIPT);
-        if in_source_tree.is_file() {
-            return (strip_verbatim_prefix(in_source_tree), true);
-        }
-    }
-    (strip_verbatim_prefix(local), false)
-}
-
 fn guard_runtime_credentials(path: &Path) -> io::Result<()> {
     fn reserved(path: &Path) -> bool {
         path.parent()
@@ -178,7 +138,7 @@ fn guard_runtime_credentials(path: &Path) -> io::Result<()> {
     }
     if reserved(path) || fs::canonicalize(path).is_ok_and(|path| reserved(&path)) {
         return Err(io::Error::other(
-            "runtime credential files cannot be used as rule or dispatch script paths",
+            "runtime credential files cannot be used as rule paths",
         ));
     }
     Ok(())
@@ -294,14 +254,9 @@ fn shell_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn render_rule(opts: &InstallRuleOptions, script: &Path) -> io::Result<String> {
-    let script = script
-        .to_str()
-        .filter(|s| !s.chars().any(unsafe_line_char))
-        .ok_or_else(|| io::Error::other("--dispatch-script must be a single-line UTF-8 path"))?;
+fn render_rule(opts: &InstallRuleOptions) -> io::Result<String> {
     let mention = validate_arg("--mention", &opts.mention)?;
     let mention = validate_arg("--mention", mention.strip_prefix('@').unwrap_or(mention))?;
-    let script = shell_literal(script);
     let mention = shell_literal(mention);
     let (recon, acceptance, review, continuation, mut dispatch) = (
         "--template recon",
@@ -309,7 +264,7 @@ fn render_rule(opts: &InstallRuleOptions, script: &Path) -> io::Result<String> {
         "--cross-review",
         "--mode continue",
         format!(
-            "bash {script} --task-file \"$task_file\" --target-dir \"$PWD\" --mode new --template build --acceptance 'preset:cargo_check' --mention {mention} --auto-switch-workspace"
+            "geminix delegate --task-file \"$task_file\" --target-dir \"$PWD\" --mode new --template build --acceptance 'preset:cargo_check' --mention {mention} --auto-switch-workspace"
         ),
     );
     for (option, value) in [
@@ -362,7 +317,7 @@ GEMINIX_TASK
 
 ## 单轮派发
 
-在一次终端调用中写入 UTF-8 任务文件并调用派发脚本。等待脚本返回紧凑 JSON，禁止轮询。替换示例的任务正文和验收命令。侦察阶段使用 `{recon}` 并省略 `{acceptance}`。
+在一次终端调用中写入 UTF-8 任务文件并调用 `geminix delegate`。等待命令返回紧凑 JSON，禁止轮询。替换示例的任务正文和验收命令。侦察阶段使用 `{recon}` 并省略 `{acceptance}`。
 
 {snippet}
 
@@ -409,7 +364,7 @@ GEMINIX_TASK
 
 ## Single-turn dispatch
 
-Write the UTF-8 task file and run the dispatch script in one terminal call. Wait for its compact JSON result without polling. Replace the example task text and acceptance command. For recon, use `{recon}` and omit `{acceptance}`.
+Write the UTF-8 task file and run `geminix delegate` in one terminal call. Wait for its compact JSON result without polling. Replace the example task text and acceptance command. For recon, use `{recon}` and omit `{acceptance}`.
 
 {snippet}
 
@@ -465,7 +420,6 @@ mod tests {
             lang: RuleLanguage::Zh,
             scope: None,
             project_dir: Some(dir.into()),
-            dispatch_script: Some(dir.join("path with spaces").join(DISPATCH_SCRIPT)),
             ui_mode: None,
             web_model: None,
             output: None,
@@ -487,8 +441,7 @@ mod tests {
                 opts.mention = " @MY ".into();
                 opts.ui_mode = Some("task".into());
                 opts.web_model = Some("Pro,Thinking".into());
-                let script = opts.dispatch_script.as_deref().unwrap();
-                let rule = render_rule(&opts, script).unwrap();
+                let rule = render_rule(&opts).unwrap();
 
                 match agent {
                     RuleAgent::Antigravity => {
@@ -525,7 +478,7 @@ mod tests {
                 ];
                 for expected in [
                     heading,
-                    &shell_literal(script.to_str().unwrap()),
+                    "geminix delegate",
                     &format!(
                         "{mention} 'MY' {auto_switch_workspace} {ui_mode} 'task' {web_model} 'Pro,Thinking'"
                     ),
@@ -644,27 +597,6 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_discovery_orders_portable_source_tree_and_fallback_paths() {
-        let dir = tempdir().unwrap();
-        let source = dir.path().join("examples").join(DISPATCH_SCRIPT);
-        fs::create_dir_all(source.parent().unwrap()).unwrap();
-        fs::write(&source, "").unwrap();
-        for profile in ["debug", "release"] {
-            let exe_dir = dir.path().join("target").join(profile);
-            let portable = exe_dir.join("examples").join(DISPATCH_SCRIPT);
-            assert_eq!(find_dispatch_script(&exe_dir), (source.clone(), true));
-            fs::create_dir_all(portable.parent().unwrap()).unwrap();
-            fs::write(&portable, "").unwrap();
-            assert_eq!(find_dispatch_script(&exe_dir), (portable, true));
-        }
-        let exe_dir = dir.path().join("bin");
-        assert_eq!(
-            find_dispatch_script(&exe_dir),
-            (exe_dir.join("examples").join(DISPATCH_SCRIPT), false)
-        );
-    }
-
-    #[test]
     fn claude_appends_idempotently_and_updates_only_its_block() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("CLAUDE.md");
@@ -732,7 +664,7 @@ mod tests {
 
             opts.force = true;
             install_rule(&opts, &mut Vec::new()).unwrap();
-            let expected = render_rule(&opts, opts.dispatch_script.as_deref().unwrap()).unwrap();
+            let expected = render_rule(&opts).unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), expected);
             opts.force = false;
             install_rule(&opts, &mut Vec::new()).unwrap();

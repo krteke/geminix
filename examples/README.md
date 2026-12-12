@@ -10,4 +10,3 @@ The repository root [`allowlist.toml`](../allowlist.toml) is the **ready-to-use 
 | [`allowlist.writable.toml`](allowlist.writable.toml) | Opt-in writable Rust/Git presets | Adds mutating `cargo_any` (`build`/`check`/`clippy`/`fmt`/`run`/`test`) and `git_any` (19 local subcommands); neither is snapshotted or valid for `verify` |
 | [`delegation-rule.md`](delegation-rule.md) | Host-agent delegation rule (中文) | Global/project rule for Antigravity, Claude Code, or Cursor (or install via `geminix install-rule`) |
 | [`delegation-rule.en.md`](delegation-rule.en.md) | Host-agent delegation rule (English) | English equivalent of `delegation-rule.md` |
-| [`dispatch-delegate.sh`](dispatch-delegate.sh) | Single-turn dispatch wrapper (Linux) | Host-agent helper wrapping `geminix delegate` / `delegate-batch` (health check, workspace switch, cold-start retry) |

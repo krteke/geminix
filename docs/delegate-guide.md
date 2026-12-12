@@ -27,7 +27,7 @@ geminix --root /path/to/your/project --allowlist ./allowlist.toml --key-file ./s
 
 ### 1.3 `geminix install-rule` 一键安装主 Agent 全局规则
 
-无需手动复制模板并替换绝对路径，直接运行 `geminix install-rule` 即可把委派规则写入对应宿主 Agent 的规则位置（自动填入当前 `geminix` 所在目录绝对路径与 `--mention` 名称）：
+无需手动复制模板并修改路径，直接运行 `geminix install-rule` 即可把委派规则写入对应宿主 Agent 的规则位置（直接调用 `geminix delegate` 并自动填入 `--mention` 名称）：
 
 ```bash
 geminix install-rule --agent antigravity --mention <YourAppName>
@@ -238,18 +238,13 @@ file_input = ['input[type="file"][name="Filedata"]', 'images-files-uploader inpu
 attachment_preview = ['uploader-file-preview', '[data-test-id*="file-preview"]', '.file-preview-chip', 'file-preview', 'gem-media-attachment']
 ```
 
-## 5. 开箱即用模板（省额委派规则与单回合派单脚本）
+## 5. 开箱即用模板（省额委派规则与原生派单能力）
 
-仓库 `examples/` 目录内置了可直接复用的委派规则与单回合派单脚本：
+仓库 `examples/` 目录内置了可直接复用的委派规则模板，所有单回合预检、工作区切换与冷启动重试均已内建在 `geminix delegate` / `geminix delegate-batch` 中：
 
-- **委派规则模板**：[`examples/delegation-rule.md`](../examples/delegation-rule.md)（中文）与 [`examples/delegation-rule.en.md`](../examples/delegation-rule.en.md)（English），可直接复制到 Antigravity（`~/.gemini/config/rules/`）、Claude Code（`CLAUDE.md`）或 Cursor（`.cursor/rules/`），并按需调整项目路径、Mention 名称与 `--ui-mode` / `--web-model` 门禁。
-- **单回合派单脚本**：[`examples/dispatch-delegate.sh`](../examples/dispatch-delegate.sh)（Linux Bash）
+- **委派规则模板**：[`examples/delegation-rule.md`](../examples/delegation-rule.md)（中文）与 [`examples/delegation-rule.en.md`](../examples/delegation-rule.en.md)（English），可直接通过 `geminix install-rule` 安装，或复制到 Antigravity（`~/.gemini/config/rules/`）、Claude Code（`CLAUDE.md`）或 Cursor（`.cursor/rules/`），并按需调整 Mention 名称与 `--ui-mode` / `--web-model` 门禁。
 
-脚本会绕过代理检查 `/health`（不可达返回 `10`），并校验目标目录（越出 `gateway_root` 返回 `11`）。目标目录位于 `gateway_root` 的子目录且传了 `--acceptance` 时，脚本默认用仓库相对路径填充 `--acceptance-cwd`。`--auto-switch-workspace` 支持单任务与 `--batch-file` 模式热切工作区。
-
-脚本支持 `--template` / `--task-text` / `--acceptance` / `--cross-review` / `--batch-file` / `--ui-mode` / `--web-model`。可通过 `GEMINIX_WEB_MODEL` 或参数指定模型。
-
-单任务模式还透传 `--isolate`、`--base-ref`、`--export-patch-only`、`--share-cargo-target`、`--detach`、`--allow-write` 和 `--forbid-write`，可重复传入相应选项。前台新对话遇到输入框冷启动超时（退出码 `1` 或 `12`）时，脚本会自动重试一次。
+`geminix delegate` / `geminix delegate-batch` 原生支持 `--target-dir`、`--auto-switch-workspace`、`--allow-cross-root` 与 `--check-only`：会检查 `/health`（不可达返回 `10`）与工作区边界（越出 `gateway_root` 返回 `11`），当 `--target-dir` 位于 `gateway_root` 子目录且传了 `--acceptance` 时默认自动推导相对 `--acceptance-cwd`，并在单任务及 `delegate-batch` 模式下支持 `--auto-switch-workspace` 热切工作区；新对话冷启动遇到输入框超时时会自动进行 1 次退避重试。
 
 ## 6. FAQ：为什么 Gemini 网页端会一直弹 Allow / Deny 授权窗口？如何减少弹窗？
 

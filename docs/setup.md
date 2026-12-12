@@ -40,7 +40,7 @@ Produces `target/release/geminix` (Linux/macOS).
 
 | Directory | Audience & Role | Files |
 |---|---|---|
-| `examples/` | **Opt-in delegation & allowlist templates** — copied/adapted for host agents (Claude Code / Cursor / Antigravity) | `dispatch-delegate.sh`, `delegation-rule*.md`, `allowlist.*.toml` (see [examples/README.md](../examples/README.md)) |
+| `examples/` | **Opt-in delegation & allowlist templates** — copied/adapted for host agents (Claude Code / Cursor / Antigravity) | `delegation-rule*.md`, `allowlist.*.toml` (see [examples/README.md](../examples/README.md)) |
 
 Runtime artifacts (`.runtime/secret.key`, `.runtime/current-mcp-url.txt`, logs, PIDs) are stored under `.runtime/` (gitignored).
 
@@ -73,7 +73,7 @@ google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.geminix-chrom
 
 ![Demo 1: @geminix local coding agent & official Allow/Deny card](images/demo-1-coding-agent.gif)
 
-For host-agent subagent wiring (Chrome 136 CDP, `examples/delegation-rule*.md`, `examples/dispatch-delegate.sh`, `workspace set`), see [delegate-guide.md](delegate-guide.md).
+For host-agent subagent wiring (Chrome 136 CDP, `examples/delegation-rule*.md`, `geminix delegate --auto-switch-workspace`, `workspace set`), see [delegate-guide.md](delegate-guide.md).
 
 ## Troubleshooting
 

@@ -26,10 +26,10 @@ use super::report::{
 };
 use super::review::run_cross_review;
 use super::session::{
-    DelegateSession, FinalizeRemoteInput, HealthResponse, SubmitResponse, TaskEnvelope,
-    WebSessionMeta, cancel_remote, classify_dom_error, classify_http_error, finalize_remote,
-    is_specific_gemini_chat_url, load_session, maybe_update_session_chat_url,
-    refresh_final_chat_url, save_session, select_or_open_tab,
+    DelegateSession, FinalizeRemoteInput, SubmitResponse, TaskEnvelope, WebSessionMeta,
+    cancel_remote, check_gateway_health, classify_dom_error, classify_http_error, finalize_remote,
+    is_specific_gemini_chat_url, load_session, maybe_update_session_chat_url, preflight_workspace,
+    refresh_final_chat_url, save_session, select_or_open_tab, switch_gateway_workspace,
 };
 use super::{
     DelegateError, DelegateErrorKind, DelegateOptions, EXIT_NEEDS_HUMAN, EXIT_REVIEW_REJECTED,
@@ -294,6 +294,17 @@ impl PreparedDelegate {
 pub(super) async fn execute_delegate_internal(
     opts: DelegateOptions,
 ) -> Result<DelegateReport, DelegateError> {
+    let can_retry_cold_start = !opts.continue_chat && !opts.detach && opts.batch_id.is_none();
+    match Box::pin(execute_delegate_once(opts.clone())).await {
+        Err(err) if can_retry_cold_start && err.retryable_cold_start => {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Box::pin(execute_delegate_once(opts)).await
+        }
+        other => other,
+    }
+}
+
+async fn execute_delegate_once(opts: DelegateOptions) -> Result<DelegateReport, DelegateError> {
     let prepared = Box::pin(prepare_delegate(opts)).await?;
     Box::pin(execute_prepared(prepared)).await
 }
@@ -304,32 +315,8 @@ pub(super) async fn prepare_delegate(
     let selectors = DomSelectors::load_optional(opts.selectors_path.as_deref())
         .map_err(|err| DelegateError::new(DelegateErrorKind::LocalError, err.to_string()))?;
 
-    let health =
-        match get_json::<HealthResponse>(opts.port, "/health", Duration::from_secs(3)).await {
-            Ok(h) if h.status == "ok" => h,
-            Ok(_) => {
-                return Err(DelegateError::new(
-                    DelegateErrorKind::GatewayUnreachable,
-                    format!("gateway on port {} is not healthy", opts.port),
-                ));
-            }
-            Err(err) => {
-                return Err(DelegateError::new(
-                    DelegateErrorKind::GatewayUnreachable,
-                    format!("cannot reach gateway on 127.0.0.1:{}: {err}", opts.port),
-                ));
-            }
-        };
-    if !health.delegate.unwrap_or(false) {
-        return Err(DelegateError::new(
-            DelegateErrorKind::GatewayUnreachable,
-            format!(
-                "gateway on port {} has delegate disabled; restart with --enable-delegate",
-                opts.port
-            ),
-        ));
-    }
-    let mut workspace_root = health.root.map(PathBuf::from);
+    let health = check_gateway_health(opts.port).await?;
+    let mut workspace_root = health.root.clone().map(PathBuf::from);
     if let Some(target_ws) = &opts.workspace {
         let canonical_target = match fs::canonicalize(target_ws) {
             Ok(p) if p.is_dir() => strip_verbatim_prefix(p),
@@ -350,41 +337,27 @@ pub(super) async fn prepare_delegate(
             .as_deref()
             .and_then(|p| fs::canonicalize(p).ok())
             .map(strip_verbatim_prefix);
-        let same = current_norm.as_ref().is_some_and(|cur| {
-            if cfg!(windows) {
-                cur.to_string_lossy()
-                    .eq_ignore_ascii_case(&canonical_target.to_string_lossy())
-            } else {
-                cur == &canonical_target
-            }
-        });
+        let same = current_norm
+            .as_ref()
+            .is_some_and(|cur| cur == &canonical_target);
         if !same {
-            match post_json::<Value>(
-                opts.port,
-                "/local/workspace",
-                &json!({ "root": canonical_target.display().to_string() }),
-                Duration::from_secs(5),
-            )
-            .await
-            {
-                Ok(resp) => {
-                    let new_root = resp
-                        .get("root")
-                        .and_then(Value::as_str)
-                        .map(PathBuf::from)
-                        .unwrap_or(canonical_target);
-                    workspace_root = Some(new_root);
-                }
-                Err(err) => {
-                    return Err(classify_http_error(
-                        &err,
-                        &format!(
-                            "failed to switch workspace to {}",
-                            canonical_target.display()
-                        ),
-                    ));
-                }
-            }
+            workspace_root = Some(switch_gateway_workspace(opts.port, &canonical_target).await?);
+        }
+    } else if let Some(target_dir) = opts.target_dir.clone() {
+        let plan = preflight_workspace(
+            &health,
+            Some(&target_dir),
+            opts.auto_switch_workspace,
+            opts.allow_cross_root,
+        )?;
+        if opts.acceptance_cwd.is_none()
+            && !opts.acceptance_commands.is_empty()
+            && let Some(auto_cwd) = plan.auto_acceptance_cwd
+        {
+            opts.acceptance_cwd = Some(auto_cwd);
+        }
+        if let Some(switch_target) = plan.will_switch_to {
+            workspace_root = Some(switch_gateway_workspace(opts.port, &switch_target).await?);
         }
     }
 
@@ -722,18 +695,21 @@ impl DelegatePage<'_> {
                 interactive_ready_streak = 0;
             }
             if Instant::now() >= ready_deadline {
-                return Err(StartError::Delegate(DelegateError::new(
-                    DelegateErrorKind::CdpUnavailable,
-                    format!(
-                        "Gemini Web input box did not become ready within {}s (ready_state={:?}, input_ready={}, ui_mode={:?}, web_model={:?}, url={:?})",
-                        ready_timeout.as_secs(),
-                        probe.ready_state,
-                        probe.input_ready,
-                        probe.ui_mode,
-                        probe.web_model,
-                        probe.url
-                    ),
-                )));
+                return Err(StartError::Delegate(
+                    DelegateError::new(
+                        DelegateErrorKind::CdpUnavailable,
+                        format!(
+                            "Gemini Web input box did not become ready within {}s (ready_state={:?}, input_ready={}, ui_mode={:?}, web_model={:?}, url={:?})",
+                            ready_timeout.as_secs(),
+                            probe.ready_state,
+                            probe.input_ready,
+                            probe.ui_mode,
+                            probe.web_model,
+                            probe.url
+                        ),
+                    )
+                    .with_retryable_cold_start(),
+                ));
             }
             tokio::time::sleep(Duration::from_millis(400)).await;
         };

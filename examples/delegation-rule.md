@@ -8,14 +8,14 @@ description: "Quota-first orchestration rule: reserve the host agent for plannin
 > ```bash
 > geminix install-rule --agent antigravity --mention <YourAppName>
 > ```
-> 同样支持 `--agent claude` 与 `--agent cursor`，会自动写入对应规则位置并填入 `<GEMINIX_DIR>` 绝对路径与 App 名称。
+> 同样支持 `--agent claude` 与 `--agent cursor`，会自动写入对应规则位置并填入 App 名称；规则直接调用 `PATH` 中的 `geminix` 命令，无需额外脚本或目录路径配置。
 >
 > **手动安装**：
 > - **Antigravity**：复制到 `~/.gemini/config/rules/geminix-delegation.md` 时**必须保留顶部 YAML frontmatter**（缺省会被静默忽略）；或者直接放入免 frontmatter 的 `~/.gemini/config/GEMINI.md`。
 > - **Claude Code**：粘贴到 `~/.claude/CLAUDE.md` 或项目 `CLAUDE.md` 时去掉顶部 YAML frontmatter。
 > - **Cursor**：保存为 `.cursor/rules/geminix-delegation.mdc` 并按 Cursor 格式调整 frontmatter（如 `alwaysApply: true`）。
 >
-> **跨项目全局规则必改**：下方命令中的 `<GEMINIX_DIR>` 用作全局规则时**必须替换为 Geminix 解压或仓库的实际绝对路径**，否则切到其他项目会找不到脚本。按需微调 `--mention` 名称及 `--ui-mode` / `--web-model` 门禁参数。
+> **跨项目使用**：直接确保 `geminix` 已在 `PATH` 中，并按需微调 `--mention` 名称及 `--ui-mode` / `--web-model` 门禁参数。
 
 ## 1. 回合阈值（何时自己做 vs 坚决外包）
 
@@ -32,7 +32,7 @@ description: "Quota-first orchestration rule: reserve the host agent for plannin
 
 ## 3. 单回合写任务书 + 派单（严禁拆轮、严禁轮询）
 
-将编写 UTF-8 任务书与调用派单脚本合并为**同一条 shell 命令**（等待期间上层 Agent `0` Token；**严禁**先单独写文件再另起一回合派单，**严禁**后台轮询状态）：
+将编写 UTF-8 任务书与调用 `geminix delegate` 合并为**同一条 shell 命令**（等待期间上层 Agent `0` Token；**严禁**先单独写文件再另起一回合派单，**严禁**后台轮询状态）：
 
 ```bash
 # Linux (Bash)：一条命令内 heredoc 写任务书 + 派单
@@ -41,13 +41,13 @@ cat <<'EOF' > .geminix/task.md
 # 任务目标
 ...
 EOF
-"<GEMINIX_DIR>/examples/dispatch-delegate.sh" --task-file .geminix/task.md --target-dir "$(pwd)" --mode new --template recon --mention <YourAppName> --auto-switch-workspace --ui-mode task --web-model "Pro,Thinking"
+geminix delegate --task-file .geminix/task.md --target-dir "$(pwd)" --mode new --template recon --mention <YourAppName> --auto-switch-workspace --ui-mode task --web-model "Pro,Thinking"
 
 # 施工 + 验收门 + 交叉审查 + 候选模型回退（--web-model 按实际可用模型调整，或留空不强制）
-"<GEMINIX_DIR>/examples/dispatch-delegate.sh" --task-file .geminix/build.md --target-dir "$(pwd)" --mode new --template build --acceptance "preset:cargo_check" --acceptance "cargo test --locked" --cross-review --fail-on-review-blocker --mention <YourAppName> --auto-switch-workspace --ui-mode task --web-model "Pro,Thinking"
+geminix delegate --task-file .geminix/build.md --target-dir "$(pwd)" --mode new --template build --acceptance "preset:cargo_check" --acceptance "cargo test --locked" --cross-review --fail-on-review-blocker --mention <YourAppName> --auto-switch-workspace --ui-mode task --web-model "Pro,Thinking"
 
 # 批量独立子任务队列（全部完成后只唤醒一次）
-"<GEMINIX_DIR>/examples/dispatch-delegate.sh" --batch-file .geminix/batch.json --stop-on-error --mention <YourAppName> --web-model "Pro,Thinking"
+geminix delegate-batch --batch-file .geminix/batch.json --target-dir "$(pwd)" --auto-switch-workspace --stop-on-error --mention <YourAppName> --web-model "Pro,Thinking"
 ```
 
 - 返工时传 `--mode continue` 复用当前会话（自动跳过 `@` 唤醒）。
