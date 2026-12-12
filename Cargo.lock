@@ -580,7 +580,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "gemlatch"
+name = "geminix"
 version = "0.6.5"
 dependencies = [
  "axum",
@@ -611,7 +611,6 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "toml",
- "windows-sys",
 ]
 
 [[package]]

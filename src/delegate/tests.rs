@@ -58,7 +58,7 @@ fn session_chat_url_updates_only_for_specific_urls_without_regression() {
     let mut session = DelegateSession {
         target_id: "TAB_1".into(),
         chat_url: "https://gemini.google.com/app".into(),
-        mentioned_app: Some("gemlatch".into()),
+        mentioned_app: Some("geminix".into()),
         ui_mode: Some("task".into()),
         web_model: Some("Hydrogen".into()),
         updated_at: "t0".into(),

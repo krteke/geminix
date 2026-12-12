@@ -88,8 +88,7 @@ pub struct ShellExecArgs {
     pub command: String,
     /// Relative working directory, default workspace root.
     pub subpath: Option<String>,
-    #[cfg_attr(windows, doc = "powershell (default), cmd, or sh.")]
-    #[cfg_attr(not(windows), doc = "sh (default) or powershell (requires pwsh).")]
+    /// Shell interpreter; only "sh" is supported (default).
     pub shell: Option<Shell>,
     /// Default 60000; values above 300000 are capped; zero is rejected.
     pub timeout_ms: Option<u64>,

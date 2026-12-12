@@ -8,13 +8,9 @@ use tempfile::NamedTempFile;
 
 use crate::sandbox::strip_verbatim_prefix;
 
-const CLAUDE_START: &str = "<!-- GEMLATCH_DELEGATION_RULE:START -->";
-const CLAUDE_END: &str = "<!-- GEMLATCH_DELEGATION_RULE:END -->";
-const DISPATCH_SCRIPT: &str = if cfg!(windows) {
-    "dispatch-delegate.ps1"
-} else {
-    "dispatch-delegate.sh"
-};
+const CLAUDE_START: &str = "<!-- GEMINIX_DELEGATION_RULE:START -->";
+const CLAUDE_END: &str = "<!-- GEMINIX_DELEGATION_RULE:END -->";
+const DISPATCH_SCRIPT: &str = "dispatch-delegate.sh";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum RuleAgent {
@@ -54,7 +50,7 @@ pub fn run_install_rule(opts: InstallRuleOptions) -> i32 {
     match install_rule(&opts, &mut io::stdout().lock()) {
         Ok(()) => 0,
         Err(err) => {
-            eprintln!("gemlatch install-rule: {err}");
+            eprintln!("geminix install-rule: {err}");
             1
         }
     }
@@ -72,7 +68,7 @@ fn install_rule(opts: &InstallRuleOptions, stdout: &mut impl Write) -> io::Resul
             let (path, found) = find_dispatch_script(exe_dir);
             if !found {
                 eprintln!(
-                    "gemlatch install-rule: warning: dispatch script was not found. Using {}. Pass --dispatch-script <path> to override.",
+                    "geminix install-rule: warning: dispatch script was not found. Using {}. Pass --dispatch-script <path> to override.",
                     path.display()
                 );
             }
@@ -89,7 +85,7 @@ fn install_rule(opts: &InstallRuleOptions, stdout: &mut impl Write) -> io::Resul
             .map_err(|err| io::Error::new(err.kind(), format!("{}: {err}", target.display())))?;
         writeln!(
             stdout,
-            "Installed GemLatch delegation rule at {}",
+            "Installed Geminix delegation rule at {}",
             target.display()
         )
     }
@@ -110,7 +106,7 @@ fn resolve_target(opts: &InstallRuleOptions) -> io::Result<PathBuf> {
                 .join(".gemini")
                 .join("config")
                 .join("rules")
-                .join("gemlatch-delegation.md"),
+                .join("geminix-delegation.md"),
             RuleAgent::Claude => home_dir()?.join(".claude").join("CLAUDE.md"),
             RuleAgent::Cursor => {
                 return Err(io::Error::other(
@@ -127,31 +123,22 @@ fn resolve_target(opts: &InstallRuleOptions) -> io::Result<PathBuf> {
                 RuleAgent::Antigravity => base
                     .join(".agents")
                     .join("rules")
-                    .join("gemlatch-delegation.md"),
+                    .join("geminix-delegation.md"),
                 RuleAgent::Claude => base.join("CLAUDE.md"),
                 RuleAgent::Cursor => base
                     .join(".cursor")
                     .join("rules")
-                    .join("gemlatch-delegation.mdc"),
+                    .join("geminix-delegation.mdc"),
             }
         }
     })
 }
 
 fn home_dir() -> io::Result<PathBuf> {
-    let vars = if cfg!(windows) {
-        ["USERPROFILE", "HOME"]
-    } else {
-        ["HOME", "USERPROFILE"]
-    };
-    let home = vars
-        .into_iter()
-        .filter_map(env::var_os)
-        .find(|value| !value.is_empty())
+    let home = env::var_os("HOME")
+        .filter(|value| !value.is_empty())
         .ok_or_else(|| {
-            io::Error::other(
-                "home directory unavailable. Set HOME or USERPROFILE, or pass --output <path>.",
-            )
+            io::Error::other("home directory unavailable. Set HOME, or pass --output <path>.")
         })?;
     absolute(home)
 }
@@ -304,19 +291,7 @@ fn validate_arg<'a>(option: &str, value: &'a str) -> io::Result<&'a str> {
 }
 
 fn shell_literal(value: &str) -> String {
-    let quoted = if cfg!(windows) {
-        let mut escaped = String::new();
-        for ch in value.chars() {
-            escaped.push(ch);
-            if matches!(ch, '\'' | '‘' | '’' | '‚' | '‛') {
-                escaped.push(ch);
-            }
-        }
-        escaped
-    } else {
-        value.replace('\'', "'\\''")
-    };
-    format!("'{quoted}'")
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn render_rule(opts: &InstallRuleOptions, script: &Path) -> io::Result<String> {
@@ -328,35 +303,22 @@ fn render_rule(opts: &InstallRuleOptions, script: &Path) -> io::Result<String> {
     let mention = validate_arg("--mention", mention.strip_prefix('@').unwrap_or(mention))?;
     let script = shell_literal(script);
     let mention = shell_literal(mention);
-    let (recon, acceptance, review, continuation, mut dispatch) = if cfg!(windows) {
-        (
-            "-Template recon",
-            "-Acceptance",
-            "-CrossReview",
-            "-Mode continue",
-            format!(
-                "& {script} -TaskFile $taskFile -TargetDir (Get-Location).Path -Mode new -Template build -Acceptance 'preset:cargo_check' -Mention {mention} -AutoSwitchWorkspace"
-            ),
-        )
-    } else {
-        (
-            "--template recon",
-            "--acceptance",
-            "--cross-review",
-            "--mode continue",
-            format!(
-                "bash {script} --task-file \"$task_file\" --target-dir \"$PWD\" --mode new --template build --acceptance 'preset:cargo_check' --mention {mention} --auto-switch-workspace"
-            ),
-        )
-    };
-    for (option, ps_flag, value) in [
-        ("--ui-mode", "-UiMode", opts.ui_mode.as_deref()),
-        ("--web-model", "-WebModel", opts.web_model.as_deref()),
+    let (recon, acceptance, review, continuation, mut dispatch) = (
+        "--template recon",
+        "--acceptance",
+        "--cross-review",
+        "--mode continue",
+        format!(
+            "bash {script} --task-file \"$task_file\" --target-dir \"$PWD\" --mode new --template build --acceptance 'preset:cargo_check' --mention {mention} --auto-switch-workspace"
+        ),
+    );
+    for (option, value) in [
+        ("--ui-mode", opts.ui_mode.as_deref()),
+        ("--web-model", opts.web_model.as_deref()),
     ] {
         if let Some(value) = value {
-            let flag = if cfg!(windows) { ps_flag } else { option };
             dispatch.push_str(&format!(
-                " {flag} {}",
+                " {option} {}",
                 shell_literal(validate_arg(option, value)?)
             ));
         }
@@ -372,40 +334,21 @@ fn render_rule(opts: &InstallRuleOptions, script: &Path) -> io::Result<String> {
             "Implement the scoped change from recon. State the scope, constraints, and acceptance criteria.",
         ),
     };
-    let snippet = if cfg!(windows) {
-        format!(
-            r#"```powershell
-$taskFile = [IO.Path]::GetTempFileName()
-try {{
-    $taskText = @'
-{task_text}
-'@
-    [IO.File]::WriteAllText($taskFile, $taskText)
-    {dispatch}
-    $dispatchExit = $LASTEXITCODE
-}} finally {{
-    Remove-Item -LiteralPath $taskFile
-}}
-exit $dispatchExit
-```"#
-        )
-    } else {
-        format!(
-            r#"```bash
+    let snippet = format!(
+        r#"```bash
 (
   task_file=$(mktemp) || exit
   trap 'rm -f -- "$task_file"' EXIT
-  cat >"$task_file" <<'GEMLATCH_TASK' || exit
+  cat >"$task_file" <<'GEMINIX_TASK' || exit
 {task_text}
-GEMLATCH_TASK
+GEMINIX_TASK
   {dispatch}
 )
 ```"#
-        )
-    };
+    );
     let body = match opts.lang {
         RuleLanguage::Zh => format!(
-            r#"# GemLatch 委派规则
+            r#"# Geminix 委派规则
 
 ## 任务分流
 
@@ -452,7 +395,7 @@ GEMLATCH_TASK
 "#
         ),
         RuleLanguage::En => format!(
-            r#"# GemLatch delegation rule
+            r#"# Geminix delegation rule
 
 ## Turn threshold
 
@@ -518,7 +461,7 @@ mod tests {
     fn options(agent: RuleAgent, dir: &Path) -> InstallRuleOptions {
         InstallRuleOptions {
             agent,
-            mention: "gemlatch".into(),
+            mention: "geminix".into(),
             lang: RuleLanguage::Zh,
             scope: None,
             project_dir: Some(dir.into()),
@@ -536,8 +479,8 @@ mod tests {
         let dir = tempdir().unwrap();
         for agent in [RuleAgent::Antigravity, RuleAgent::Claude, RuleAgent::Cursor] {
             for (lang, heading) in [
-                (RuleLanguage::Zh, "# GemLatch 委派规则"),
-                (RuleLanguage::En, "# GemLatch delegation rule"),
+                (RuleLanguage::Zh, "# Geminix 委派规则"),
+                (RuleLanguage::En, "# Geminix delegation rule"),
             ] {
                 let mut opts = options(agent, dir.path());
                 opts.lang = lang;
@@ -571,27 +514,15 @@ mod tests {
                     web_model,
                     cross_review,
                     acceptance,
-                ] = if cfg!(windows) {
-                    [
-                        "-TaskFile",
-                        "-Mention",
-                        "-AutoSwitchWorkspace",
-                        "-UiMode",
-                        "-WebModel",
-                        "-CrossReview",
-                        "-Acceptance",
-                    ]
-                } else {
-                    [
-                        "--task-file",
-                        "--mention",
-                        "--auto-switch-workspace",
-                        "--ui-mode",
-                        "--web-model",
-                        "--cross-review",
-                        "--acceptance",
-                    ]
-                };
+                ] = [
+                    "--task-file",
+                    "--mention",
+                    "--auto-switch-workspace",
+                    "--ui-mode",
+                    "--web-model",
+                    "--cross-review",
+                    "--acceptance",
+                ];
                 for expected in [
                     heading,
                     &shell_literal(script.to_str().unwrap()),
@@ -661,7 +592,7 @@ mod tests {
                 home.join(".gemini")
                     .join("config")
                     .join("rules")
-                    .join("gemlatch-delegation.md"),
+                    .join("geminix-delegation.md"),
             ),
             (RuleAgent::Claude, home.join(".claude").join("CLAUDE.md")),
         ] {
@@ -682,7 +613,7 @@ mod tests {
                 dir.path()
                     .join(".agents")
                     .join("rules")
-                    .join("gemlatch-delegation.md"),
+                    .join("geminix-delegation.md"),
             ),
             (RuleAgent::Claude, dir.path().join("CLAUDE.md")),
             (
@@ -690,7 +621,7 @@ mod tests {
                 dir.path()
                     .join(".cursor")
                     .join("rules")
-                    .join("gemlatch-delegation.mdc"),
+                    .join("geminix-delegation.mdc"),
             ),
         ] {
             let mut opts = options(agent, dir.path());
@@ -755,7 +686,7 @@ mod tests {
         install_rule(&opts, &mut Vec::new()).unwrap();
         let updated = fs::read_to_string(&path).unwrap();
         assert!(updated.starts_with(&format!(
-            "{prefix}\r\n\r\n{CLAUDE_START}\r\n# GemLatch delegation rule\r\n"
+            "{prefix}\r\n\r\n{CLAUDE_START}\r\n# Geminix delegation rule\r\n"
         )));
         assert!(updated.ends_with(&format!("{CLAUDE_END}\r\n{suffix}")));
         assert_eq!(updated.matches(CLAUDE_START).count(), 1);

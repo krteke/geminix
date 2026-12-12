@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Single-turn dispatch helper for `gemlatch delegate` on Linux / macOS.
+# Single-turn dispatch helper for `geminix delegate` on Linux / macOS.
 set -euo pipefail
 
 TASK_FILE=""
@@ -24,10 +24,10 @@ DELEGATE_ARGS=()
 DETACH=0
 BATCH_FILE=""
 STOP_ON_ERROR=0
-MENTION="${GEMLATCH_MENTION:-gemlatch}"
-UI_MODE="${GEMLATCH_UI_MODE:-}"
-WEB_MODEL="${GEMLATCH_WEB_MODEL:-}"
-GEMLATCH_BIN="${GEMLATCH_BIN:-}"
+MENTION="${GEMINIX_MENTION:-geminix}"
+UI_MODE="${GEMINIX_UI_MODE:-}"
+WEB_MODEL="${GEMINIX_WEB_MODEL:-}"
+GEMINIX_BIN="${GEMINIX_BIN:-}"
 TIMEOUT_SEC=600
 APPROVAL_TIMEOUT_SEC=180
 PORT=3006
@@ -65,7 +65,7 @@ while [[ $# -gt 0 ]]; do
     --mention) MENTION="$2"; shift 2 ;;
     --ui-mode) UI_MODE="$2"; shift 2 ;;
     --web-model) WEB_MODEL="$2"; shift 2 ;;
-    --gemlatch-bin) GEMLATCH_BIN="$2"; shift 2 ;;
+    --geminix-bin) GEMINIX_BIN="$2"; shift 2 ;;
     --timeout-sec) TIMEOUT_SEC="$2"; shift 2 ;;
     --approval-timeout-sec) APPROVAL_TIMEOUT_SEC="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
@@ -102,7 +102,7 @@ else
       echo '{"ok":false,"exit_code":1,"error":"missing_task_input","message":"Provide --task-file, --task-text, or --batch-file"}'
       exit 1
     fi
-    TEMP_TASK_FILE="$(mktemp "${TMPDIR:-/tmp}/gemlatch-task.XXXXXX.md")"
+    TEMP_TASK_FILE="$(mktemp "${TMPDIR:-/tmp}/geminix-task.XXXXXX.md")"
     printf '%s' "$TASK_TEXT" > "$TEMP_TASK_FILE"
     TASK_FILE="$TEMP_TASK_FILE"
   elif [[ ! -f "$TASK_FILE" ]]; then
@@ -128,27 +128,27 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [[ -n "$GEMLATCH_BIN" ]]; then
-  BIN_PATH="$GEMLATCH_BIN"
-elif command -v gemlatch >/dev/null 2>&1; then
-  BIN_PATH="$(command -v gemlatch)"
-elif [[ -x "$SCRIPT_DIR/../gemlatch" ]]; then
-  BIN_PATH="$SCRIPT_DIR/../gemlatch"
-elif [[ -x "$SCRIPT_DIR/../target/release/gemlatch" ]]; then
-  BIN_PATH="$SCRIPT_DIR/../target/release/gemlatch"
+if [[ -n "$GEMINIX_BIN" ]]; then
+  BIN_PATH="$GEMINIX_BIN"
+elif command -v geminix >/dev/null 2>&1; then
+  BIN_PATH="$(command -v geminix)"
+elif [[ -x "$SCRIPT_DIR/../geminix" ]]; then
+  BIN_PATH="$SCRIPT_DIR/../geminix"
+elif [[ -x "$SCRIPT_DIR/../target/release/geminix" ]]; then
+  BIN_PATH="$SCRIPT_DIR/../target/release/geminix"
 else
-  echo '{"ok":false,"error":"gemlatch_not_found","message":"Cannot locate gemlatch binary via --gemlatch-bin, GEMLATCH_BIN, PATH, ../gemlatch, or ../target/release/gemlatch"}'
+  echo '{"ok":false,"error":"geminix_not_found","message":"Cannot locate geminix binary via --geminix-bin, GEMINIX_BIN, PATH, ../geminix, or ../target/release/geminix"}'
   exit 1
 fi
 
 if [[ ! -x "$BIN_PATH" ]]; then
-  echo "{\"ok\":false,\"error\":\"gemlatch_not_executable\",\"message\":\"Binary is not executable: $BIN_PATH\"}"
+  echo "{\"ok\":false,\"error\":\"geminix_not_executable\",\"message\":\"Binary is not executable: $BIN_PATH\"}"
   exit 1
 fi
 
 HEALTH_URL="http://127.0.0.1:${PORT}/health"
 if ! HEALTH_RAW="$(curl --noproxy '*' -fsS --max-time 3 "$HEALTH_URL" 2>/dev/null)"; then
-  echo "{\"ok\":false,\"exit_code\":10,\"error\":\"gateway_unreachable\",\"message\":\"Cannot reach gemlatch gateway at ${HEALTH_URL}\"}"
+  echo "{\"ok\":false,\"exit_code\":10,\"error\":\"gateway_unreachable\",\"message\":\"Cannot reach geminix gateway at ${HEALTH_URL}\"}"
   exit 10
 fi
 

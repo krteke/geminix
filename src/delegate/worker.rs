@@ -63,30 +63,6 @@ fn spawn_worker(prepared: &PreparedDelegate) -> io::Result<u32> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::Foundation::{
-            HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
-        };
-        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
-        // A caller using Command::output waits for EOF. An inherited copy of
-        // the dispatcher's pipe could keep the caller waiting until task exit.
-        for handle in [
-            io::stdin().as_raw_handle(),
-            io::stdout().as_raw_handle(),
-            io::stderr().as_raw_handle(),
-        ] {
-            if !handle.is_null()
-                && handle != INVALID_HANDLE_VALUE
-                && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -293,7 +269,7 @@ pub async fn run_wait(port: u16, id: &str, timeout: u64, format: OutputFormat) -
             if format == OutputFormat::Json {
                 println!("{}", emit_error_json(&error));
             } else {
-                eprintln!("gemlatch wait: {}", error.message);
+                eprintln!("geminix wait: {}", error.message);
             }
             error.kind.exit_code()
         }

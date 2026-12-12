@@ -323,14 +323,13 @@ mod mcp_tests {
         drop(lock);
     }
 
-    #[cfg(windows)]
     #[tokio::test]
     async fn shell_mcp_call_can_run_longer_than_the_ordinary_twenty_second_guard() {
         let (_directory, server) = server_with_shell();
         let mut request = CallToolRequestParams::new("shell_exec");
         request.arguments = Some(
             serde_json::from_value(serde_json::json!({
-                "command": "Start-Sleep -Seconds 21; [Console]::Write('completed after 20s')",
+                "command": "sleep 21; printf 'completed after 20s'",
                 "timeout_ms": 25_000,
             }))
             .unwrap(),

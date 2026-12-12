@@ -124,7 +124,7 @@ impl RuntimeState {
                 return Err(io::Error::other("invalid isolation lease roots"));
             }
             if let Some(isolation) = &lease.isolation
-                && (isolation.branch != format!("gemlatch/{}", lease.task_id)
+                && (isolation.branch != format!("geminix/{}", lease.task_id)
                     || !isolation.worktree_path.is_absolute()
                     || !isolation.repo_root.is_absolute()
                     || isolation.worktree_path.file_name().and_then(|p| p.to_str())
@@ -270,17 +270,7 @@ pub fn new_managed_id() -> String {
 
 pub fn make_directory(path: &Path) -> io::Result<PathBuf> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_dir() => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                if metadata.file_attributes() & 0x0400 != 0 {
-                    return Err(io::Error::other(
-                        "runtime path must not be a link or reparse point",
-                    ));
-                }
-            }
-        }
+        Ok(metadata) if metadata.file_type().is_dir() => {}
         Ok(_) => {
             return Err(io::Error::other(
                 "runtime path must be an ordinary directory",
@@ -292,13 +282,7 @@ pub fn make_directory(path: &Path) -> io::Result<PathBuf> {
     let canonical = fs::canonicalize(path)?;
     if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
         let expected = fs::canonicalize(parent)?.join(name);
-        #[cfg(windows)]
-        let same_path = canonical
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&expected.to_string_lossy());
-        #[cfg(not(windows))]
-        let same_path = canonical == expected;
-        if !same_path {
+        if canonical != expected {
             return Err(io::Error::other(
                 "runtime directory resolves through a link",
             ));
@@ -351,28 +335,6 @@ fn process_alive(pid: u32) -> bool {
             || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
 }
 
-#[cfg(windows)]
-fn process_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    if pid == 0 {
-        return false;
-    }
-    // A process that denies inspection may still own the lease.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied;
-        }
-        let mut exit = 0;
-        let alive = GetExitCodeProcess(handle, &mut exit) != 0 && exit == 259;
-        CloseHandle(handle);
-        alive
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::make_directory;
@@ -388,45 +350,5 @@ mod tests {
         fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(make_directory(&link).is_err());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn accepts_existing_directory_with_different_input_case() {
-        let temp = tempdir().unwrap();
-        let actual = temp.path().join("GemLatch");
-        fs::create_dir(&actual).unwrap();
-        let requested = temp.path().join("gemlatch");
-        assert_eq!(
-            make_directory(&requested).unwrap(),
-            fs::canonicalize(actual).unwrap()
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn rejects_junction_runtime_directory() {
-        let temp = tempdir().unwrap();
-        let target = temp.path().join("target");
-        let junction = temp.path().join("junction");
-        fs::create_dir(&target).unwrap();
-        let output = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&junction)
-            .arg(&target)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "mklink /J failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let err = make_directory(&junction).unwrap_err();
-        let _ = fs::remove_dir(&junction);
-        assert!(
-            err.to_string().contains("ordinary directory")
-                || err.to_string().contains("reparse point"),
-            "{err}"
-        );
     }
 }

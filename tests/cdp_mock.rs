@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use gemlatch::cdp::{CdpClient, CdpError, validate_loopback_ws};
-use gemlatch::gemini_dom::{DomError, DomSelectors, attach_files};
-use gemlatch::local_http::validate_loopback_host;
+use geminix::cdp::{CdpClient, CdpError, validate_loopback_ws};
+use geminix::gemini_dom::{DomError, DomSelectors, attach_files};
+use geminix::local_http::validate_loopback_host;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;

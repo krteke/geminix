@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use gemlatch::exec::{AllowlistExecutor, ExecStatus};
-use gemlatch::state::{CheckStatus, WorkspaceLedger};
-use gemlatch::tools::*;
+use geminix::exec::{AllowlistExecutor, ExecStatus};
+use geminix::state::{CheckStatus, WorkspaceLedger};
+use geminix::tools::*;
 use tempfile::{TempDir, tempdir};
 use tokio_util::sync::CancellationToken;
 
@@ -877,7 +877,7 @@ fn binary_startup_fails_closed_for_missing_malformed_or_in_root_allowlist() {
     let temp = tempdir().unwrap();
     let root = temp.path().join("root");
     fs::create_dir(&root).unwrap();
-    let binary = env!("CARGO_BIN_EXE_gemlatch");
+    let binary = env!("CARGO_BIN_EXE_geminix");
     let run = |allowlist: &Path| {
         Command::new(binary)
             .arg("--root")
@@ -945,11 +945,7 @@ struct NativeFixture {
 impl NativeFixture {
     fn compile() -> Self {
         let build = tempdir().unwrap();
-        let program = build.path().join(if cfg!(windows) {
-            "process-fixture.exe"
-        } else {
-            "process-fixture"
-        });
+        let program = build.path().join("process-fixture");
         let result = Command::new("rustc")
             .arg("--edition=2024")
             .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/support/process_fixture.rs"))

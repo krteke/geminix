@@ -3,9 +3,9 @@ use std::io;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use gemlatch::delegate::MAX_COMPACT_REPORT_BYTES;
-use gemlatch::install_rule::{RuleAgent, RuleLanguage, RuleScope};
-use gemlatch::task_bus::{
+use geminix::delegate::MAX_COMPACT_REPORT_BYTES;
+use geminix::install_rule::{RuleAgent, RuleLanguage, RuleScope};
+use geminix::task_bus::{
     DEFAULT_ACCEPTANCE_TIMEOUT_SEC, DEFAULT_MAX_ACCEPTANCE_RETRIES, TaskTemplate,
 };
 
@@ -59,7 +59,7 @@ pub(super) struct Cli {
     pub(super) rotate_key: bool,
 }
 
-pub(super) fn parse_read_root_arg(raw: &str) -> Result<gemlatch::sandbox::ReadRootSpec, String> {
+pub(super) fn parse_read_root_arg(raw: &str) -> Result<geminix::sandbox::ReadRootSpec, String> {
     if raw.is_empty() {
         return Err("--read-root value cannot be empty".into());
     }
@@ -73,12 +73,12 @@ pub(super) fn parse_read_root_arg(raw: &str) -> Result<gemlatch::sandbox::ReadRo
         if alias.is_empty() || dir.is_empty() {
             return Err(format!("invalid --read-root '{raw}': expected alias=DIR"));
         }
-        return Ok(gemlatch::sandbox::ReadRootSpec {
+        return Ok(geminix::sandbox::ReadRootSpec {
             alias: Some(alias.to_owned()),
             path: PathBuf::from(dir),
         });
     }
-    Ok(gemlatch::sandbox::ReadRootSpec {
+    Ok(geminix::sandbox::ReadRootSpec {
         alias: None,
         path: PathBuf::from(raw),
     })
@@ -117,7 +117,7 @@ pub(super) enum Commands {
     },
     /// Diagnose the local gateway, public tunnel, Chrome CDP, and Gemini Web readiness.
     Doctor(DoctorArgs),
-    /// Install a GemLatch delegation rule for Antigravity, Claude Code, or Cursor.
+    /// Install a Geminix delegation rule for Antigravity, Claude Code, or Cursor.
     InstallRule(InstallRuleArgs),
 }
 
@@ -126,7 +126,7 @@ pub(super) struct InstallRuleArgs {
     #[arg(long, value_enum)]
     pub(super) agent: RuleAgent,
     /// Gemini Web tool mention, with or without a leading @.
-    #[arg(long, default_value = "gemlatch")]
+    #[arg(long, default_value = "geminix")]
     pub(super) mention: String,
     #[arg(long, value_enum, default_value = "zh")]
     pub(super) lang: RuleLanguage,
@@ -162,7 +162,7 @@ pub(super) enum DoctorCliFormat {
 
 #[derive(Args)]
 pub(super) struct DoctorArgs {
-    /// Local gemlatch gateway port.
+    /// Local geminix gateway port.
     #[arg(long, default_value_t = 3006)]
     pub(super) port: u16,
     /// Local Chrome DevTools Protocol (CDP) port.
@@ -263,19 +263,19 @@ pub(super) struct DelegateArgs {
     /// Optional review feedback for --continue rework rounds.
     #[arg(long)]
     pub(super) review_feedback: Option<String>,
-    /// Local gemlatch gateway port.
+    /// Local geminix gateway port.
     #[arg(long, default_value_t = 3006)]
     pub(super) port: u16,
     /// Local Chrome DevTools Protocol (CDP) port.
     #[arg(long, default_value_t = 9222)]
     pub(super) cdp_port: u16,
-    /// Custom MCP App name to @-mention in a new Gemini Web chat (or GEMLATCH_MENTION env).
+    /// Custom MCP App name to @-mention in a new Gemini Web chat (or GEMINIX_MENTION env).
     #[arg(long)]
     pub(super) mention: Option<String>,
-    /// Required Gemini Web UI mode (e.g. "task" or "chat"; or GEMLATCH_UI_MODE env). Fails closed if unmet.
+    /// Required Gemini Web UI mode (e.g. "task" or "chat"; or GEMINIX_UI_MODE env). Fails closed if unmet.
     #[arg(long)]
     pub(super) ui_mode: Option<String>,
-    /// Required Gemini Web model name(s), comma-separated or repeatable (e.g. "Hydrogen,Pro"; or GEMLATCH_WEB_MODEL env). Fails closed if none match.
+    /// Required Gemini Web model name(s), comma-separated or repeatable (e.g. "Hydrogen,Pro"; or GEMINIX_WEB_MODEL env). Fails closed if none match.
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
     /// Start a fresh Gemini Web chat (default).
@@ -296,7 +296,7 @@ pub(super) struct DelegateArgs {
     /// Disable the one-time report_task_done reminder for write tasks.
     #[arg(long)]
     pub(super) no_nudge: bool,
-    /// Opt into parsing a matching-task_id GEMLATCH_DONE text sentinel as fallback (blocked when acceptance_commands are configured).
+    /// Opt into parsing a matching-task_id GEMINIX_DONE text sentinel as fallback (blocked when acceptance_commands are configured).
     #[arg(long)]
     pub(super) allow_text_sentinel: bool,
     /// Output format on stdout.
@@ -333,19 +333,19 @@ pub(super) struct DelegateBatchArgs {
     /// Path to JSON batch manifest file.
     #[arg(long)]
     pub(super) batch_file: PathBuf,
-    /// Local gemlatch gateway port.
+    /// Local geminix gateway port.
     #[arg(long, default_value_t = 3006)]
     pub(super) port: u16,
     /// Local Chrome DevTools Protocol (CDP) port.
     #[arg(long, default_value_t = 9222)]
     pub(super) cdp_port: u16,
-    /// Custom MCP App name to @-mention in a new Gemini Web chat (or GEMLATCH_MENTION env).
+    /// Custom MCP App name to @-mention in a new Gemini Web chat (or GEMINIX_MENTION env).
     #[arg(long)]
     pub(super) mention: Option<String>,
-    /// Default Gemini Web UI mode (or GEMLATCH_UI_MODE env).
+    /// Default Gemini Web UI mode (or GEMINIX_UI_MODE env).
     #[arg(long)]
     pub(super) ui_mode: Option<String>,
-    /// Default candidate Gemini Web model(s), comma-separated or repeatable (or GEMLATCH_WEB_MODEL env).
+    /// Default candidate Gemini Web model(s), comma-separated or repeatable (or GEMINIX_WEB_MODEL env).
     #[arg(long = "web-model")]
     pub(super) web_models: Vec<String>,
     /// Stop queue on general task failure (blocking errors always abort).

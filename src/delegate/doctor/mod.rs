@@ -140,31 +140,6 @@ fn process_alive(id: u32) -> bool {
         || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-#[cfg(windows)]
-fn process_alive(id: u32) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    // The handle remains valid until closed, and exit_code is writable for the query.
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
-        if handle.is_null() {
-            return false;
-        }
-        let mut exit_code = 0;
-        let queried = GetExitCodeProcess(handle, &mut exit_code);
-        CloseHandle(handle);
-        queried != 0 && exit_code == STILL_ACTIVE as u32
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-fn process_alive(_id: u32) -> bool {
-    true
-}
-
 async fn read_runtime_tunnel(base: &Path) -> Option<TunnelProbe> {
     let path = base.join(".runtime").join("processes.json");
     if !tokio::fs::symlink_metadata(&path).await.ok()?.is_file() {
@@ -284,7 +259,7 @@ fn print_text_report(report: &DoctorReport) {
             .filter(|c| c.status == DoctorCheckStatus::Fail)
             .count();
         println!(
-            "Summary: {failures} check(s) failed; resolve the Hint(s) above and re-run `gemlatch doctor`."
+            "Summary: {failures} check(s) failed; resolve the Hint(s) above and re-run `geminix doctor`."
         );
     }
 }

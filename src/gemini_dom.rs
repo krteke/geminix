@@ -228,7 +228,7 @@ pub fn parse_sentinel(reply_text: &str) -> Option<SentinelDone> {
             fence = Some("~~~");
             continue;
         }
-        if let Some(json_part) = trimmed.strip_prefix("GEMLATCH_DONE:")
+        if let Some(json_part) = trimmed.strip_prefix("GEMINIX_DONE:")
             && let Ok(parsed) = serde_json::from_str::<SentinelDone>(json_part.trim())
         {
             last_match = Some(parsed);
@@ -1048,7 +1048,7 @@ struct AttachmentStatus {
 }
 
 fn resolve_attach_timeout_secs() -> u64 {
-    std::env::var("GEMLATCH_ATTACH_TIMEOUT_SEC")
+    std::env::var("GEMINIX_ATTACH_TIMEOUT_SEC")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(30)
@@ -1346,7 +1346,7 @@ mod tests {
 
     #[test]
     fn parses_sentinel_line_from_reply() {
-        let reply = "Summary of changes.\nGEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"Fixed bug\",\"changed_files\":[\"src/lib.rs\"],\"risk_points\":[\"Needs manual smoke check\"]}";
+        let reply = "Summary of changes.\nGEMINIX_DONE: {\"status\":\"completed\",\"summary\":\"Fixed bug\",\"changed_files\":[\"src/lib.rs\"],\"risk_points\":[\"Needs manual smoke check\"]}";
         let parsed = parse_sentinel(reply).unwrap();
         assert_eq!(parsed.status, ReportStatus::Completed);
         assert_eq!(parsed.summary, "Fixed bug");
@@ -1356,13 +1356,13 @@ mod tests {
 
     #[test]
     fn parse_sentinel_ignores_fenced_code_blocks() {
-        let inside_only = "Example:\n```json\nGEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"Fake\"}\n```\nDone.";
+        let inside_only = "Example:\n```json\nGEMINIX_DONE: {\"status\":\"completed\",\"summary\":\"Fake\"}\n```\nDone.";
         assert!(parse_sentinel(inside_only).is_none());
 
-        let tilde_only = "Example:\n~~~\nGEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"Fake tilde\"}\n~~~\n";
+        let tilde_only = "Example:\n~~~\nGEMINIX_DONE: {\"status\":\"completed\",\"summary\":\"Fake tilde\"}\n~~~\n";
         assert!(parse_sentinel(tilde_only).is_none());
 
-        let real_after_fence = "```text\nGEMLATCH_DONE: {\"status\":\"failed\",\"summary\":\"Fake\"}\n```\nGEMLATCH_DONE: {\"status\":\"completed\",\"summary\":\"Real\",\"risk_points\":[\"r1\"]}";
+        let real_after_fence = "```text\nGEMINIX_DONE: {\"status\":\"failed\",\"summary\":\"Fake\"}\n```\nGEMINIX_DONE: {\"status\":\"completed\",\"summary\":\"Real\",\"risk_points\":[\"r1\"]}";
         let parsed = parse_sentinel(real_after_fence).unwrap();
         assert_eq!(parsed.status, ReportStatus::Completed);
         assert_eq!(parsed.summary, "Real");
@@ -1474,7 +1474,7 @@ attachment_preview = [".my-preview"]
             .expect("model-response selector present");
         assert!(mc_idx < mr_idx);
 
-        let reply = "Summary\nGEMLATCH_DONE: {\"task_id\":\"t_123\",\"status\":\"completed\",\"summary\":\"Recon ok\"}\n<<>>\nComplete";
+        let reply = "Summary\nGEMINIX_DONE: {\"task_id\":\"t_123\",\"status\":\"completed\",\"summary\":\"Recon ok\"}\n<<>>\nComplete";
         let parsed = parse_sentinel(reply).expect("sentinel parsed despite trailing chrome");
         assert_eq!(parsed.task_id.as_deref(), Some("t_123"));
         assert_eq!(parsed.status, ReportStatus::Completed);

@@ -7,11 +7,11 @@ use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use gemlatch::exec::AllowlistExecutor;
-use gemlatch::runtime_state::RuntimeState;
-use gemlatch::sandbox::{ReadRootSpec, strip_verbatim_prefix};
-use gemlatch::task_bus::{CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError};
-use gemlatch::tools::{AgentTools, McpServer, tool_definitions_with_options};
+use geminix::exec::AllowlistExecutor;
+use geminix::runtime_state::RuntimeState;
+use geminix::sandbox::{ReadRootSpec, strip_verbatim_prefix};
+use geminix::task_bus::{CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError};
+use geminix::tools::{AgentTools, McpServer, tool_definitions_with_options};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };

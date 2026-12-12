@@ -738,17 +738,9 @@ fn resolve_allow_path(path: &Path) -> PathBuf {
 }
 
 fn comparable_path(path: &Path) -> String {
-    let text = crate::sandbox::strip_verbatim_prefix(path)
+    crate::sandbox::strip_verbatim_prefix(path)
         .to_string_lossy()
-        .replace('\\', "/");
-    #[cfg(windows)]
-    {
-        text.to_lowercase()
-    }
-    #[cfg(not(windows))]
-    {
-        text
-    }
+        .replace('\\', "/")
 }
 
 #[cfg(test)]
@@ -928,7 +920,7 @@ mod tests {
         );
         // No password, code templates and ssh aliases are not credentials.
         for untouched in [
-            "git@github.com:DicSeek/gemlatch.git",
+            "git@github.com:DicSeek/geminix.git",
             "format!(\"{}://{}:{}@{}\", scheme, user, pass, host)",
             "https://example.com/path",
         ] {

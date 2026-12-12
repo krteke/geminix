@@ -6,14 +6,14 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use gemlatch::delegate::{
+use geminix::delegate::{
     DelegateReport, EXIT_COMPLETED, exit_code_for_status, exit_reason_for_status, worktree,
 };
-use gemlatch::guard::ExecutionGuard;
-use gemlatch::redact::TextKind;
-use gemlatch::runtime_state::{Lease, RuntimeState, new_managed_id};
-use gemlatch::sandbox::strip_verbatim_prefix;
-use gemlatch::task_bus::{
+use geminix::guard::ExecutionGuard;
+use geminix::redact::TextKind;
+use geminix::runtime_state::{Lease, RuntimeState, new_managed_id};
+use geminix::sandbox::strip_verbatim_prefix;
+use geminix::task_bus::{
     FinalizeTaskRequest, SubmitTaskRequest, TaskSnapshot, TaskStatus, TaskTemplate,
 };
 use serde::Deserialize;
@@ -95,7 +95,7 @@ impl WorkspaceManager {
             }
             None => {}
         }
-        let map_bus = |e: gemlatch::task_bus::TaskBusError| {
+        let map_bus = |e: geminix::task_bus::TaskBusError| {
             // Keep the original task-bus error shape for callers.
             let text = current.redactor().redact(TextKind::Source, &e.to_string());
             (task_bus_status(&e), Json(json!({"error": text})))
@@ -353,7 +353,7 @@ impl WorkspaceManager {
             .map_err(internal)?;
         }
         let full_path = runtime.full_report_path(&lease.task_id).map_err(internal)?;
-        gemlatch::delegate::update_managed_full_report(&full_path, &report).map_err(internal)?;
+        geminix::delegate::update_managed_full_report(&full_path, &report).map_err(internal)?;
         report.report_path = Some(strip_verbatim_prefix(&full_path).display().to_string());
         runtime.set_completed_report(&report).map_err(internal)?;
         self.release(lease, runtime).await?;

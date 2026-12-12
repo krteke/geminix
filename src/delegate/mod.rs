@@ -1,4 +1,4 @@
-//! Orchestration for `gemlatch delegate` and `gemlatch task` subcommands.
+//! Orchestration for `geminix delegate` and `geminix task` subcommands.
 pub mod attach;
 mod batch;
 mod doctor;
@@ -313,7 +313,7 @@ pub async fn run_probe_cdp(cdp_port: u16, selectors_path: Option<&Path>) -> i32 
             if res.ok { 0 } else { 1 }
         }
         Err(err) => {
-            eprintln!("gemlatch task probe-cdp: {err}");
+            eprintln!("geminix task probe-cdp: {err}");
             1
         }
     }
@@ -330,7 +330,7 @@ pub async fn run_task_status(port: u16, task_id: Option<&str>) -> i32 {
             0
         }
         Err(err) => {
-            eprintln!("gemlatch task status: {err}");
+            eprintln!("geminix task status: {err}");
             1
         }
     }
@@ -351,7 +351,7 @@ pub async fn run_task_cancel(port: u16, task_id: &str, abort_inflight: bool) -> 
             0
         }
         Err(err) => {
-            eprintln!("gemlatch task cancel: {err}");
+            eprintln!("geminix task cancel: {err}");
             1
         }
     }
@@ -383,7 +383,7 @@ pub async fn run_task_submit(port: u16, opts: TaskSubmitOptions) -> i32 {
             0
         }
         Err(err) => {
-            eprintln!("gemlatch task submit: {err}");
+            eprintln!("geminix task submit: {err}");
             1
         }
     }
@@ -396,7 +396,7 @@ pub async fn run_workspace_get(port: u16) -> i32 {
             0
         }
         Err(err) => {
-            eprintln!("gemlatch workspace get: {err}");
+            eprintln!("geminix workspace get: {err}");
             1
         }
     }
@@ -405,7 +405,7 @@ pub async fn run_workspace_get(port: u16) -> i32 {
 pub async fn run_workspace_set(port: u16, path: &Path) -> i32 {
     if path.as_os_str().is_empty() || !path.is_dir() {
         eprintln!(
-            "gemlatch workspace set: path must be a non-empty existing directory: {}",
+            "geminix workspace set: path must be a non-empty existing directory: {}",
             path.display()
         );
         return 1;
@@ -414,7 +414,7 @@ pub async fn run_workspace_set(port: u16, path: &Path) -> i32 {
         Ok(p) => strip_verbatim_prefix(p),
         Err(err) => {
             eprintln!(
-                "gemlatch workspace set: cannot resolve {}: {err}",
+                "geminix workspace set: cannot resolve {}: {err}",
                 path.display()
             );
             return 1;
@@ -433,7 +433,7 @@ pub async fn run_workspace_set(port: u16, path: &Path) -> i32 {
             0
         }
         Err(err) => {
-            eprintln!("gemlatch workspace set: {err}");
+            eprintln!("geminix workspace set: {err}");
             1
         }
     }
@@ -467,7 +467,7 @@ pub async fn run_delegate(opts: DelegateOptions) -> i32 {
         }
         Ok(None) => EXIT_COMPLETED,
         Err(err) => {
-            eprintln!("gemlatch delegate: {}", err.message);
+            eprintln!("geminix delegate: {}", err.message);
             if format == OutputFormat::Json {
                 println!("{}", emit_error_json(&err));
             }

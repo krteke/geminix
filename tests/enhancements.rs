@@ -2,8 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use gemlatch::state::WorkspaceLedger;
-use gemlatch::tools::*;
+use geminix::state::WorkspaceLedger;
+use geminix::tools::*;
 use tempfile::{TempDir, tempdir};
 use tokio_util::sync::CancellationToken;
 
@@ -29,7 +29,6 @@ impl Workspace {
             tools,
         )
     }
-    #[cfg(windows)]
     fn with_shell() -> (Self, AgentTools) {
         let config = include_str!("../allowlist.toml")
             .replace("allow_shell_exec = false", "allow_shell_exec = true");
@@ -89,7 +88,7 @@ async fn external_reads_redact_before_slicing_and_patch_checks_original_hash() {
         &workspace.config,
         false,
         vec![],
-        vec![gemlatch::sandbox::ReadRootSpec {
+        vec![geminix::sandbox::ReadRootSpec {
             alias: Some("fixtures".into()),
             path: external,
         }],
@@ -206,11 +205,7 @@ async fn redaction_keeps_tool_json_and_gateway_key_out_of_audit_and_tasks() {
         .with_redaction(false, Some(&fixture))
         .unwrap();
     let mock_token = format!("ghp_{}", "z".repeat(36));
-    let cmd = if cfg!(windows) {
-        format!("Write-Output '{fixture} {mock_token}'")
-    } else {
-        format!("printf '%s\\n' '{fixture} {mock_token}'")
-    };
+    let cmd = format!("printf '%s\\n' '{fixture} {mock_token}'");
     let output = tools
         .shell_exec(
             ShellExecArgs {
@@ -577,28 +572,20 @@ async fn shell_exec_is_safe_by_default_and_opt_in_exposes_it() {
     );
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn shell_tool_returns_json_and_persists_audit_on_success_failure_timeout() {
-    use gemlatch::shell::Shell;
+    use geminix::shell::Shell;
     let (workspace, tools) = Workspace::with_shell();
     fs::create_dir(workspace.root.join("中文目录")).unwrap();
     for (shell, command, timeout, expected, timed_out) in [
         (
-            Shell::PowerShell,
-            "[Console]::WriteLine('中文正常'); [Console]::Error.WriteLine('中文错误'); exit 7",
+            Shell::Sh,
+            "printf '中文正常\\n'; printf '中文错误\\n' 1>&2; exit 7",
             10_000,
             Some(7),
             false,
         ),
-        (Shell::Cmd, "echo 中文正常", 10_000, Some(0), false),
-        (
-            Shell::PowerShell,
-            "Start-Sleep -Seconds 60",
-            1000,
-            None,
-            true,
-        ),
+        (Shell::Sh, "sleep 60", 1000, None, true),
     ] {
         let output = tools
             .shell_exec(
@@ -632,17 +619,16 @@ async fn shell_tool_returns_json_and_persists_audit_on_success_failure_timeout()
     }
 }
 
-#[cfg(not(windows))]
 #[test]
 fn ledger_accepts_and_persists_a_shell_audit_record() {
-    use gemlatch::state::CommandRecord;
+    use geminix::state::CommandRecord;
     let (workspace, _) = Workspace::new(None);
     let mut ledger = WorkspaceLedger::load(&workspace.root).unwrap();
     ledger
         .record_command(CommandRecord {
             command: "test".into(),
             subpath: ".".into(),
-            shell: "powershell".into(),
+            shell: "sh".into(),
             timestamp: String::new(),
             duration_ms: 42,
             exit_code: Some(0),

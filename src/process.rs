@@ -3,9 +3,7 @@
 //! Both streams are drained concurrently and continuously, including after the
 //! immediate process exits. The deadline covers waiting *and* pipe EOF. Dropping
 //! this future (including task abort) kills the supervised tree via an RAII guard.
-//! Windows creates the process suspended, assigns a non-breakaway Job Object,
-//! then resumes its initial thread; inability to supervise is an error. Unix
-//! uses a new process group (a deliberately daemonizing program can escape it).
+//! Unix uses a new process group (a deliberately daemonizing program can escape it).
 //!
 //! `max_bytes` is a **per-stream raw-byte** retention budget. `HeadTail` keeps
 //! up to 8 KiB at the front and the remaining budget at the back (64 KiB means
@@ -138,7 +136,7 @@ pub async fn run_with_capture(
     };
 
     // Also kill descendants after normal completion, even if they closed their
-    // inherited pipes and outlived their parent. Windows closes the job here;
+    // inherited pipes and outlived their parent; the process group is killed here.
     // Drop does the same if any earlier operation errors or the future is dropped.
     // Cleanup is best effort so a kill failure cannot discard the child's result.
     let _ = tree.terminate();
@@ -305,125 +303,6 @@ fn utf8_prefix_end(bytes: &[u8]) -> usize {
     }
 }
 
-#[cfg(windows)]
-mod platform {
-    use std::mem::size_of;
-    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-    use std::ptr;
-
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
-    };
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
-    };
-    use windows_sys::Win32::System::Threading::{
-        CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
-    };
-
-    use super::*;
-
-    pub(super) struct TreeGuard {
-        job: Option<OwnedHandle>,
-    }
-
-    impl TreeGuard {
-        pub(super) fn terminate(&mut self) -> io::Result<()> {
-            // KILL_ON_JOB_CLOSE applies even when the root process has exited.
-            drop(self.job.take());
-            Ok(())
-        }
-    }
-
-    // OwnedHandle's destructor supplies the kill-on-close RAII semantics even
-    // on panic, future drop or task abort; the handle is not inheritable.
-    pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, TreeGuard)> {
-        // SAFETY: null security attributes/name request a new non-inheritable,
-        // unnamed job. All Windows handles below are owned exactly once.
-        let raw_job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-        if raw_job.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let job = unsafe { OwnedHandle::from_raw_handle(raw_job) };
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let configured = unsafe {
-            SetInformationJobObject(
-                job.as_raw_handle(),
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )
-        };
-        if configured == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let guard = TreeGuard { job: Some(job) };
-        // The primary thread must not execute user code before assignment.
-        // Do not request CREATE_NO_WINDOW: it detaches cmd from a console and
-        // makes chcp ineffective, leaving redirected built-in output in OEM/ACP.
-        command.creation_flags(CREATE_SUSPENDED);
-        let child = command.spawn()?;
-        let process = child
-            .raw_handle()
-            .ok_or_else(|| io::Error::other("missing process handle"))?;
-        let assigned = unsafe {
-            AssignProcessToJobObject(guard.job.as_ref().unwrap().as_raw_handle(), process)
-        };
-        if assigned == 0 {
-            // Child kill_on_drop kills the still-suspended root; no fallback
-            // to running an unsupervised process is allowed.
-            return Err(io::Error::last_os_error());
-        }
-        resume_initial_thread(
-            child
-                .id()
-                .ok_or_else(|| io::Error::other("missing process id"))?,
-        )?;
-        Ok((child, guard))
-    }
-
-    fn resume_initial_thread(process_id: u32) -> io::Result<()> {
-        // std/tokio deliberately discard CreateProcess's primary thread handle.
-        // CREATE_SUSPENDED guarantees that its one initial thread still exists;
-        // use documented Toolhelp/OpenThread/ResumeThread APIs to recover it.
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snapshot == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-        let mut entry = THREADENTRY32 {
-            dwSize: size_of::<THREADENTRY32>() as u32,
-            ..Default::default()
-        };
-        let mut found = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) };
-        while found != 0 {
-            if entry.th32OwnerProcessID == process_id {
-                let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-                if thread.is_null() {
-                    return Err(io::Error::last_os_error());
-                }
-                let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
-                let previous = unsafe { ResumeThread(thread.as_raw_handle()) };
-                if previous == u32::MAX {
-                    return Err(io::Error::last_os_error());
-                }
-                if previous != 1 {
-                    return Err(io::Error::other("unexpected initial thread suspend count"));
-                }
-                return Ok(());
-            }
-            found = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) };
-        }
-        Err(io::Error::other(
-            "could not find suspended process's initial thread",
-        ))
-    }
-}
-
 #[cfg(unix)]
 mod platform {
     use super::*;
@@ -503,24 +382,6 @@ mod platform {
                 .expect("process group did not terminate")
                 .unwrap();
         }
-    }
-}
-
-#[cfg(not(any(unix, windows)))]
-mod platform {
-    use super::*;
-
-    pub(super) struct TreeGuard;
-    impl TreeGuard {
-        pub(super) fn terminate(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    pub(super) fn spawn(_: &mut Command) -> io::Result<(Child, TreeGuard)> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "process tree supervision is unsupported",
-        ))
     }
 }
 

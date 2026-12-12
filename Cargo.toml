@@ -1,9 +1,9 @@
 [package]
-name = "gemlatch"
+name = "geminix"
 version = "0.6.5"
 edition = "2024"
 rust-version = "1.96"
-description = "Turn Gemini Web into your local Coding Agent and a native Antigravity Subagent — single-binary Rust Streamable HTTP MCP gateway with closed-loop delegation, workspace hot-switch, atomic patches, and rollback."
+description = "Linux-first local coding agent and Streamable HTTP MCP gateway — turn Gemini Web into your local Coding Agent and a native Antigravity Subagent, with closed-loop delegation, workspace hot-switch, atomic patches, and rollback."
 license = "GPL-3.0-only"
 readme = "README.md"
 keywords = ["mcp", "gemini", "antigravity", "subagent", "coding-agent"]
@@ -54,6 +54,3 @@ toml = "1.2.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
-
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }

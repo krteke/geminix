@@ -8,7 +8,7 @@ use tempfile::tempdir;
 
 #[tokio::test]
 async fn explicit_empty_root_reaches_exit_one_validation() {
-    let cli = Cli::try_parse_from(["gemlatch", "--root", ""]).unwrap();
+    let cli = Cli::try_parse_from(["geminix", "--root", ""]).unwrap();
     assert!(cli.root.as_ref().unwrap().as_os_str().is_empty());
     assert!(run(cli).await.is_err());
 }
@@ -85,7 +85,7 @@ fn local_ops_reject_even_empty_forwarding_headers_and_public_host() {
 #[test]
 fn version_flag_outputs_package_version() {
     for flag in ["--version", "-V"] {
-        let err = Cli::try_parse_from(["gemlatch", flag]).err().unwrap();
+        let err = Cli::try_parse_from(["geminix", flag]).err().unwrap();
         assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
         let text = err.to_string();
         assert!(
@@ -259,7 +259,7 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
 #[test]
 fn cli_parses_read_image_and_repeatable_read_roots() {
     let cli = Cli::try_parse_from([
-        "gemlatch",
+        "geminix",
         "--root",
         ".",
         "--enable-read-image",
@@ -275,14 +275,14 @@ fn cli_parses_read_image_and_repeatable_read_roots() {
     assert_eq!(cli.read_roots, vec![r"D:\Shots", r"refs=E:\Refs\UI"]);
     assert_eq!(
         parse_read_root_arg(&cli.read_roots[0]).unwrap(),
-        gemlatch::sandbox::ReadRootSpec {
+        geminix::sandbox::ReadRootSpec {
             alias: None,
             path: PathBuf::from(r"D:\Shots"),
         }
     );
     assert_eq!(
         parse_read_root_arg(&cli.read_roots[1]).unwrap(),
-        gemlatch::sandbox::ReadRootSpec {
+        geminix::sandbox::ReadRootSpec {
             alias: Some("refs".into()),
             path: PathBuf::from(r"E:\Refs\UI"),
         }
@@ -302,7 +302,7 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
     fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
     let key_file = dir.path().join("secret.key");
     let protected = vec![allowlist.clone(), key_file.clone()];
-    let cli_read_roots = vec![gemlatch::sandbox::ReadRootSpec {
+    let cli_read_roots = vec![geminix::sandbox::ReadRootSpec {
         alias: Some("shots".into()),
         path: shots,
     }];

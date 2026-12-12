@@ -283,7 +283,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     cli.batch_file.display()
                 ),
             );
-            eprintln!("gemlatch delegate-batch: {}", de.message);
+            eprintln!("geminix delegate-batch: {}", de.message);
             if cli.format == OutputFormat::Json {
                 println!("{}", emit_error_json(&de));
             }
@@ -297,7 +297,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 DelegateErrorKind::LocalError,
                 format!("invalid batch manifest JSON: {err}"),
             );
-            eprintln!("gemlatch delegate-batch: {}", de.message);
+            eprintln!("geminix delegate-batch: {}", de.message);
             if cli.format == OutputFormat::Json {
                 println!("{}", emit_error_json(&de));
             }
@@ -309,7 +309,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
             DelegateErrorKind::LocalError,
             "batch manifest must contain at least one task",
         );
-        eprintln!("gemlatch delegate-batch: {}", de.message);
+        eprintln!("geminix delegate-batch: {}", de.message);
         if cli.format == OutputFormat::Json {
             println!("{}", emit_error_json(&de));
         }
@@ -334,7 +334,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                 DelegateErrorKind::LocalError,
                 format!("task '{item_label}' has unsupported mode '{mode}'"),
             );
-            eprintln!("gemlatch delegate-batch: {}", de.message);
+            eprintln!("geminix delegate-batch: {}", de.message);
             if cli.format == OutputFormat::Json {
                 println!("{}", emit_error_json(&de));
             }
@@ -355,7 +355,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                             DelegateErrorKind::LocalError,
                             format!("task '{item_label}' task_file {} is empty", path.display()),
                         );
-                        eprintln!("gemlatch delegate-batch: {}", de.message);
+                        eprintln!("geminix delegate-batch: {}", de.message);
                         if cli.format == OutputFormat::Json {
                             println!("{}", emit_error_json(&de));
                         }
@@ -369,7 +369,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                                 path.display()
                             ),
                         );
-                        eprintln!("gemlatch delegate-batch: {}", de.message);
+                        eprintln!("geminix delegate-batch: {}", de.message);
                         if cli.format == OutputFormat::Json {
                             println!("{}", emit_error_json(&de));
                         }
@@ -384,7 +384,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                         "task '{item_label}' must specify either non-empty prompt or task_file"
                     ),
                 );
-                eprintln!("gemlatch delegate-batch: {}", de.message);
+                eprintln!("geminix delegate-batch: {}", de.message);
                 if cli.format == OutputFormat::Json {
                     println!("{}", emit_error_json(&de));
                 }
@@ -635,7 +635,7 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         }
         OutputFormat::Markdown => {
             let mut out = format!(
-                "## GemLatch Batch Report (`{}`)\n- **Status**: `{}` (exit={} `{}`)\n- **Counts**: {}/{} succeeded, {} failed, {} skipped\n",
+                "## Geminix Batch Report (`{}`)\n- **Status**: `{}` (exit={} `{}`)\n- **Counts**: {}/{} succeeded, {} failed, {} skipped\n",
                 report.batch_id,
                 report.status,
                 report.exit_code,

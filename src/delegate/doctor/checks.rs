@@ -93,7 +93,7 @@ fn gateway_check(port: u16, health: &Result<HealthResponse, String>) -> DoctorCh
             Fail,
             format!("gateway returned status='{}' on 127.0.0.1:{port}", h.status),
             Some(format!(
-                "Restart gemlatch gateway on port {port} (e.g. .\\scripts\\start.ps1 -Workspace <dir> -EnableDelegate)."
+                "Restart the geminix gateway on port {port} (e.g. geminix --root <dir> --port {port} --enable-delegate)."
             )),
         ),
         Err(err) => check(
@@ -101,7 +101,7 @@ fn gateway_check(port: u16, health: &Result<HealthResponse, String>) -> DoctorCh
             Fail,
             format!("unreachable on 127.0.0.1:{port}: {err}"),
             Some(format!(
-                "Start the gateway first: .\\scripts\\start.ps1 -Workspace <dir> -EnableDelegate (or gemlatch --root <dir> --port {port} --enable-delegate)."
+                "Start the gateway first: geminix --root <dir> --port {port} --enable-delegate."
             )),
         ),
     }
@@ -121,7 +121,7 @@ fn tunnel_check(tunnel: Option<&TunnelProbe>) -> DoctorCheck {
             "tunnel",
             Warn,
             "no local public HTTPS tunnel detected",
-            Some("Gemini Web requires a public HTTPS tunnel (localhost is not accepted). Run .\\scripts\\start.ps1 (Windows) or start ngrok http 127.0.0.1:<port> / cloudflared tunnel --url http://127.0.0.1:<port>.".into()),
+            Some("Gemini Web requires a public HTTPS tunnel (localhost is not accepted). Start ngrok http 127.0.0.1:<port> or cloudflared tunnel --url http://127.0.0.1:<port>.".into()),
         ),
     }
 }
@@ -159,8 +159,7 @@ fn delegate_mode_check(
 
 fn cdp_launch_hint(cdp_port: u16) -> String {
     format!(
-        "On Windows, run .\\scripts\\start-chrome.ps1 -CdpPort {cdp_port}. Chrome 136+ requires a dedicated --user-data-dir. Manual PowerShell launch: \
-$chrome = @(\"$env:ProgramFiles\\Google\\Chrome\\Application\\chrome.exe\", \"${{env:ProgramFiles(x86)}}\\Google\\Chrome\\Application\\chrome.exe\", \"$env:LOCALAPPDATA\\Google\\Chrome\\Application\\chrome.exe\") | Where-Object {{ Test-Path $_ }} | Select-Object -First 1; & $chrome --remote-debugging-port={cdp_port} --user-data-dir=\"$env:LOCALAPPDATA\\gemlatch-chrome-profile\" (macOS: open -na \"Google Chrome\" --args --remote-debugging-port={cdp_port} --user-data-dir=\"$HOME/.gemlatch-chrome-profile\"; Linux: google-chrome --remote-debugging-port={cdp_port} --user-data-dir=\"$HOME/.gemlatch-chrome-profile\")"
+        "Start Chrome with remote debugging: google-chrome --remote-debugging-port={cdp_port} --user-data-dir=\"$HOME/.geminix-chrome-profile\" (Chrome 136+ requires a dedicated --user-data-dir; use google-chrome-stable, chromium, or chromium-browser if google-chrome is unavailable)."
     )
 }
 
@@ -396,7 +395,7 @@ mod tests {
             tools: Some(10),
             delegate: Some(delegate),
             redaction: None,
-            root: Some("D:\\repo".into()),
+            root: Some("/home/user/repo".into()),
             fs_mode: Some("sandbox".into()),
         })
     }
@@ -531,11 +530,11 @@ mod tests {
         let connection = named_check(&report, "cdp_connection");
         assert_eq!(connection.status, Fail);
         let hint = connection.hint.as_deref().unwrap();
-        assert!(hint.starts_with("On Windows, run .\\scripts\\start-chrome.ps1 -CdpPort 9222."));
+        assert!(hint.starts_with("Start Chrome with remote debugging:"));
         assert!(hint.contains("--remote-debugging-port=9222"));
         assert!(hint.contains("--user-data-dir"));
-        assert!(hint.contains("open -na \"Google Chrome\""));
         assert!(hint.contains("google-chrome --remote-debugging-port"));
+        assert!(hint.contains("chromium"));
 
         let mut tab_missing = ready_cdp(None);
         tab_missing.gemini_tab_found = false;

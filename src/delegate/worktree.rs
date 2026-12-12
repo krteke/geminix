@@ -97,7 +97,7 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
     lease.isolation = Some(Isolation {
         repo_root,
         worktree_path,
-        branch: format!("gemlatch/{id}"),
+        branch: format!("geminix/{id}"),
         base,
         export_patch_only: request.export_patch_only,
         cargo_target_dir,
@@ -106,18 +106,16 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
 }
 
 fn cache_dir() -> io::Result<PathBuf> {
-    if let Some(path) = env::var_os("GEMLATCH_WORKTREE_CACHE") {
+    if let Some(path) = env::var_os("GEMINIX_WORKTREE_CACHE") {
         let path = PathBuf::from(path);
         if path.is_absolute() {
             return Ok(path);
         }
         return Err(io::Error::other(
-            "GEMLATCH_WORKTREE_CACHE must be an absolute path",
+            "GEMINIX_WORKTREE_CACHE must be an absolute path",
         ));
     }
-    let base = if cfg!(windows) {
-        env::var_os("LOCALAPPDATA").map(PathBuf::from)
-    } else if cfg!(target_os = "macos") {
+    let base = if cfg!(target_os = "macos") {
         env::home_dir().map(|home| home.join("Library/Caches"))
     } else {
         env::var_os("XDG_CACHE_HOME")
@@ -128,7 +126,7 @@ fn cache_dir() -> io::Result<PathBuf> {
     let base = base
         .filter(|base| base.is_absolute())
         .ok_or_else(|| io::Error::other("could not resolve the local worktree cache"))?;
-    Ok(base.join("gemlatch/worktrees"))
+    Ok(base.join("geminix/worktrees"))
 }
 
 fn isolation_git(root: &Path, runtime: &RuntimeState) -> Command {
@@ -139,9 +137,9 @@ fn isolation_git(root: &Path, runtime: &RuntimeState) -> Command {
         "-c",
         "commit.gpgsign=false",
         "-c",
-        "user.name=GemLatch",
+        "user.name=Geminix",
         "-c",
-        "user.email=gemlatch@local",
+        "user.email=geminix@local",
         "-c",
         "core.fsmonitor=false",
         "-c",
@@ -252,7 +250,7 @@ pub async fn collect(
                     "commit",
                     "--no-verify",
                     "-m",
-                    &format!("GemLatch task {}", lease.task_id),
+                    &format!("Geminix task {}", lease.task_id),
                 ]),
                 "commit isolated changes",
                 16 * 1024,

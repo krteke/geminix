@@ -3,16 +3,16 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use clap::Parser;
-use gemlatch::delegate::{
+use geminix::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
     DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
     run_delegate, run_delegate_batch, run_delegate_worker, run_doctor, run_probe_cdp,
     run_task_cancel, run_task_status, run_task_submit, run_wait, run_workspace_get,
     run_workspace_set,
 };
-use gemlatch::guard::ExecutionGuard;
-use gemlatch::install_rule::{InstallRuleOptions, run_install_rule};
-use gemlatch::tools::{AgentTools, McpServer, ToolOptions, tool_definitions_with_options};
+use geminix::guard::ExecutionGuard;
+use geminix::install_rule::{InstallRuleOptions, run_install_rule};
+use geminix::tools::{AgentTools, McpServer, ToolOptions, tool_definitions_with_options};
 use tokio_util::sync::CancellationToken;
 
 #[path = "main/auth.rs"]
@@ -106,7 +106,7 @@ async fn run(cli: Cli) -> AppResult<()> {
     let tools = tools.with_redaction(cli.no_redact, Some(key.as_str()))?;
     let runtime = if enable_delegate {
         let parent = allowlist.parent().expect("absolute allowlist path");
-        Some(Arc::new(gemlatch::runtime_state::RuntimeState::open(
+        Some(Arc::new(geminix::runtime_state::RuntimeState::open(
             parent,
             address.port(),
         )?))
@@ -143,11 +143,11 @@ async fn run(cli: Cli) -> AppResult<()> {
     let router = app(server, manager, key, address.port(), shutdown.clone());
     if unrestricted_fs {
         eprintln!(
-            "WARNING: gemlatch --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and secret.key remain protected)"
+            "WARNING: geminix --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and secret.key remain protected)"
         );
     }
     eprintln!(
-        "gemlatch listening on {address}; tools={}; shell_exec={}; delegate={}; fs_mode={}; stateless Streamable HTTP; private path redacted",
+        "geminix listening on {address}; tools={}; shell_exec={}; delegate={}; fs_mode={}; stateless Streamable HTTP; private path redacted",
         tool_definitions_with_options(tool_options).len(),
         if allow_shell_exec {
             "enabled"
@@ -207,7 +207,7 @@ async fn main() {
                 Ok(p) => p,
                 Err(error) => {
                     let err = DelegateError::new(DelegateErrorKind::LocalError, error.to_string());
-                    eprintln!("gemlatch delegate: {}", err.message);
+                    eprintln!("geminix delegate: {}", err.message);
                     if format == OutputFormat::Json {
                         println!("{}", emit_error_json(&err));
                     }
@@ -216,15 +216,15 @@ async fn main() {
             };
             let mention = args
                 .mention
-                .or_else(|| std::env::var("GEMLATCH_MENTION").ok());
+                .or_else(|| std::env::var("GEMINIX_MENTION").ok());
             let ui_mode = args
                 .ui_mode
-                .or_else(|| std::env::var("GEMLATCH_UI_MODE").ok())
+                .or_else(|| std::env::var("GEMINIX_UI_MODE").ok())
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
             let web_model_candidates = if !args.web_models.is_empty() {
                 parse_web_model_candidates(&args.web_models)
-            } else if let Ok(env_val) = std::env::var("GEMLATCH_WEB_MODEL") {
+            } else if let Ok(env_val) = std::env::var("GEMINIX_WEB_MODEL") {
                 parse_web_model_candidates(&[env_val])
             } else {
                 Vec::new()
@@ -232,12 +232,12 @@ async fn main() {
             let review_model_candidates = parse_web_model_candidates(&args.review_models);
             if args.isolate {
                 eprintln!(
-                    "gemlatch isolate: the checkout uses {}; it excludes uncommitted workspace changes.",
+                    "geminix isolate: the checkout uses {}; it excludes uncommitted workspace changes.",
                     args.base_ref.as_deref().unwrap_or("HEAD")
                 );
             }
-            let managed = (args.isolate || args.detach).then(|| {
-                gemlatch::runtime_state::ManagedTaskRequest {
+            let managed =
+                (args.isolate || args.detach).then(|| geminix::runtime_state::ManagedTaskRequest {
                     isolate: args.isolate,
                     base_ref: args.base_ref,
                     export_patch_only: args.export_patch_only,
@@ -251,8 +251,7 @@ async fn main() {
                         })
                         .saturating_add(60),
                     worker_pid: (!args.detach).then(std::process::id),
-                }
-            });
+                });
             let code = run_delegate(DelegateOptions {
                 prompt,
                 constraints: args.constraints,
@@ -305,15 +304,15 @@ async fn main() {
             };
             let mention = args
                 .mention
-                .or_else(|| std::env::var("GEMLATCH_MENTION").ok());
+                .or_else(|| std::env::var("GEMINIX_MENTION").ok());
             let ui_mode = args
                 .ui_mode
-                .or_else(|| std::env::var("GEMLATCH_UI_MODE").ok())
+                .or_else(|| std::env::var("GEMINIX_UI_MODE").ok())
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
             let web_model_candidates = if !args.web_models.is_empty() {
                 parse_web_model_candidates(&args.web_models)
-            } else if let Ok(env_val) = std::env::var("GEMLATCH_WEB_MODEL") {
+            } else if let Ok(env_val) = std::env::var("GEMINIX_WEB_MODEL") {
                 parse_web_model_candidates(&[env_val])
             } else {
                 Vec::new()
@@ -421,7 +420,7 @@ async fn main() {
                         .await
                     }
                     Err(error) => {
-                        eprintln!("gemlatch task submit: {error}");
+                        eprintln!("geminix task submit: {error}");
                         1
                     }
                 },
@@ -430,7 +429,7 @@ async fn main() {
         }
         None => {
             if let Err(error) = run(cli).await {
-                eprintln!("gemlatch: {error}");
+                eprintln!("geminix: {error}");
                 std::process::exit(1);
             }
         }

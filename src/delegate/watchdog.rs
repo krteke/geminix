@@ -46,7 +46,7 @@ pub(super) fn parse_ready_timeout_secs(raw: Option<&str>) -> u64 {
 
 fn resolve_ready_timeout() -> Duration {
     Duration::from_secs(parse_ready_timeout_secs(
-        std::env::var("GEMLATCH_READY_TIMEOUT_SEC").ok().as_deref(),
+        std::env::var("GEMINIX_READY_TIMEOUT_SEC").ok().as_deref(),
     ))
 }
 
@@ -207,7 +207,7 @@ impl DelegatePage<'_> {
         let approval_card = matches!(block, HumanBlock::ApprovalCard);
         if approval_card {
             eprintln!(
-                "\x07[GemLatch] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny."
+                "\x07[Geminix] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny."
             );
             notify_approval_required();
         }
@@ -826,15 +826,15 @@ impl DelegatePage<'_> {
         };
         let mut trigger = if opts.template.is_some_and(TaskTemplate::is_read_only) {
             format!(
-                "Please call gemlatch tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification. Use only read-only tools and wrap the result in your final assistant message with the nonce delimiters from the task instructions."
+                "Please call geminix tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification. Use only read-only tools and wrap the result in your final assistant message with the nonce delimiters from the task instructions."
             )
         } else if opts.allow_text_sentinel {
             format!(
-                "Please call gemlatch tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using gemlatch tools (batch edits into minimal safe_patch calls with verification), and call `report_task_done` with task_id=\"{task_id}\" when finished. If report_task_done is unavailable, end your final message with a single line: GEMLATCH_DONE: {{\"task_id\":\"{task_id}\",\"status\":\"completed\",\"summary\":\"...\"}}"
+                "Please call geminix tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using geminix tools (batch edits into minimal safe_patch calls with verification), and call `report_task_done` with task_id=\"{task_id}\" when finished. If report_task_done is unavailable, end your final message with a single line: GEMINIX_DONE: {{\"task_id\":\"{task_id}\",\"status\":\"completed\",\"summary\":\"...\"}}"
             )
         } else {
             format!(
-                "Please call gemlatch tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using gemlatch tools (batch edits into minimal safe_patch calls with verification), and call `report_task_done` with task_id=\"{task_id}\" when finished."
+                "Please call geminix tool `get_pending_task` with task_id=\"{task_id}\" to read the full specification, complete the task using geminix tools (batch edits into minimal safe_patch calls with verification), and call `report_task_done` with task_id=\"{task_id}\" when finished."
             )
         };
         if !validated_attachments.is_empty() {
@@ -857,63 +857,27 @@ impl DelegatePage<'_> {
     }
 }
 
-#[cfg(any(test, windows, target_os = "macos", target_os = "linux"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn desktop_notify_disabled(value: Option<&str>) -> bool {
     value.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
 }
 
 fn notify_approval_required() {
-    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::process::{Command, Stdio};
 
-        if cfg!(test)
-            || desktop_notify_disabled(std::env::var("GEMLATCH_NO_NOTIFY").ok().as_deref())
+        if cfg!(test) || desktop_notify_disabled(std::env::var("GEMINIX_NO_NOTIFY").ok().as_deref())
         {
             return;
         }
-
-        #[cfg(windows)]
-        let mut command = {
-            use std::os::windows::process::CommandExt;
-
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let script = r"
-try {
-    Add-Type -AssemblyName System.Windows.Forms
-    Add-Type -AssemblyName System.Drawing
-    $icon = New-Object System.Windows.Forms.NotifyIcon
-    try {
-        $icon.Icon = [System.Drawing.SystemIcons]::Information
-        $icon.BalloonTipTitle = 'GemLatch - Approval Required'
-        $icon.BalloonTipText = 'Gemini Web is waiting for your Allow / Deny decision in Chrome.'
-        $icon.BalloonTipIcon = [System.Windows.Forms.ToolTipIcon]::Info
-        $icon.Visible = $true
-        $icon.ShowBalloonTip(8000)
-        Start-Sleep -Seconds 9
-    } finally {
-        $icon.Dispose()
-    }
-} catch {}
-";
-            let mut command = Command::new("powershell.exe");
-            command.creation_flags(CREATE_NO_WINDOW).args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                script,
-            ]);
-            command
-        };
 
         #[cfg(target_os = "macos")]
         let mut command = {
             let mut command = Command::new("osascript");
             command.args([
                 "-e",
-                r#"display notification "Gemini Web is waiting for your Allow / Deny decision in Chrome." with title "GemLatch - Approval Required""#,
+                r#"display notification "Gemini Web is waiting for your Allow / Deny decision in Chrome." with title "Geminix - Approval Required""#,
             ]);
             command
         };
@@ -922,7 +886,7 @@ try {
         let mut command = {
             let mut command = Command::new("notify-send");
             command.args([
-                "GemLatch - Approval Required",
+                "Geminix - Approval Required",
                 "Gemini Web is waiting for your Allow / Deny decision in Chrome.",
             ]);
             command

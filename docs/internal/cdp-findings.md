@@ -2,19 +2,17 @@
 
 # Chrome CDP & Gemini Web DOM Reference
 
-> **Status**: Baseline DOM selectors & protocol contract for Chrome CDP (`--remote-debugging-port=9222`). All selectors rely on stable semantic DOM attributes (`role`, `aria-label`, `contenteditable`, Angular custom element tags), are **100% overridable via external TOML** (`--selectors path/to/selectors.toml`), and can be verified on any machine via `gemlatch task probe-cdp --cdp-port 9222`.
+> **Status**: Baseline DOM selectors & protocol contract for Chrome CDP (`--remote-debugging-port=9222`). All selectors rely on stable semantic DOM attributes (`role`, `aria-label`, `contenteditable`, Angular custom element tags), are **100% overridable via external TOML** (`--selectors path/to/selectors.toml`), and can be verified on any machine via `geminix task probe-cdp --cdp-port 9222`.
 
 ## 1. Chrome CDP Launch & Discovery
 
 Launch Chrome with loopback remote debugging and a dedicated `--user-data-dir` (starting with Chrome 136, the default user data directory silently ignores `--remote-debugging-port`; sign in to Gemini once in the separate profile):
 
-```powershell
-# Windows
-chrome.exe --remote-debugging-port=9222 --user-data-dir="%LOCALAPPDATA%\gemlatch-chrome-profile"
-# macOS
-open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"
+```bash
 # Linux
-google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.gemlatch-chrome-profile"
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.geminix-chrome-profile"
+# macOS（可选）
+open -na "Google Chrome" --args --remote-debugging-port=9222 --user-data-dir="$HOME/.geminix-chrome-profile"
 ```
 
 - Discovery endpoint: `GET http://127.0.0.1:9222/json/list`
@@ -46,7 +44,7 @@ Prioritizes semantic attributes and custom elements over minified class names:
 - `report_task_done` is honestly annotated `readOnlyHint: false, destructiveHint: false, idempotentHint: true`.
 - If Gemini Web Developer Mode still displays an Allow/Deny card for `report_task_done`, or if the model finishes without calling the tool, `gemini_dom.rs` + `delegate.rs` provide a fail-closed fallback:
   1. One optional nudge (enabled by default; pass `--no-nudge` to disable) after DOM settles idle for 3 consecutive samples (~6s).
-  2. By default, `report_task_done` MCP receipts are the sole trusted completion signal; any `GEMLATCH_DONE:` line in reply text is ignored. Only when `--allow-text-sentinel` is explicitly passed, the sentinel JSON's `task_id` matches the active task, and no server-side `acceptance_commands` gate is configured does `GEMLATCH_DONE:` take effect as a fallback (otherwise tasks with `acceptance_commands` are forced to `CompletedUnreported`, exit `7`).
+  2. By default, `report_task_done` MCP receipts are the sole trusted completion signal; any `GEMINIX_DONE:` line in reply text is ignored. Only when `--allow-text-sentinel` is explicitly passed, the sentinel JSON's `task_id` matches the active task, and no server-side `acceptance_commands` gate is configured does `GEMINIX_DONE:` take effect as a fallback (otherwise tasks with `acceptance_commands` are forced to `CompletedUnreported`, exit `7`).
   3. If no trusted sentinel applies, heuristic classification into `NeedsInput` (exit `3`, when there is no git diff and the reply ends with `?`/`？`) vs `CompletedUnreported` (exit `7`) with `web_reply_excerpt` + `git_diff_stat`.
 
 ## 4. Live Calibration Command
@@ -54,5 +52,5 @@ Prioritizes semantic attributes and custom elements over minified class names:
 Run against a live Chrome session with Gemini Web open to verify all selectors immediately:
 
 ```powershell
-gemlatch task probe-cdp --cdp-port 9222
+geminix task probe-cdp --cdp-port 9222
 ```

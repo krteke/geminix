@@ -5,7 +5,6 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tokio::process::Command;
@@ -23,36 +22,11 @@ pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Shell {
-    #[serde(rename = "powershell", alias = "power_shell", alias = "PowerShell")]
-    PowerShell,
-    #[serde(alias = "Cmd", alias = "CMD")]
-    Cmd,
-    #[serde(alias = "Sh", alias = "SH")]
     Sh,
-}
-
-impl Default for Shell {
-    fn default() -> Self {
-        Self::platform_default()
-    }
-}
-
-impl Shell {
-    pub fn platform_default() -> Self {
-        #[cfg(windows)]
-        {
-            Self::PowerShell
-        }
-        #[cfg(not(windows))]
-        {
-            Self::Sh
-        }
-    }
 }
 
 /// Run a nonempty shell command in root or an existing, safe relative subpath.
 /// The optional timeout defaults to 60s, is capped at 300s, and rejects zero.
-/// On non-Windows, PowerShell requires `pwsh` on PATH and Cmd is unsupported.
 pub async fn execute(
     root: &Path,
     command: &str,
@@ -118,7 +92,7 @@ pub(crate) async fn execute_configured(
 ) -> io::Result<ProcessResult> {
     let timeout_ms = validate_arguments_with_limit(command, timeout_ms, max_timeout_ms)?;
     let cwd = resolve_cwd_with_sandbox(sandbox, subpath)?;
-    let mut invocation = build_command(command, shell)?;
+    let mut invocation = build_command(command, shell);
     invocation.current_dir(strip_verbatim_prefix(cwd));
     if let Some(path) = cargo_target_dir {
         invocation.env("CARGO_TARGET_DIR", strip_verbatim_prefix(path));
@@ -197,64 +171,14 @@ fn validate_relative_subpath(subpath: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn build_command(command: &str, shell: Shell) -> io::Result<Command> {
+fn build_command(command: &str, shell: Shell) -> Command {
     match shell {
-        Shell::PowerShell => {
-            let program = if cfg!(windows) {
-                "powershell.exe"
-            } else {
-                "pwsh"
-            };
-            let mut invocation = Command::new(program);
-            let script = powershell_script(command);
-            let utf16le: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            invocation.args([
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-EncodedCommand",
-                &STANDARD.encode(utf16le),
-            ]);
-            Ok(invocation)
+        Shell::Sh => {
+            let mut invocation = Command::new("sh");
+            invocation.args(["-c", command]);
+            invocation
         }
-        Shell::Cmd => cmd_command(command),
-        Shell::Sh => sh_command(command),
     }
-}
-
-fn sh_command(command: &str) -> io::Result<Command> {
-    let mut invocation = Command::new("sh");
-    invocation.args(["-c", command]);
-    Ok(invocation)
-}
-
-fn powershell_script(command: &str) -> String {
-    let encoding = "$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n";
-    let code_page = if cfg!(windows) {
-        "chcp 65001 > $null;\n"
-    } else {
-        ""
-    };
-    format!("{encoding}{code_page}{command}")
-}
-
-#[cfg(windows)]
-fn cmd_command(command: &str) -> io::Result<Command> {
-    let mut invocation = Command::new("cmd.exe");
-    invocation.args(["/D", "/S", "/C"]);
-    // cmd uses its own quoting rules, not the MSVC argv rules applied by arg().
-    // /S strips exactly the wrapper pair; embedded quotes/metacharacters belong
-    // to the explicitly supplied free-form shell command and remain unchanged.
-    invocation.raw_arg(format!("\"chcp 65001>nul & {command}\""));
-    Ok(invocation)
-}
-
-#[cfg(not(windows))]
-fn cmd_command(_: &str) -> io::Result<Command> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "cmd is only supported on Windows",
-    ))
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -343,83 +267,16 @@ mod tests {
         assert!(resolve_cwd(root.path(), Some("escape")).is_err());
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn cwd_rejects_junction_escape() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let junction = root.path().join("escape");
-        let output = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&junction)
-            .arg(outside.path())
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "mklink /J failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let res = resolve_cwd(root.path(), Some("escape"));
-        let _ = std::fs::remove_dir(&junction);
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn powershell_argument_is_utf16le_base64_with_encoding_prelude() {
-        let command = build_command("Write-Output '中文🙂'", Shell::PowerShell).unwrap();
-        let args: Vec<_> = command
-            .as_std()
-            .get_args()
-            .map(|arg| arg.to_str().unwrap())
-            .collect();
-        assert_eq!(
-            &args[..4],
-            &[
-                "-NoLogo",
-                "-NoProfile",
-                "-NonInteractive",
-                "-EncodedCommand"
-            ]
-        );
-        let bytes = STANDARD.decode(args[4]).unwrap();
-        let units: Vec<_> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| u16::from_le_bytes(*pair))
-            .collect();
-        let decoded = String::from_utf16(&units).unwrap();
-        assert!(decoded.contains("[Console]::InputEncoding = [Console]::OutputEncoding"));
-        assert!(decoded.contains("$OutputEncoding"));
-        assert!(decoded.ends_with("Write-Output '中文🙂'"));
-        assert_eq!(decoded.contains("chcp 65001"), cfg!(windows));
-    }
-
     #[test]
     fn shell_deserialization_and_schema() {
-        assert_eq!(Shell::default(), Shell::platform_default());
-        assert_eq!(
-            serde_json::from_str::<Shell>("\"powershell\"").unwrap(),
-            Shell::PowerShell
-        );
-        assert_eq!(
-            serde_json::from_str::<Shell>("\"cmd\"").unwrap(),
-            Shell::Cmd
-        );
         assert_eq!(serde_json::from_str::<Shell>("\"sh\"").unwrap(), Shell::Sh);
-        assert!(serde_json::from_str::<Shell>("\"bash\"").is_err());
+        for rejected in ["\"bash\"", "\"powershell\"", "\"cmd\""] {
+            assert!(
+                serde_json::from_str::<Shell>(rejected).is_err(),
+                "{rejected}"
+            );
+        }
         let schema = serde_json::to_string(&schemars::schema_for!(Shell)).unwrap();
-        assert!(schema.contains("powershell") && schema.contains("cmd") && schema.contains("sh"));
-    }
-
-    #[cfg(not(windows))]
-    #[test]
-    fn cmd_is_explicitly_unsupported() {
-        assert_eq!(
-            build_command("echo test", Shell::Cmd).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
+        assert!(schema.contains("sh"));
     }
 }
