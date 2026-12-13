@@ -4,9 +4,18 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'gemini_probe.js'), 'utf8');
-const { hasVisibleApprovalCard, replyFingerprint } = vm.runInNewContext(
-    `${source}\n({ hasVisibleApprovalCard, replyFingerprint })`,
+const {
+    hasVisibleApprovalCard,
+    inspectApprovalCard,
+    inspectContinuePrompt,
+    isThinkingVisible,
+    isToolRunningVisible,
+    replyFingerprint,
+} = vm.runInNewContext(
+    `${source}\n({ hasVisibleApprovalCard, inspectApprovalCard, inspectContinuePrompt, isThinkingVisible, isToolRunningVisible, replyFingerprint })`,
 );
+
+assert.equal(source.includes('.click('), false, 'gemini_probe.js must never contain .click(');
 
 class Element {
     constructor(tag, attrs, text, children) {
@@ -19,6 +28,14 @@ class Element {
 
     getAttribute(name) {
         return this.attrs[name] ?? null;
+    }
+
+    getBoundingClientRect() {
+        if (this.attrs.rect) return this.attrs.rect;
+        if (this.getAttribute('class') === 'invisible') {
+            return { left: 0, top: 0, width: 0, height: 0 };
+        }
+        return { left: 10, top: 20, width: 80, height: 30 };
     }
 
     matches(selectors) {
@@ -130,4 +147,224 @@ assert.equal(before.length, after.length);
 assert.equal(before.slice(-240), after.slice(-240));
 assert.notEqual(replyFingerprint(before), replyFingerprint(after));
 assert.equal(replyFingerprint(before), replyFingerprint(before));
-console.log(`${fixtures.length} approval-card fixtures and full-reply fingerprint passed`);
+
+// Scope isolation: historical model-response approval card is ignored when a newer model-response exists.
+{
+    const doc = node(
+        'body',
+        {},
+        '',
+        node('model-response', {}, '', node('message-content', {}, '', inlineV2Card())),
+        node('model-response', {}, '', node('message-content', {}, 'Follow-up completed.')),
+    );
+    assert.equal(hasVisibleApprovalCard(doc, selectors, visible), false, 'stale model-response approval card must be ignored');
+    assert.equal(inspectApprovalCard(doc, selectors, visible), null);
+}
+
+// Active approval card inside latest model-response returns structured buttons, point, details, and fingerprint.
+{
+    const v2WithDetails = node(
+        'remy-confirmation-card-v2',
+        { class: 'collapsible draft-approval' },
+        '',
+        node('h3', {}, 'Confirm tool execution'),
+        node('p', {}, 'Allow running safe_patch on src/lib.rs?'),
+        node(
+            'gem-banner',
+            { class: 'remy-confirmation-card-v2' },
+            '',
+            node(
+                'div',
+                { class: 'button-group' },
+                '',
+                node('button', { rect: { left: 100, top: 200, width: 60, height: 24 } }, "Don't allow"),
+                node('button', { rect: { left: 170, top: 200, width: 80, height: 24 } }, 'Allow once'),
+                node('button', { rect: { left: 260, top: 200, width: 90, height: 24 } }, 'Always allow'),
+            ),
+        ),
+    );
+    const doc = node(
+        'body',
+        {},
+        '',
+        node('model-response', {}, '', node('message-content', {}, 'Earlier reply')),
+        node('model-response', {}, '', node('message-content', {}, '', v2WithDetails)),
+    );
+    const info = inspectApprovalCard(doc, selectors, visible);
+    assert.ok(info, 'latest model-response approval card must be detected');
+    assert.equal(info.scope, 'latest_response');
+    assert.equal(info.title, 'Confirm tool execution');
+    assert.equal(info.details, 'Allow running safe_patch on src/lib.rs?');
+    assert.equal(info.allow_once.label, 'Allow once');
+    assert.equal(JSON.stringify(info.allow_once.point), JSON.stringify({ x: 210, y: 212, w: 80, h: 24 }));
+    assert.equal(info.always_allow.label, 'Always allow');
+    assert.equal(info.deny.label, "Don't allow");
+    assert.equal(
+        info.fingerprint,
+        replyFingerprint('Confirm tool execution|Allow running safe_patch on src/lib.rs?|Allow once|Always allow|Don\'t allow'),
+    );
+}
+
+// Overlay dialog takes priority over inline card in latestResponse; Chinese button separation works.
+{
+    const overlay = node(
+        'div',
+        { role: 'dialog', 'aria-label': '工具权限确认' },
+        '',
+        node('p', {}, '是否允许执行检查命令？'),
+        node('button', {}, '允许一次'),
+        node('button', {}, '始终允许'),
+        node('button', {}, '不允许'),
+    );
+    const doc = node(
+        'body',
+        {},
+        '',
+        node('model-response', {}, '', node('message-content', {}, '', inlineV2Card())),
+        overlay,
+    );
+    const info = inspectApprovalCard(doc, selectors, visible);
+    assert.ok(info);
+    assert.equal(info.scope, 'overlay');
+    assert.equal(info.title, '工具权限确认');
+    assert.equal(info.allow_once.label, '允许一次');
+    assert.equal(info.always_allow.label, '始终允许');
+    assert.equal(info.deny.label, '不允许');
+}
+
+// Safe when getBoundingClientRect is absent.
+{
+    const btnAllow = button('Allow once');
+    const btnDeny = button('Deny');
+    btnAllow.getBoundingClientRect = undefined;
+    btnDeny.getBoundingClientRect = undefined;
+    const doc = node('body', {}, '', card(btnAllow, btnDeny));
+    const info = inspectApprovalCard(doc, selectors, visible);
+    assert.ok(info);
+    assert.equal(info.allow_once.point, null);
+    assert.equal(info.deny.point, null);
+}
+
+// inspectContinuePrompt: detects valid continue buttons and excludes login/prose/stale buttons.
+{
+    const continueSelectors = ['button[data-test-id*="continue"]'];
+    const loginDoc = node('body', {}, '', node('div', { class: 'login-box' }, '', button('Continue with Google')));
+    assert.equal(inspectContinuePrompt(loginDoc, continueSelectors, visible), null, 'Continue with Google must be excluded');
+
+    const proseDoc = node(
+        'body',
+        {},
+        '',
+        node('model-response', {}, '', node('message-content', {}, '', button('Continue'))),
+    );
+    assert.equal(inspectContinuePrompt(proseDoc, continueSelectors, visible), null, 'button inside plain message-content prose must be excluded');
+
+    const staleDoc = node(
+        'body',
+        {},
+        '',
+        node('model-response', {}, '', node('div', { class: 'response-actions' }, '', button('Continue generating'))),
+        node('model-response', {}, '', node('message-content', {}, 'Latest turn')),
+    );
+    assert.equal(inspectContinuePrompt(staleDoc, continueSelectors, visible), null, 'continue button in stale model-response must be excluded');
+
+    const activeDoc = node(
+        'body',
+        {},
+        '',
+        node(
+            'model-response',
+            {},
+            '',
+            node(
+                'div',
+                { class: 'continue-container' },
+                '',
+                node('p', {}, 'Response paused due to length.'),
+                node('button', { rect: { left: 40, top: 60, width: 120, height: 32 } }, 'Continue generating'),
+            ),
+        ),
+    );
+    const cont = inspectContinuePrompt(activeDoc, continueSelectors, visible);
+    assert.ok(cont);
+    assert.equal(cont.label, 'Continue generating');
+    assert.equal(cont.prompt_text, 'Response paused due to length.');
+    assert.equal(JSON.stringify(cont.point), JSON.stringify({ x: 100, y: 76, w: 120, h: 32 }));
+    assert.equal(cont.fingerprint, replyFingerprint('Continue generating|Response paused due to length.'));
+
+    const zhDoc = node('body', {}, '', node('div', { class: 'continue-container' }, '', button('继续生成')));
+    const zhCont = inspectContinuePrompt(zhDoc, continueSelectors, visible);
+    assert.ok(zhCont);
+    assert.equal(zhCont.label, '继续生成');
+}
+
+// isThinkingVisible: active thinking in latestResponse true; collapsed/historical false.
+{
+    const activeDoc = node(
+        'body',
+        {},
+        '',
+        node('model-response', {}, '', node('model-thoughts', {}, '', node('div', { role: 'progressbar' }), node('span', {}, 'Thinking...'))),
+    );
+    assert.equal(isThinkingVisible(activeDoc, [], visible, true), true);
+
+    const collapsedDoc = node(
+        'body',
+        {},
+        '',
+        node('model-response', {}, '', node('model-thoughts', {}, '', node('button', { 'aria-expanded': 'false' }, 'Show thinking'))),
+    );
+    assert.equal(isThinkingVisible(collapsedDoc, [], visible, false), false);
+
+    const staleThinkingDoc = node(
+        'body',
+        {},
+        '',
+        node('model-response', {}, '', node('model-thoughts', { 'aria-busy': 'true' }, 'Thinking...')),
+        node('model-response', {}, '', node('message-content', {}, 'Final answer')),
+    );
+    assert.equal(isThinkingVisible(staleThinkingDoc, [], visible, true), false);
+}
+
+// isToolRunningVisible: running tool card in latestResponse true; completed/historical false.
+{
+    const spinnerDoc = node(
+        'body',
+        {},
+        '',
+        node('model-response', {}, '', node('tool-call-card', {}, '', node('mat-progress-spinner', {}), node('span', {}, 'Calling workspace_snapshot'))),
+    );
+    assert.equal(isToolRunningVisible(spinnerDoc, [], visible), true);
+
+    const runningTextDoc = node(
+        'body',
+        {},
+        '',
+        node('model-response', {}, '', node('div', { 'data-test-id': 'tool-call-card' }, 'Running safe_patch...')),
+    );
+    assert.equal(isToolRunningVisible(runningTextDoc, [], visible), true);
+
+    const completedDoc = node(
+        'body',
+        {},
+        '',
+        node(
+            'model-response',
+            {},
+            '',
+            node('tool-call-card', {}, '', node('mat-icon', {}, 'check'), node('span', {}, 'Running safe_patch')),
+        ),
+    );
+    assert.equal(isToolRunningVisible(completedDoc, [], visible), false);
+
+    const staleToolDoc = node(
+        'body',
+        {},
+        '',
+        node('model-response', {}, '', node('tool-call-card', { 'aria-busy': 'true' }, 'Running...')),
+        node('model-response', {}, '', node('message-content', {}, 'Done')),
+    );
+    assert.equal(isToolRunningVisible(staleToolDoc, [], visible), false);
+}
+
+console.log(`${fixtures.length} legacy fixtures + V2 probe fixtures and full-reply fingerprint passed`);

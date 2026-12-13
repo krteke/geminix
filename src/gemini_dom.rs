@@ -45,6 +45,119 @@ pub enum DomError {
     },
     #[error("failed to attach files in Gemini Web: {0}")]
     AttachmentFailed(String),
+    #[error("Gemini Web approval card was not found")]
+    ApprovalCardNotFound,
+    #[error(
+        "Gemini Web approval card changed before action (expected fingerprint {expected}, observed {observed:?})"
+    )]
+    ApprovalCardChanged {
+        expected: u32,
+        observed: Option<u32>,
+    },
+    #[error("Gemini Web continue prompt was not found")]
+    ContinuePromptNotFound,
+    #[error("failed to stop Gemini Web generation")]
+    StopFailed,
+    #[error("Gemini Web tab is busy generating a response")]
+    PageBusy,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DomPoint {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalButtonInfo {
+    pub label: String,
+    #[serde(default)]
+    pub point: Option<DomPoint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalCardInfo {
+    pub title: String,
+    pub details: String,
+    pub fingerprint: u32,
+    pub scope: String,
+    #[serde(default)]
+    pub allow_once: Option<ApprovalButtonInfo>,
+    #[serde(default)]
+    pub always_allow: Option<ApprovalButtonInfo>,
+    #[serde(default)]
+    pub deny: Option<ApprovalButtonInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContinuePromptInfo {
+    pub label: String,
+    pub prompt_text: String,
+    pub fingerprint: u32,
+    #[serde(default)]
+    pub point: Option<DomPoint>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DomPhase {
+    #[default]
+    Unknown,
+    Blocked,
+    AwaitingApproval,
+    ToolRunning,
+    Thinking,
+    Streaming,
+    ContinuePrompt,
+    Idle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AlwaysAllow,
+    Deny,
+}
+
+fn default_user_turn() -> Vec<String> {
+    vec!["user-query".into(), "[data-test-id=\"user-query\"]".into()]
+}
+
+fn default_assistant_turn() -> Vec<String> {
+    vec![
+        "model-response".into(),
+        "[data-test-id*=\"model-response\"]".into(),
+    ]
+}
+
+fn default_continue_button() -> Vec<String> {
+    vec![
+        "button[data-test-id*=\"continue\"]".into(),
+        "button[aria-label*=\"Continue\"]".into(),
+        "button[aria-label*=\"继续\"]".into(),
+    ]
+}
+
+fn default_thinking_indicator() -> Vec<String> {
+    vec![
+        "model-thoughts [role=\"progressbar\"]".into(),
+        "model-thoughts mat-progress-spinner".into(),
+        "model-thoughts mat-spinner".into(),
+        "model-thoughts[aria-busy=\"true\"]".into(),
+        "[data-test-id*=\"thought\"][aria-busy=\"true\"]".into(),
+    ]
+}
+
+fn default_tool_running_indicator() -> Vec<String> {
+    vec![
+        "[data-test-id*=\"tool-call\"][aria-busy=\"true\"]".into(),
+        "[data-test-id*=\"tool-call\"] mat-progress-spinner".into(),
+        "[data-test-id*=\"tool-call\"] [role=\"progressbar\"]".into(),
+        "tool-call-card[aria-busy=\"true\"]".into(),
+    ]
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,6 +176,16 @@ pub struct DomSelectors {
     pub upload_menu_item: Vec<String>,
     pub file_input: Vec<String>,
     pub attachment_preview: Vec<String>,
+    #[serde(default = "default_user_turn")]
+    pub user_turn: Vec<String>,
+    #[serde(default = "default_assistant_turn")]
+    pub assistant_turn: Vec<String>,
+    #[serde(default = "default_continue_button")]
+    pub continue_button: Vec<String>,
+    #[serde(default = "default_thinking_indicator")]
+    pub thinking_indicator: Vec<String>,
+    #[serde(default = "default_tool_running_indicator")]
+    pub tool_running_indicator: Vec<String>,
 }
 
 impl Default for DomSelectors {
@@ -147,6 +270,11 @@ impl Default for DomSelectors {
                 "file-preview".into(),
                 "gem-media-attachment".into(),
             ],
+            user_turn: default_user_turn(),
+            assistant_turn: default_assistant_turn(),
+            continue_button: default_continue_button(),
+            thinking_indicator: default_thinking_indicator(),
+            tool_running_indicator: default_tool_running_indicator(),
         }
     }
 }
@@ -189,6 +317,66 @@ pub struct PageProbe {
     pub ui_mode: Option<String>,
     #[serde(default)]
     pub web_model: Option<String>,
+    #[serde(default)]
+    pub approval_card: Option<ApprovalCardInfo>,
+    #[serde(default)]
+    pub continue_prompt: Option<ContinuePromptInfo>,
+    #[serde(default)]
+    pub thinking: bool,
+    #[serde(default)]
+    pub tool_running: bool,
+    #[serde(default)]
+    pub user_turn_count: Option<usize>,
+    #[serde(default)]
+    pub assistant_turn_count: Option<usize>,
+    #[serde(default)]
+    pub last_turn_id: Option<String>,
+    #[serde(default)]
+    pub input_text_len: Option<usize>,
+    #[serde(default)]
+    pub dom_phase: DomPhase,
+}
+
+impl PageProbe {
+    pub fn compute_dom_phase(&self) -> DomPhase {
+        if self.approval_card.is_some() || self.approval_card_visible {
+            DomPhase::AwaitingApproval
+        } else if self.login_redirect || self.captcha_required || self.rate_limited {
+            DomPhase::Blocked
+        } else if self.tool_running {
+            DomPhase::ToolRunning
+        } else if self.thinking {
+            DomPhase::Thinking
+        } else if self.generating {
+            DomPhase::Streaming
+        } else if self.continue_prompt.is_some() {
+            DomPhase::ContinuePrompt
+        } else if self.input_ready {
+            DomPhase::Idle
+        } else {
+            DomPhase::Unknown
+        }
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_owned()
+    } else {
+        text.chars().take(max_chars).collect()
+    }
+}
+
+fn sanitize_approval_card(card: &mut ApprovalCardInfo) {
+    let redactor = crate::redact::Redactor::default();
+    let redacted_title = redactor.redact(crate::redact::TextKind::Output, &card.title);
+    if redacted_title != card.title {
+        card.title = truncate_chars(&redacted_title, 160);
+    }
+    let redacted_details = redactor.redact(crate::redact::TextKind::Output, &card.details);
+    if redacted_details != card.details {
+        card.details = truncate_chars(&redacted_details, 400);
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -325,8 +513,28 @@ async fn probe_page_inner(
             const sendBtn = firstVis(sel.send_button);
             const sendEnabled = !!(sendBtn && !sendBtn.disabled && sendBtn.getAttribute('aria-disabled') !== 'true');
             const stopBtn = firstVis(sel.stop_button);
-            const approvalVisible = hasVisibleApprovalCard(document, sel.approval_button || [], isVis);
+            const approvalCard = inspectApprovalCard(document, sel.approval_button || [], isVis);
+            const approvalVisible = approvalCard !== null;
+            const continuePrompt = inspectContinuePrompt(document, sel.continue_button || [], isVis);
+            const thinking = isThinkingVisible(document, sel.thinking_indicator || [], isVis, !!stopBtn);
+            const toolRunning = isToolRunningVisible(document, sel.tool_running_indicator || [], isVis);
             const replies = allVis(sel.assistant_message);
+            const userTurns = allVis(sel.user_turn);
+            const assistantTurns = allVis(sel.assistant_turn);
+            const lastTurnEl = assistantTurns.length > 0
+                ? assistantTurns[assistantTurns.length - 1]
+                : (replies.length > 0 ? replies[replies.length - 1] : null);
+            const lastTurnId = (() => {{
+                if (!lastTurnEl) return null;
+                const raw = lastTurnEl.getAttribute?.('data-turn-id')
+                    || lastTurnEl.getAttribute?.('data-response-id')
+                    || lastTurnEl.getAttribute?.('data-message-id')
+                    || lastTurnEl.id
+                    || '';
+                const trimmed = String(raw).trim();
+                return trimmed.length > 0 ? trimmed : null;
+            }})();
+            const inputTextLen = input ? (input.innerText || '').trim().length : null;
             const lastText = replies.length > 0 ? (replies[replies.length - 1].innerText || '') : '';
             const trimmedText = lastText.trim();
             const modeControls = findModeControls(sel.mode_button, input);
@@ -345,6 +553,14 @@ async fn probe_page_inner(
                     if (m && m[1]) webModel = m[1].trim();
                 }}
             }}
+            const domPhase = approvalCard ? 'awaiting_approval'
+                : (loginRedirect || captcha || rateLimited) ? 'blocked'
+                : toolRunning ? 'tool_running'
+                : thinking ? 'thinking'
+                : !!stopBtn ? 'streaming'
+                : continuePrompt ? 'continue_prompt'
+                : !!input ? 'idle'
+                : 'unknown';
             return {{
                 url,
                 page_lang: (() => {{ const l = document.documentElement && document.documentElement.lang ? String(document.documentElement.lang).trim() : ''; return l.length > 0 ? l : null; }})(),
@@ -365,6 +581,15 @@ async fn probe_page_inner(
                 last_reply: {full_reply},
                 ui_mode: uiMode,
                 web_model: webModel,
+                approval_card: approvalCard,
+                continue_prompt: continuePrompt,
+                thinking,
+                tool_running: toolRunning,
+                user_turn_count: userTurns.length,
+                assistant_turn_count: assistantTurns.length,
+                last_turn_id: lastTurnId,
+                input_text_len: inputTextLen,
+                dom_phase: domPhase,
             }};
         }})()"#
     );
@@ -373,8 +598,20 @@ async fn probe_page_inner(
         Some(serde_json::Value::String(reply)) => reply,
         _ => String::new(),
     };
-    let probe = serde_json::from_value(val)
+    let mut probe: PageProbe = serde_json::from_value(val)
         .map_err(|err| CdpError::Protocol(format!("invalid page probe response: {err}")))?;
+    if let Some(card) = probe.approval_card.as_mut() {
+        sanitize_approval_card(card);
+        probe.approval_card_visible = true;
+    }
+    if let Some(prompt) = probe.continue_prompt.as_mut() {
+        let redactor = crate::redact::Redactor::default();
+        let redacted = redactor.redact(crate::redact::TextKind::Output, &prompt.prompt_text);
+        if redacted != prompt.prompt_text {
+            prompt.prompt_text = truncate_chars(&redacted, 300);
+        }
+    }
+    probe.dom_phase = probe.compute_dom_phase();
     Ok((probe, reply))
 }
 
@@ -429,15 +666,12 @@ pub(crate) async fn send_follow_up(
     send_prompt_with_attempts(cdp, selectors, None, text, 1).await
 }
 
-async fn send_prompt_with_attempts(
+async fn fill_prompt_input(
     cdp: &CdpClient,
     selectors: &DomSelectors,
     mention: Option<&str>,
     text: &str,
-    attempts: usize,
 ) -> Result<(), DomError> {
-    probe_unblocked_page(cdp, selectors).await?;
-    cdp.bring_to_front().await?;
     focus_input(cdp, selectors).await?;
 
     if let Some(app_name) = mention.filter(|m| !m.trim().is_empty()) {
@@ -474,30 +708,479 @@ async fn send_prompt_with_attempts(
         start = end;
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
+    Ok(())
+}
+
+fn send_progressed(after: &PageProbe, before_user_turns: usize, before_replies: usize) -> bool {
+    after.user_turn_count.is_some_and(|n| n > before_user_turns)
+        || after.generating
+        || after.tool_running
+        || after.thinking
+        || after.reply_count > before_replies
+}
+
+async fn send_prompt_with_attempts(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    mention: Option<&str>,
+    text: &str,
+    attempts: usize,
+) -> Result<(), DomError> {
+    let pre_probe = probe_unblocked_page(cdp, selectors).await?;
+    if pre_probe.generating {
+        return Err(DomError::PageBusy);
+    }
+    let before_user_turns = pre_probe.user_turn_count;
+    let before_replies = pre_probe.reply_count;
+
+    cdp.bring_to_front().await?;
+    if pre_probe.input_text_len.is_some_and(|len| len > 0) {
+        clear_input(cdp, selectors).await?;
+    }
+    fill_prompt_input(cdp, selectors, mention, text).await?;
 
     for attempt in 0..attempts {
-        probe_unblocked_page(cdp, selectors).await?;
+        let pre_click = probe_unblocked_page(cdp, selectors).await?;
+        if let Some(before) = before_user_turns
+            && send_progressed(&pre_click, before, before_replies)
+        {
+            return Ok(());
+        }
         let clicked = click_send_button(cdp, selectors).await?;
         if !clicked {
             cdp.press_key("Enter", "Enter", 13).await?;
         }
-        // Poll up to 3s for either Quill clearing the input or Stop button appearing.
+        // Poll up to 3s for send confirmation.
         let confirm_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut empty_without_progress_streak: u8 = 0;
+        let mut input_wiped = false;
         while tokio::time::Instant::now() < confirm_deadline {
             tokio::time::sleep(Duration::from_millis(250)).await;
             // A lost observation leaves the first submit ambiguous. Propagate it
             // before the normal no-acknowledgement retry can submit again.
-            if probe_unblocked_page(cdp, selectors).await?.generating
-                || input_is_empty(cdp, selectors).await?
-            {
+            let after = probe_unblocked_page(cdp, selectors).await?;
+            if let Some(before) = before_user_turns {
+                if send_progressed(&after, before, before_replies) {
+                    return Ok(());
+                }
+                if input_is_empty(cdp, selectors).await? {
+                    empty_without_progress_streak = empty_without_progress_streak.saturating_add(1);
+                    if empty_without_progress_streak >= 2 {
+                        input_wiped = true;
+                        break;
+                    }
+                } else {
+                    empty_without_progress_streak = 0;
+                }
+            } else if after.generating || input_is_empty(cdp, selectors).await? {
                 return Ok(());
             }
         }
         if attempt + 1 < attempts {
-            focus_input(cdp, selectors).await?;
+            if let Some(before) = before_user_turns {
+                if input_wiped || input_is_empty(cdp, selectors).await? {
+                    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                    while tokio::time::Instant::now() < ready_deadline {
+                        let p = probe_unblocked_page(cdp, selectors).await?;
+                        if send_progressed(&p, before, before_replies) {
+                            return Ok(());
+                        }
+                        if p.input_ready {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    clear_input(cdp, selectors).await?;
+                    fill_prompt_input(cdp, selectors, mention, text).await?;
+                } else {
+                    focus_input(cdp, selectors).await?;
+                }
+            } else {
+                focus_input(cdp, selectors).await?;
+            }
         }
     }
     Err(DomError::SendFailed)
+}
+
+async fn locate_stop_button_point(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    dom_click: bool,
+) -> Result<Option<(f64, f64)>, DomError> {
+    let sel_json = serde_json::to_string(&selectors.stop_button).unwrap_or_else(|_| "[]".into());
+    let click_flag = if dom_click { "true" } else { "false" };
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            const stopAction = true;
+            for (const q of {sel_json}) {{
+                for (const b of document.querySelectorAll(q)) {{
+                    if (!isVis(b) || b.disabled || b.getAttribute('aria-disabled') === 'true') continue;
+                    if (typeof b.scrollIntoView === 'function') b.scrollIntoView({{ block: 'center', inline: 'center' }});
+                    const r = b.getBoundingClientRect();
+                    if ({click_flag}) b.click();
+                    return {{ stopAction, x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height }};
+                }}
+            }}
+            return null;
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    Ok(extract_point(&val))
+}
+
+pub async fn stop_generation(cdp: &CdpClient, selectors: &DomSelectors) -> Result<bool, DomError> {
+    let initial = probe_page(cdp, selectors).await?;
+    if !initial.generating {
+        return Ok(false);
+    }
+    cdp.bring_to_front().await?;
+    for attempt in 0..2 {
+        let dom_click = attempt == 1;
+        if let Some((x, y)) = locate_stop_button_point(cdp, selectors, dom_click).await?
+            && !dom_click
+        {
+            cdp.mouse_click(x, y).await?;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let probe = probe_page(cdp, selectors).await?;
+            if !probe.generating {
+                return Ok(true);
+            }
+        }
+    }
+    if !probe_page(cdp, selectors).await?.generating {
+        return Ok(true);
+    }
+    Err(DomError::StopFailed)
+}
+
+async fn select_all_input_contents(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+) -> Result<bool, DomError> {
+    let sel_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            const clearInputSelectAll = true;
+            for (const q of {sel_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (!isVis(el)) continue;
+                    el.focus();
+                    const sel = window.getSelection ? window.getSelection() : null;
+                    if (sel && document.createRange) {{
+                        const range = document.createRange();
+                        range.selectNodeContents(el);
+                        sel.removeAllRanges();
+                        sel.addRange(range);
+                    }}
+                    return clearInputSelectAll;
+                }}
+            }}
+            return false;
+        }})()"#
+    );
+    Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
+}
+
+async fn clear_input_exec_command_fallback(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+) -> Result<bool, DomError> {
+    let sel_json = serde_json::to_string(&selectors.input).unwrap_or_else(|_| "[]".into());
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            const clearInputFallback = true;
+            for (const q of {sel_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (!isVis(el)) continue;
+                    el.focus();
+                    try {{
+                        document.execCommand('selectAll', false);
+                        document.execCommand('delete', false);
+                    }} catch (_) {{}}
+                    if ((el.innerText || '').trim().length > 0) {{
+                        el.innerText = '';
+                    }}
+                    try {{
+                        el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'deleteContentBackward' }}));
+                    }} catch (_) {{
+                        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    }}
+                    return clearInputFallback;
+                }}
+            }}
+            return false;
+        }})()"#
+    );
+    Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
+}
+
+pub async fn clear_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
+    focus_input(cdp, selectors).await?;
+    if input_is_empty(cdp, selectors).await? {
+        return Ok(());
+    }
+    let _ = select_all_input_contents(cdp, selectors).await?;
+    cdp.press_key("Backspace", "Backspace", 8).await?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    if input_is_empty(cdp, selectors).await? {
+        return Ok(());
+    }
+    let _ = clear_input_exec_command_fallback(cdp, selectors).await?;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    if input_is_empty(cdp, selectors).await? {
+        return Ok(());
+    }
+    Err(DomError::SendFailed)
+}
+
+async fn locate_approval_button_point(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    decision: ApprovalDecision,
+    dom_click: bool,
+) -> Result<Option<(f64, f64)>, DomError> {
+    let sel_json =
+        serde_json::to_string(&selectors.approval_button).unwrap_or_else(|_| "[]".into());
+    let decision_key = match decision {
+        ApprovalDecision::AllowOnce => "allow_once",
+        ApprovalDecision::AlwaysAllow => "always_allow",
+        ApprovalDecision::Deny => "deny",
+    };
+    let decision_json =
+        serde_json::to_string(decision_key).unwrap_or_else(|_| "\"allow_once\"".into());
+    let click_flag = if dom_click { "true" } else { "false" };
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            {PROBE_HELPERS}
+            const approvalActionDecision = {decision_json};
+            const card = inspectApprovalCard(document, {sel_json}, isVis);
+            if (!card || !card[approvalActionDecision]) return null;
+            const targetLabel = normalizeControlLabel(card[approvalActionDecision].label);
+            const controls = 'button,[role="button"]';
+            const hidden = '[hidden],[aria-hidden="true"],[inert]';
+            const disabled = '[disabled],[aria-disabled="true"]';
+            const inlineCards = 'remy-confirmation-card-v2,gem-banner.remy-confirmation-card-v2';
+            const prose = 'message-content,.model-response-text,[data-test-id="message-content"],user-query';
+            const {{ latestResponse }} = latestVisibleModelResponse(document, isVis);
+            const visible = el => !!el && isVis(el) && !el.closest(hidden)
+                && (!el.closest(prose) || (!!el.closest(inlineCards) && !el.closest('user-query')))
+                && !el.closest('user-query')
+                && (!el.closest('model-response') || el.closest('model-response') === latestResponse);
+            const matches = Array.from(document.querySelectorAll(controls)).filter(el => {{
+                if (!visible(el) || el.disabled || el.closest(disabled)) return false;
+                const labels = [el.innerText, el.getAttribute?.('aria-label')].map(normalizeControlLabel);
+                return labels.includes(targetLabel);
+            }});
+            const btn = matches.length > 0 ? matches[matches.length - 1] : null;
+            if (!btn) return card[approvalActionDecision].point || null;
+            if (typeof btn.scrollIntoView === 'function') btn.scrollIntoView({{ block: 'center', inline: 'center' }});
+            const pt = elementPoint(btn);
+            if ({click_flag}) btn.click();
+            return pt;
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    Ok(extract_point(&val))
+}
+
+async fn wait_settled_approval_button_point(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    decision: ApprovalDecision,
+    deadline: tokio::time::Instant,
+) -> Result<Option<(f64, f64)>, DomError> {
+    let mut prev: Option<(f64, f64)> = None;
+    while tokio::time::Instant::now() < deadline {
+        if let Some((x, y)) = locate_approval_button_point(cdp, selectors, decision, false).await? {
+            if let Some((px, py)) = prev
+                && (x - px).abs() <= 2.0
+                && (y - py).abs() <= 2.0
+            {
+                return Ok(Some((x, y)));
+            }
+            prev = Some((x, y));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        } else {
+            return Ok(None);
+        }
+    }
+    Ok(prev)
+}
+
+pub async fn click_approval_decision(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    decision: ApprovalDecision,
+    expected_fingerprint: Option<u32>,
+) -> Result<ApprovalCardInfo, DomError> {
+    let initial = probe_page(cdp, selectors).await?;
+    let Some(card) = initial.approval_card else {
+        return Err(DomError::ApprovalCardNotFound);
+    };
+    if let Some(expected) = expected_fingerprint
+        && card.fingerprint != expected
+    {
+        return Err(DomError::ApprovalCardChanged {
+            expected,
+            observed: Some(card.fingerprint),
+        });
+    }
+    let has_target_button = match decision {
+        ApprovalDecision::AllowOnce => card.allow_once.is_some(),
+        ApprovalDecision::AlwaysAllow => card.always_allow.is_some(),
+        ApprovalDecision::Deny => card.deny.is_some(),
+    };
+    if !has_target_button {
+        return Err(DomError::ApprovalCardNotFound);
+    }
+
+    cdp.bring_to_front().await?;
+    for attempt in 0..2 {
+        let dom_click = attempt == 1;
+        if dom_click {
+            let _ = locate_approval_button_point(cdp, selectors, decision, true).await?;
+        } else {
+            let settle_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+            let point =
+                wait_settled_approval_button_point(cdp, selectors, decision, settle_deadline)
+                    .await?;
+            if let Some((x, y)) = point {
+                cdp.mouse_click(x, y).await?;
+            } else if let Some(pt) = match decision {
+                ApprovalDecision::AllowOnce => {
+                    card.allow_once.as_ref().and_then(|b| b.point.as_ref())
+                }
+                ApprovalDecision::AlwaysAllow => {
+                    card.always_allow.as_ref().and_then(|b| b.point.as_ref())
+                }
+                ApprovalDecision::Deny => card.deny.as_ref().and_then(|b| b.point.as_ref()),
+            } && pt.w > 0.0
+                && pt.h > 0.0
+            {
+                cdp.mouse_click(pt.x, pt.y).await?;
+            }
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let probe = probe_page(cdp, selectors).await?;
+            if probe
+                .approval_card
+                .as_ref()
+                .is_none_or(|current| current.fingerprint != card.fingerprint)
+            {
+                return Ok(card);
+            }
+        }
+    }
+    let final_probe = probe_page(cdp, selectors).await?;
+    if final_probe
+        .approval_card
+        .as_ref()
+        .is_none_or(|current| current.fingerprint != card.fingerprint)
+    {
+        return Ok(card);
+    }
+    Err(DomError::ApprovalRequired {
+        url: final_probe.url,
+        last_reply_preview: final_probe.last_reply_preview,
+    })
+}
+
+async fn locate_continue_button_point(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    dom_click: bool,
+) -> Result<Option<(f64, f64)>, DomError> {
+    let sel_json =
+        serde_json::to_string(&selectors.continue_button).unwrap_or_else(|_| "[]".into());
+    let click_flag = if dom_click { "true" } else { "false" };
+    let script = format!(
+        r#"(() => {{
+            {VISIBILITY_HELPER}
+            {PROBE_HELPERS}
+            const continueAction = true;
+            const prompt = inspectContinuePrompt(document, {sel_json}, isVis);
+            if (!prompt) return null;
+            const targetLabel = normalizeControlLabel(prompt.label);
+            const controls = 'button,[role="button"]';
+            const hidden = '[hidden],[aria-hidden="true"],[inert]';
+            const disabled = '[disabled],[aria-disabled="true"]';
+            const {{ latestResponse }} = latestVisibleModelResponse(document, isVis);
+            const matches = Array.from(document.querySelectorAll(controls)).filter(el => {{
+                if (!isVis(el) || el.closest(hidden) || el.disabled || el.closest(disabled)) return false;
+                if (el.closest('user-query')) return false;
+                const owner = el.closest('model-response');
+                if (owner && owner !== latestResponse) return false;
+                const labels = [el.innerText, el.getAttribute?.('aria-label')].map(normalizeControlLabel);
+                return labels.includes(targetLabel);
+            }});
+            const btn = matches.length > 0 ? matches[matches.length - 1] : null;
+            if (!btn) return prompt.point || null;
+            if (typeof btn.scrollIntoView === 'function') btn.scrollIntoView({{ block: 'center', inline: 'center' }});
+            const pt = elementPoint(btn);
+            if ({click_flag}) btn.click();
+            return pt ? {{ continueAction, ...pt }} : null;
+        }})()"#
+    );
+    let val = cdp.eval_json(&script).await?;
+    Ok(extract_point(&val))
+}
+
+pub async fn click_continue_button(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    expected_fingerprint: Option<u32>,
+) -> Result<bool, DomError> {
+    let initial = probe_page(cdp, selectors).await?;
+    let Some(prompt) = initial.continue_prompt else {
+        return Err(DomError::ContinuePromptNotFound);
+    };
+    if let Some(expected) = expected_fingerprint
+        && prompt.fingerprint != expected
+    {
+        return Err(DomError::ContinuePromptNotFound);
+    }
+
+    cdp.bring_to_front().await?;
+    for attempt in 0..2 {
+        let dom_click = attempt == 1;
+        if let Some((x, y)) = locate_continue_button_point(cdp, selectors, dom_click).await?
+            && !dom_click
+        {
+            cdp.mouse_click(x, y).await?;
+        } else if !dom_click
+            && let Some(pt) = prompt.point.as_ref()
+            && pt.w > 0.0
+            && pt.h > 0.0
+        {
+            cdp.mouse_click(pt.x, pt.y).await?;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let probe = probe_page(cdp, selectors).await?;
+            if probe
+                .continue_prompt
+                .as_ref()
+                .is_none_or(|c| c.fingerprint != prompt.fingerprint)
+                || probe.generating
+                || probe.tool_running
+                || probe.thinking
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 async fn focus_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
@@ -1526,5 +2209,144 @@ attachment_preview = [".my-preview"]
             pick_selectable_candidates(&candidates, &options),
             vec!["Neon", "Hydrogen"]
         );
+    }
+
+    #[test]
+    fn probe_helpers_never_contain_dot_click_literal() {
+        assert!(!PROBE_HELPERS.contains(".click()"));
+    }
+
+    #[test]
+    fn page_probe_deserializes_legacy_18_field_json_with_defaults() {
+        let legacy_json = serde_json::json!({
+            "url": "https://gemini.google.com/app/abc",
+            "page_lang": "en",
+            "ready_state": "complete",
+            "logged_in": true,
+            "login_redirect": false,
+            "captcha_or_rate_limit": true,
+            "rate_limited": false,
+            "retry_after_sec": null,
+            "input_ready": true,
+            "send_enabled": true,
+            "generating": false,
+            "approval_card_visible": false,
+            "reply_count": 2,
+            "last_reply_len": 120,
+            "last_reply_fingerprint": 42,
+            "last_reply_preview": "Done",
+            "ui_mode": "task",
+            "web_model": "Hydrogen"
+        });
+        let probe: PageProbe = serde_json::from_value(legacy_json).unwrap();
+        assert!(probe.captcha_required);
+        assert!(probe.approval_card.is_none());
+        assert!(probe.continue_prompt.is_none());
+        assert!(!probe.thinking);
+        assert!(!probe.tool_running);
+        assert_eq!(probe.user_turn_count, None);
+        assert_eq!(probe.assistant_turn_count, None);
+        assert_eq!(probe.last_turn_id, None);
+        assert_eq!(probe.input_text_len, None);
+        assert_eq!(probe.dom_phase, DomPhase::Unknown);
+        assert_eq!(probe.compute_dom_phase(), DomPhase::Blocked);
+    }
+
+    #[test]
+    fn dom_selectors_toml_preserves_legacy_defaults_and_supports_v2_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("legacy_v1.toml");
+        fs::write(&legacy, "send_button = ['button.custom-send']\n").unwrap();
+        let parsed_legacy = DomSelectors::load_optional(Some(&legacy)).unwrap();
+        assert_eq!(parsed_legacy.send_button, vec!["button.custom-send"]);
+        assert!(!parsed_legacy.user_turn.is_empty());
+        assert!(!parsed_legacy.assistant_turn.is_empty());
+        assert!(!parsed_legacy.continue_button.is_empty());
+        assert!(!parsed_legacy.thinking_indicator.is_empty());
+        assert!(!parsed_legacy.tool_running_indicator.is_empty());
+
+        let custom = dir.path().join("v2_custom.toml");
+        fs::write(
+            &custom,
+            r#"
+user_turn = ["custom-user"]
+assistant_turn = ["custom-assistant"]
+continue_button = ["button.custom-continue"]
+thinking_indicator = [".custom-thinking"]
+tool_running_indicator = [".custom-tool-running"]
+"#,
+        )
+        .unwrap();
+        let parsed_custom = DomSelectors::load_optional(Some(&custom)).unwrap();
+        assert_eq!(parsed_custom.user_turn, vec!["custom-user"]);
+        assert_eq!(parsed_custom.assistant_turn, vec!["custom-assistant"]);
+        assert_eq!(
+            parsed_custom.continue_button,
+            vec!["button.custom-continue"]
+        );
+        assert_eq!(parsed_custom.thinking_indicator, vec![".custom-thinking"]);
+        assert_eq!(
+            parsed_custom.tool_running_indicator,
+            vec![".custom-tool-running"]
+        );
+    }
+
+    #[test]
+    fn dom_phase_priority_and_approval_card_redaction() {
+        let mut card = ApprovalCardInfo {
+            title: "Approve token ghp_1234567890abcdef1234567890abcdef1234".into(),
+            details: "Using Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.signature1234567890".into(),
+            fingerprint: 99,
+            scope: "overlay".into(),
+            allow_once: Some(ApprovalButtonInfo {
+                label: "Allow once".into(),
+                point: None,
+            }),
+            always_allow: None,
+            deny: None,
+        };
+        sanitize_approval_card(&mut card);
+        assert!(!card.title.contains("ghp_1234567890"));
+        assert!(!card.details.contains("eyJhbGciOiJIUzI1Ni"));
+
+        let mut probe = PageProbe {
+            approval_card: Some(card),
+            approval_card_visible: true,
+            login_redirect: true,
+            tool_running: true,
+            thinking: true,
+            generating: true,
+            continue_prompt: Some(ContinuePromptInfo {
+                label: "Continue".into(),
+                prompt_text: String::new(),
+                fingerprint: 1,
+                point: None,
+            }),
+            input_ready: true,
+            ..Default::default()
+        };
+        assert_eq!(probe.compute_dom_phase(), DomPhase::AwaitingApproval);
+
+        probe.approval_card = None;
+        probe.approval_card_visible = false;
+        assert_eq!(probe.compute_dom_phase(), DomPhase::Blocked);
+
+        probe.login_redirect = false;
+        assert_eq!(probe.compute_dom_phase(), DomPhase::ToolRunning);
+
+        probe.tool_running = false;
+        assert_eq!(probe.compute_dom_phase(), DomPhase::Thinking);
+
+        probe.thinking = false;
+        assert_eq!(probe.compute_dom_phase(), DomPhase::Streaming);
+
+        probe.generating = false;
+        assert_eq!(probe.compute_dom_phase(), DomPhase::ContinuePrompt);
+
+        probe.continue_prompt = None;
+        assert_eq!(probe.compute_dom_phase(), DomPhase::Idle);
+
+        probe.input_ready = false;
+        assert_eq!(probe.compute_dom_phase(), DomPhase::Unknown);
     }
 }

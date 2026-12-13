@@ -609,3 +609,354 @@ async fn mouse_click_retries_only_transient_mouse_moved_timeout() {
         vec!["mouseMoved", "mouseMoved", "mousePressed", "mouseReleased"]
     );
 }
+
+mod dom_v2_control_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+
+    use futures_util::{SinkExt, StreamExt};
+    use geminix::cdp::CdpClient;
+    use geminix::gemini_dom::{
+        ApprovalDecision, DomError, DomSelectors, clear_input, click_approval_decision,
+        click_continue_button, send_prompt, stop_generation,
+    };
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    async fn spawn_eval_mock<F>(handler: F) -> String
+    where
+        F: Fn(&str, &Value) -> Value + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(msg)) = ws.next().await {
+                        let Message::Text(text) = msg else { continue };
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = handler(method, &req["params"]);
+                        let resp = json!({ "id": id, "result": result }).to_string();
+                        if ws.send(Message::Text(resp.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        format!("ws://{addr}")
+    }
+
+    fn v2_probe_value(
+        generating: bool,
+        user_turns: usize,
+        reply_count: usize,
+        approval_card: Value,
+        continue_prompt: Value,
+    ) -> Value {
+        json!({
+            "url": "https://gemini.google.com/app/test",
+            "ready_state": "complete",
+            "logged_in": true,
+            "login_redirect": false,
+            "captcha_required": false,
+            "rate_limited": false,
+            "retry_after_sec": null,
+            "input_ready": true,
+            "send_enabled": true,
+            "generating": generating,
+            "approval_card_visible": !approval_card.is_null(),
+            "reply_count": reply_count,
+            "last_reply_len": 0,
+            "last_reply_fingerprint": 0,
+            "last_reply_preview": "",
+            "approval_card": approval_card,
+            "continue_prompt": continue_prompt,
+            "thinking": false,
+            "tool_running": false,
+            "user_turn_count": user_turns,
+            "assistant_turn_count": reply_count,
+            "last_turn_id": null,
+            "input_text_len": 0
+        })
+    }
+
+    #[tokio::test]
+    async fn stop_generation_clicks_stop_button_and_returns_false_when_idle() {
+        let generating = Arc::new(AtomicBool::new(true));
+        let mouse_pressed = Arc::new(AtomicBool::new(false));
+        let gen_srv = Arc::clone(&generating);
+        let pressed_srv = Arc::clone(&mouse_pressed);
+
+        let url = spawn_eval_mock(move |method, params| match method {
+            "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or("");
+                let val = if expr.contains("loginRedirect") {
+                    v2_probe_value(
+                        gen_srv.load(Ordering::SeqCst),
+                        1,
+                        1,
+                        Value::Null,
+                        Value::Null,
+                    )
+                } else if expr.contains("stopAction") {
+                    json!({ "x": 120.0, "y": 240.0, "w": 36.0, "h": 36.0 })
+                } else {
+                    json!(true)
+                };
+                json!({ "result": { "value": val } })
+            }
+            "Input.dispatchMouseEvent" => {
+                if params["type"].as_str() == Some("mouseReleased") {
+                    pressed_srv.store(true, Ordering::SeqCst);
+                    gen_srv.store(false, Ordering::SeqCst);
+                }
+                json!({})
+            }
+            _ => json!({}),
+        })
+        .await;
+
+        let cdp = CdpClient::connect(&url, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let selectors = DomSelectors::default();
+
+        assert!(stop_generation(&cdp, &selectors).await.unwrap());
+        assert!(mouse_pressed.load(Ordering::SeqCst));
+        assert!(!stop_generation(&cdp, &selectors).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn clear_input_selects_and_deletes_residual_draft() {
+        let has_draft = Arc::new(AtomicBool::new(true));
+        let selected_all = Arc::new(AtomicBool::new(false));
+        let draft_srv = Arc::clone(&has_draft);
+        let sel_srv = Arc::clone(&selected_all);
+
+        let url = spawn_eval_mock(move |method, params| match method {
+            "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or("");
+                let val = if expr.contains("clearInputSelectAll") {
+                    sel_srv.store(true, Ordering::SeqCst);
+                    json!(true)
+                } else if expr.contains("trim().length === 0") {
+                    json!(!draft_srv.load(Ordering::SeqCst))
+                } else {
+                    json!(true)
+                };
+                json!({ "result": { "value": val } })
+            }
+            "Input.dispatchKeyEvent" => {
+                if params["key"].as_str() == Some("Backspace") && sel_srv.load(Ordering::SeqCst) {
+                    draft_srv.store(false, Ordering::SeqCst);
+                }
+                json!({})
+            }
+            _ => json!({}),
+        })
+        .await;
+
+        let cdp = CdpClient::connect(&url, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let selectors = DomSelectors::default();
+
+        clear_input(&cdp, &selectors).await.unwrap();
+        assert!(!has_draft.load(Ordering::SeqCst));
+        assert!(selected_all.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn click_approval_decision_validates_fingerprint_and_dismisses_card() {
+        let card_visible = Arc::new(AtomicBool::new(true));
+        let vis_srv = Arc::clone(&card_visible);
+
+        let url = spawn_eval_mock(move |method, params| match method {
+            "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or("");
+                let val = if expr.contains("loginRedirect") {
+                    let card = if vis_srv.load(Ordering::SeqCst) {
+                        json!({
+                            "title": "Allow tool call",
+                            "details": "Run cargo check",
+                            "fingerprint": 123456,
+                            "scope": "overlay",
+                            "allow_once": { "label": "Allow once", "point": { "x": 300.0, "y": 400.0, "w": 80.0, "h": 32.0 } },
+                            "always_allow": { "label": "Always allow", "point": { "x": 400.0, "y": 400.0, "w": 90.0, "h": 32.0 } },
+                            "deny": { "label": "Deny", "point": { "x": 200.0, "y": 400.0, "w": 60.0, "h": 32.0 } }
+                        })
+                    } else {
+                        Value::Null
+                    };
+                    v2_probe_value(false, 1, 1, card, Value::Null)
+                } else if expr.contains("approvalActionDecision") {
+                    json!({ "x": 300.0, "y": 400.0, "w": 80.0, "h": 32.0 })
+                } else {
+                    json!(true)
+                };
+                json!({ "result": { "value": val } })
+            }
+            "Input.dispatchMouseEvent" => {
+                if params["type"].as_str() == Some("mouseReleased") {
+                    vis_srv.store(false, Ordering::SeqCst);
+                }
+                json!({})
+            }
+            _ => json!({}),
+        })
+        .await;
+
+        let cdp = CdpClient::connect(&url, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let selectors = DomSelectors::default();
+
+        let mismatch =
+            click_approval_decision(&cdp, &selectors, ApprovalDecision::AllowOnce, Some(999999))
+                .await;
+        assert!(matches!(
+            mismatch,
+            Err(DomError::ApprovalCardChanged {
+                expected: 999999,
+                observed: Some(123456)
+            })
+        ));
+        assert!(card_visible.load(Ordering::SeqCst));
+
+        let clicked =
+            click_approval_decision(&cdp, &selectors, ApprovalDecision::AllowOnce, Some(123456))
+                .await
+                .unwrap();
+        assert_eq!(clicked.fingerprint, 123456);
+        assert!(!card_visible.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn click_continue_button_confirms_transition_and_handles_missing_prompt() {
+        let prompt_visible = Arc::new(AtomicBool::new(true));
+        let generating = Arc::new(AtomicBool::new(false));
+        let vis_srv = Arc::clone(&prompt_visible);
+        let gen_srv = Arc::clone(&generating);
+
+        let url = spawn_eval_mock(move |method, params| match method {
+            "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or("");
+                let val = if expr.contains("loginRedirect") {
+                    let prompt = if vis_srv.load(Ordering::SeqCst) {
+                        json!({
+                            "label": "Continue generating",
+                            "prompt_text": "Paused",
+                            "fingerprint": 777,
+                            "point": { "x": 150.0, "y": 260.0, "w": 120.0, "h": 32.0 }
+                        })
+                    } else {
+                        Value::Null
+                    };
+                    v2_probe_value(gen_srv.load(Ordering::SeqCst), 1, 1, Value::Null, prompt)
+                } else if expr.contains("continueAction") {
+                    json!({ "x": 150.0, "y": 260.0, "w": 120.0, "h": 32.0 })
+                } else {
+                    json!(true)
+                };
+                json!({ "result": { "value": val } })
+            }
+            "Input.dispatchMouseEvent" => {
+                if params["type"].as_str() == Some("mouseReleased") {
+                    vis_srv.store(false, Ordering::SeqCst);
+                    gen_srv.store(true, Ordering::SeqCst);
+                }
+                json!({})
+            }
+            _ => json!({}),
+        })
+        .await;
+
+        let cdp = CdpClient::connect(&url, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let selectors = DomSelectors::default();
+
+        assert!(
+            click_continue_button(&cdp, &selectors, Some(777))
+                .await
+                .unwrap()
+        );
+        assert!(generating.load(Ordering::SeqCst));
+        assert!(matches!(
+            click_continue_button(&cdp, &selectors, None).await,
+            Err(DomError::ContinuePromptNotFound)
+        ));
+    }
+
+    #[tokio::test]
+    async fn send_prompt_v2_rejects_wiped_input_false_success_and_retries_refill() {
+        let user_turns = Arc::new(AtomicUsize::new(1));
+        let send_clicks = Arc::new(AtomicUsize::new(0));
+        let insert_count = Arc::new(AtomicUsize::new(0));
+        let input_has_text = Arc::new(AtomicBool::new(false));
+
+        let turns_srv = Arc::clone(&user_turns);
+        let clicks_srv = Arc::clone(&send_clicks);
+        let inserts_srv = Arc::clone(&insert_count);
+        let text_srv = Arc::clone(&input_has_text);
+
+        let url = spawn_eval_mock(move |method, params| match method {
+            "Input.insertText" => {
+                inserts_srv.fetch_add(1, Ordering::SeqCst);
+                text_srv.store(true, Ordering::SeqCst);
+                json!({})
+            }
+            "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or("");
+                let val = if expr.contains("loginRedirect") {
+                    v2_probe_value(
+                        false,
+                        turns_srv.load(Ordering::SeqCst),
+                        1,
+                        Value::Null,
+                        Value::Null,
+                    )
+                } else if expr.contains("btn.click()") {
+                    let click_n = clicks_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                    // First click simulates SPA hydration wiping the input without creating a user turn.
+                    text_srv.store(false, Ordering::SeqCst);
+                    if click_n >= 2 {
+                        turns_srv.store(2, Ordering::SeqCst);
+                    }
+                    json!(true)
+                } else if expr.contains("trim().length === 0") {
+                    json!(!text_srv.load(Ordering::SeqCst))
+                } else {
+                    json!(true)
+                };
+                json!({ "result": { "value": val } })
+            }
+            _ => json!({}),
+        })
+        .await;
+
+        let cdp = CdpClient::connect(&url, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let selectors = DomSelectors::default();
+
+        send_prompt(&cdp, &selectors, None, "Hello resilient send")
+            .await
+            .unwrap();
+        assert_eq!(send_clicks.load(Ordering::SeqCst), 2);
+        assert_eq!(insert_count.load(Ordering::SeqCst), 2);
+        assert_eq!(user_turns.load(Ordering::SeqCst), 2);
+    }
+}

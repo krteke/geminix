@@ -318,7 +318,12 @@ pub(super) fn classify_dom_error(err: DomError) -> DelegateError {
         | DomError::InputNotFound
         | DomError::SendFailed
         | DomError::ApprovalRequired { .. }
-        | DomError::AttachmentFailed(_) => DelegateErrorKind::CdpUnavailable,
+        | DomError::AttachmentFailed(_)
+        | DomError::ApprovalCardNotFound
+        | DomError::ApprovalCardChanged { .. }
+        | DomError::ContinuePromptNotFound
+        | DomError::StopFailed
+        | DomError::PageBusy => DelegateErrorKind::CdpUnavailable,
     };
     DelegateError::new(kind, err.to_string())
 }

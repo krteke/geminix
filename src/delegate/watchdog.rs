@@ -640,6 +640,8 @@ impl DelegatePage<'_> {
         let has_gates = opts.ui_mode.is_some() || !opts.web_model_candidates.is_empty();
         let mut interactive_ready_streak: u8 = 0;
         let mut complete_without_gates_since: Option<Instant> = None;
+        let mut last_ready_snapshot: Option<(String, Option<usize>, Option<usize>)> = None;
+        let mut stable_ready_streak: u8 = 0;
         let mut baseline_replies = loop {
             let probe = observe_page(cdp, selectors)
                 .await
@@ -663,19 +665,43 @@ impl DelegatePage<'_> {
                     && (opts.web_model_candidates.is_empty() || probe.web_model.is_some());
             let page_complete = probe.ready_state.is_empty() || probe.ready_state == "complete";
             let page_interactive = probe.ready_state == "interactive";
+            let is_v2_probe = probe.user_turn_count.is_some();
 
             if probe.input_ready && fresh_chat_ok {
+                let snapshot = (
+                    probe.url.clone(),
+                    probe.user_turn_count,
+                    probe.assistant_turn_count,
+                );
                 if page_complete {
-                    if gates_mounted {
-                        web_meta.ui_mode = probe.ui_mode;
-                        web_meta.web_model = probe.web_model;
-                        break probe.reply_count;
-                    }
-                    let first_seen = *complete_without_gates_since.get_or_insert_with(Instant::now);
-                    if first_seen.elapsed() >= Duration::from_secs(5) {
-                        web_meta.ui_mode = probe.ui_mode;
-                        web_meta.web_model = probe.web_model;
-                        break probe.reply_count;
+                    let gates_ready = if gates_mounted {
+                        true
+                    } else {
+                        let first_seen =
+                            *complete_without_gates_since.get_or_insert_with(Instant::now);
+                        first_seen.elapsed() >= Duration::from_secs(5)
+                    };
+                    if gates_ready {
+                        if is_v2_probe {
+                            if last_ready_snapshot.as_ref() == Some(&snapshot) {
+                                stable_ready_streak = stable_ready_streak.saturating_add(1);
+                            } else {
+                                last_ready_snapshot = Some(snapshot);
+                                stable_ready_streak = 1;
+                            }
+                            if stable_ready_streak >= 2 {
+                                web_meta.ui_mode = probe.ui_mode;
+                                web_meta.web_model = probe.web_model;
+                                break probe.reply_count;
+                            }
+                        } else {
+                            web_meta.ui_mode = probe.ui_mode;
+                            web_meta.web_model = probe.web_model;
+                            break probe.reply_count;
+                        }
+                    } else {
+                        last_ready_snapshot = None;
+                        stable_ready_streak = 0;
                     }
                 } else if page_interactive {
                     // Heavy promo assets on Gemini landing pages can keep readyState="interactive"
@@ -683,16 +709,32 @@ impl DelegatePage<'_> {
                     // responsive probes even when gates are mounted so initial hydration settles
                     // before dispatching CDP mouse clicks.
                     interactive_ready_streak = interactive_ready_streak.saturating_add(1);
-                    let interactive_ok =
-                        interactive_ready_streak >= 2 && (!has_gates || gates_mounted);
+                    if is_v2_probe {
+                        if last_ready_snapshot.as_ref() == Some(&snapshot) {
+                            stable_ready_streak = stable_ready_streak.saturating_add(1);
+                        } else {
+                            last_ready_snapshot = Some(snapshot);
+                            stable_ready_streak = 1;
+                        }
+                    }
+                    let stability_ok = !is_v2_probe || stable_ready_streak >= 2;
+                    let interactive_ok = interactive_ready_streak >= 2
+                        && stability_ok
+                        && (!has_gates || gates_mounted);
                     if interactive_ok {
                         web_meta.ui_mode = probe.ui_mode;
                         web_meta.web_model = probe.web_model;
                         break probe.reply_count;
                     }
+                } else {
+                    interactive_ready_streak = 0;
+                    last_ready_snapshot = None;
+                    stable_ready_streak = 0;
                 }
             } else {
                 interactive_ready_streak = 0;
+                last_ready_snapshot = None;
+                stable_ready_streak = 0;
             }
             if Instant::now() >= ready_deadline {
                 return Err(StartError::Delegate(
@@ -711,7 +753,12 @@ impl DelegatePage<'_> {
                     .with_retryable_cold_start(),
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            let poll_delay = if is_v2_probe && stable_ready_streak == 1 {
+                Duration::from_millis(300)
+            } else {
+                Duration::from_millis(400)
+            };
+            tokio::time::sleep(poll_delay).await;
         };
         // Hard fail-closed gate for UI mode (e.g. "task") and Web model candidates.
         if let Some(req_mode) = opts.ui_mode.as_deref() {
