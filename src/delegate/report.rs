@@ -118,6 +118,7 @@ pub(super) struct ReportContext<'a> {
     pub(super) envelope: Option<&'a TaskEnvelope>,
     pub(super) workspace_root: Option<&'a Path>,
     pub(super) report_path_override: Option<&'a Path>,
+    pub(super) paths: Option<&'a crate::paths::AppPaths>,
     pub(super) redactor: &'a crate::redact::Redactor,
 }
 
@@ -327,6 +328,7 @@ pub(super) fn assemble_and_persist_reports(
         &mut full_report,
         ctx.workspace_root,
         ctx.report_path_override,
+        ctx.paths,
     );
 
     let compact_excerpt = if (input.allow_compact_excerpt
@@ -455,17 +457,29 @@ fn format_acceptance_summary(history: &[AcceptanceAttempt]) -> Vec<String> {
         .collect()
 }
 
-fn default_report_path(workspace_root: &Path, task_id: &str) -> PathBuf {
+fn default_report_path(
+    paths: Option<&crate::paths::AppPaths>,
+    workspace_root: &Path,
+    task_id: &str,
+) -> PathBuf {
     let canonical_root = fs::canonicalize(workspace_root)
         .or_else(|_| std::path::absolute(workspace_root))
         .unwrap_or_else(|_| workspace_root.to_path_buf());
-    crate::paths::AppPaths::resolve()
+    let resolved;
+    let paths_opt = match paths {
+        Some(p) => Some(p),
+        None => {
+            resolved = crate::paths::AppPaths::resolve().ok();
+            resolved.as_ref()
+        }
+    };
+    paths_opt
         .map(|paths| {
             paths
                 .workspace_reports_dir(&canonical_root)
                 .join(format!("{task_id}.json"))
         })
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|| {
             std::env::temp_dir()
                 .join("geminix-reports")
                 .join(format!("{task_id}.json"))
@@ -476,9 +490,10 @@ fn persist_with_recovery(
     report: &mut FullDelegateReport,
     workspace_root: Option<&Path>,
     override_path: Option<&Path>,
+    paths: Option<&crate::paths::AppPaths>,
 ) -> bool {
     let root = workspace_root.unwrap_or(Path::new("."));
-    let default = default_report_path(root, &report.task_id);
+    let default = default_report_path(paths, root, &report.task_id);
     let requested = override_path.map_or_else(|| default.clone(), |path| root.join(path));
     let err = match write_full_report(report, &requested) {
         Ok(()) => return true,

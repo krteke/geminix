@@ -7,6 +7,10 @@ use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use geminix::delegate::{
+    ApproveRequest, DelegateError, DelegateErrorKind, DelegateStartRequest, DelegateSupervisor,
+    NudgeRequest,
+};
 use geminix::exec::AllowlistExecutor;
 use geminix::paths::AppPaths;
 use geminix::runtime_state::RuntimeState;
@@ -223,21 +227,64 @@ impl WorkspaceManager {
 pub(super) struct LocalAppState {
     pub(super) server: McpServer,
     pub(super) manager: Arc<WorkspaceManager>,
+    pub(super) supervisor: Option<Arc<DelegateSupervisor>>,
 }
 
-pub(super) fn app(
+fn delegate_error_response(err: DelegateError) -> (StatusCode, Json<Value>) {
+    let status = match err.kind {
+        DelegateErrorKind::WorkspaceConflict => StatusCode::CONFLICT,
+        DelegateErrorKind::GatewayUnreachable => StatusCode::FORBIDDEN,
+        DelegateErrorKind::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        DelegateErrorKind::CdpUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+        DelegateErrorKind::LocalError | DelegateErrorKind::GateMismatch => StatusCode::BAD_REQUEST,
+    };
+    let mut payload = json!({
+        "error": "delegate_error",
+        "kind": err.kind.reason(),
+        "exit_code": err.kind.exit_code(),
+        "message": err.message,
+    });
+    if let Some(retry) = err.retry_after_sec {
+        payload["retry_after_sec"] = json!(retry);
+    }
+    (status, Json(payload))
+}
+
+pub(super) fn app_with_supervisor(
+    server: McpServer,
+    manager: Arc<WorkspaceManager>,
+    supervisor: Option<Arc<DelegateSupervisor>>,
+    key: SecretKey,
+    port: u16,
+    shutdown: CancellationToken,
+) -> Router {
+    app_with_max_mcp_body_and_supervisor(
+        server,
+        manager,
+        supervisor,
+        key,
+        port,
+        shutdown,
+        MAX_MCP_BODY_BYTES,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn app_with_max_mcp_body(
     server: McpServer,
     manager: Arc<WorkspaceManager>,
     key: SecretKey,
     port: u16,
     shutdown: CancellationToken,
+    max_body_bytes: usize,
 ) -> Router {
-    app_with_max_mcp_body(server, manager, key, port, shutdown, MAX_MCP_BODY_BYTES)
+    app_with_max_mcp_body_and_supervisor(server, manager, None, key, port, shutdown, max_body_bytes)
 }
 
-pub(super) fn app_with_max_mcp_body(
+pub(super) fn app_with_max_mcp_body_and_supervisor(
     server: McpServer,
     manager: Arc<WorkspaceManager>,
+    supervisor: Option<Arc<DelegateSupervisor>>,
     key: SecretKey,
     port: u16,
     shutdown: CancellationToken,
@@ -262,6 +309,7 @@ pub(super) fn app_with_max_mcp_body(
     let local_state = LocalAppState {
         server: server.clone(),
         manager,
+        supervisor,
     };
     let service = StreamableHttpService::new(
         move || Ok(server.clone()),
@@ -363,6 +411,31 @@ pub(super) fn app_with_max_mcp_body(
             }),
         )
         .route(
+            "/local/delegate",
+            post(|State(state): State<LocalAppState>, Json(req): Json<DelegateStartRequest>| async move {
+                let Some(sup) = state.supervisor else {
+                    return Err(delegate_error_response(DelegateError::new(
+                        DelegateErrorKind::GatewayUnreachable,
+                        "gateway has delegate disabled; restart geminix with --enable-delegate",
+                    )));
+                };
+                sup.start_delegate(req)
+                    .await
+                    .map(Json)
+                    .map_err(delegate_error_response)
+            }),
+        )
+        .route(
+            "/local/tabs",
+            get(|State(state): State<LocalAppState>| async move {
+                let tabs = state
+                    .supervisor
+                    .as_ref()
+                    .map_or_else(Vec::new, |sup| sup.list_tabs());
+                Json(json!({ "tabs": tabs }))
+            }),
+        )
+        .route(
             "/local/tasks",
             post(|State(state): State<LocalAppState>, Json(req): Json<SubmitTaskRequest>| async move {
                 state
@@ -392,7 +465,14 @@ pub(super) fn app_with_max_mcp_body(
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
                 match bus.get_task(&id) {
-                    Ok(snapshot) => state.manager.task_response(bus.public_snapshot(snapshot), srv.ledger_summary()).map(Json),
+                    Ok(snapshot) => state
+                        .manager
+                        .task_response_with_extras(
+                            bus.public_snapshot(snapshot),
+                            srv.ledger_summary(),
+                            state.supervisor.as_deref(),
+                        )
+                        .map(Json),
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }
             }),
@@ -406,10 +486,64 @@ pub(super) fn app_with_max_mcp_body(
                 };
                 let timeout_ms = query.timeout_ms.unwrap_or(25_000).min(30_000);
                 let after_seq = query.after_seq.unwrap_or(0);
+                let started = tokio::time::Instant::now();
                 match bus.wait_for_change(&id, after_seq, Duration::from_millis(timeout_ms)).await {
-                    Ok(snapshot) => state.manager.task_response(bus.public_snapshot(snapshot), srv.ledger_summary()).map(Json),
+                    Ok(mut snapshot) => {
+                        if snapshot.task.status.is_terminal()
+                            && let Some(sup) = &state.supervisor
+                            && sup.has_active_run(&id)
+                        {
+                            let elapsed = started.elapsed();
+                            let remaining = Duration::from_millis(timeout_ms).saturating_sub(elapsed);
+                            if !remaining.is_zero() {
+                                sup.wait_for_report_ready(&id, remaining).await;
+                            }
+                            if let Ok(fresh) = bus.get_task(&id) {
+                                snapshot = fresh;
+                            }
+                        }
+                        state
+                            .manager
+                            .task_response_with_extras(
+                                bus.public_snapshot(snapshot),
+                                srv.ledger_summary(),
+                                state.supervisor.as_deref(),
+                            )
+                            .map(Json)
+                    }
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }
+            }),
+        )
+        .route(
+            "/local/tasks/{id}/nudge",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, body: Option<Json<NudgeRequest>>| async move {
+                let Some(sup) = &state.supervisor else {
+                    return Err(delegate_error_response(DelegateError::new(
+                        DelegateErrorKind::GatewayUnreachable,
+                        "gateway has delegate disabled",
+                    )));
+                };
+                let req = body.map(|Json(v)| v).unwrap_or_default();
+                sup.nudge(&id, req.message)
+                    .await
+                    .map(Json)
+                    .map_err(delegate_error_response)
+            }),
+        )
+        .route(
+            "/local/tasks/{id}/approve",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(req): Json<ApproveRequest>| async move {
+                let Some(sup) = &state.supervisor else {
+                    return Err(delegate_error_response(DelegateError::new(
+                        DelegateErrorKind::GatewayUnreachable,
+                        "gateway has delegate disabled",
+                    )));
+                };
+                sup.approve(&id, req.decision, req.fingerprint)
+                    .await
+                    .map(Json)
+                    .map_err(delegate_error_response)
             }),
         )
         .route(
@@ -449,6 +583,11 @@ pub(super) fn app_with_max_mcp_body(
                         } else {
                             0
                         };
+                        if let Some(sup) = &state.supervisor
+                            && sup.has_active_run(&id)
+                        {
+                            let _ = sup.cancel(&id, req.abort_inflight).await;
+                        }
                         Ok(Json(json!({
                             "task_id": record.task_id,
                             "status": record.status,

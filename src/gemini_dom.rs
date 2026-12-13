@@ -615,24 +615,27 @@ async fn probe_page_inner(
     Ok((probe, reply))
 }
 
-pub(crate) async fn probe_unblocked_page(
-    cdp: &CdpClient,
+pub(crate) fn probe_unblocked_page<'a>(
+    cdp: &'a CdpClient,
     selectors: &DomSelectors,
-) -> Result<PageProbe, DomError> {
-    let probe = probe_page(cdp, selectors).await?;
-    if probe.approval_card_visible {
-        return Err(DomError::ApprovalRequired {
-            url: probe.url,
-            last_reply_preview: probe.last_reply_preview,
-        });
+) -> impl std::future::Future<Output = Result<PageProbe, DomError>> + Send + 'a {
+    let selectors = selectors.clone();
+    async move {
+        let probe = probe_page(cdp, &selectors).await?;
+        if probe.approval_card_visible {
+            return Err(DomError::ApprovalRequired {
+                url: probe.url,
+                last_reply_preview: probe.last_reply_preview,
+            });
+        }
+        Ok(probe)
     }
-    Ok(probe)
 }
 
-pub async fn read_last_reply(
-    cdp: &CdpClient,
+pub fn read_last_reply<'a>(
+    cdp: &'a CdpClient,
     selectors: &DomSelectors,
-) -> Result<String, DomError> {
+) -> impl std::future::Future<Output = Result<String, DomError>> + Send + 'a {
     let sel_json =
         serde_json::to_string(&selectors.assistant_message).unwrap_or_else(|_| "[]".into());
     let script = format!(
@@ -645,25 +648,32 @@ pub async fn read_last_reply(
             return '';
         }})()"#
     );
-    let val = cdp.eval_json(&script).await?;
-    Ok(val.as_str().unwrap_or("").to_owned())
+    async move {
+        let val = cdp.eval_json(&script).await?;
+        Ok(val.as_str().unwrap_or("").to_owned())
+    }
 }
 
-pub async fn send_prompt(
-    cdp: &CdpClient,
+pub fn send_prompt<'a>(
+    cdp: &'a CdpClient,
     selectors: &DomSelectors,
     mention: Option<&str>,
     text: &str,
-) -> Result<(), DomError> {
-    send_prompt_with_attempts(cdp, selectors, mention, text, 2).await
+) -> impl std::future::Future<Output = Result<(), DomError>> + Send + 'a {
+    let selectors = selectors.clone();
+    let mention = mention.map(str::to_owned);
+    let text = text.to_owned();
+    async move { send_prompt_with_attempts(cdp, &selectors, mention.as_deref(), &text, 2).await }
 }
 
-pub(crate) async fn send_follow_up(
-    cdp: &CdpClient,
+pub(crate) fn send_follow_up<'a>(
+    cdp: &'a CdpClient,
     selectors: &DomSelectors,
     text: &str,
-) -> Result<(), DomError> {
-    send_prompt_with_attempts(cdp, selectors, None, text, 1).await
+) -> impl std::future::Future<Output = Result<(), DomError>> + Send + 'a {
+    let selectors = selectors.clone();
+    let text = text.to_owned();
+    async move { send_prompt_with_attempts(cdp, &selectors, None, &text, 1).await }
 }
 
 async fn fill_prompt_input(
@@ -830,32 +840,39 @@ async fn locate_stop_button_point(
     Ok(extract_point(&val))
 }
 
-pub async fn stop_generation(cdp: &CdpClient, selectors: &DomSelectors) -> Result<bool, DomError> {
-    let initial = probe_page(cdp, selectors).await?;
-    if !initial.generating {
-        return Ok(false);
-    }
-    cdp.bring_to_front().await?;
-    for attempt in 0..2 {
-        let dom_click = attempt == 1;
-        if let Some((x, y)) = locate_stop_button_point(cdp, selectors, dom_click).await?
-            && !dom_click
-        {
-            cdp.mouse_click(x, y).await?;
+pub fn stop_generation<'a>(
+    cdp: &'a CdpClient,
+    selectors: &DomSelectors,
+) -> impl std::future::Future<Output = Result<bool, DomError>> + Send + 'a {
+    let selectors = selectors.clone();
+    async move {
+        let selectors = &selectors;
+        let initial = probe_page(cdp, selectors).await?;
+        if !initial.generating {
+            return Ok(false);
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-        while tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let probe = probe_page(cdp, selectors).await?;
-            if !probe.generating {
-                return Ok(true);
+        cdp.bring_to_front().await?;
+        for attempt in 0..2 {
+            let dom_click = attempt == 1;
+            if let Some((x, y)) = locate_stop_button_point(cdp, selectors, dom_click).await?
+                && !dom_click
+            {
+                cdp.mouse_click(x, y).await?;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+            while tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let probe = probe_page(cdp, selectors).await?;
+                if !probe.generating {
+                    return Ok(true);
+                }
             }
         }
+        if !probe_page(cdp, selectors).await?.generating {
+            return Ok(true);
+        }
+        Err(DomError::StopFailed)
     }
-    if !probe_page(cdp, selectors).await?.generating {
-        return Ok(true);
-    }
-    Err(DomError::StopFailed)
 }
 
 async fn select_all_input_contents(
@@ -1015,84 +1032,88 @@ async fn wait_settled_approval_button_point(
     Ok(prev)
 }
 
-pub async fn click_approval_decision(
-    cdp: &CdpClient,
+pub fn click_approval_decision<'a>(
+    cdp: &'a CdpClient,
     selectors: &DomSelectors,
     decision: ApprovalDecision,
     expected_fingerprint: Option<u32>,
-) -> Result<ApprovalCardInfo, DomError> {
-    let initial = probe_page(cdp, selectors).await?;
-    let Some(card) = initial.approval_card else {
-        return Err(DomError::ApprovalCardNotFound);
-    };
-    if let Some(expected) = expected_fingerprint
-        && card.fingerprint != expected
-    {
-        return Err(DomError::ApprovalCardChanged {
-            expected,
-            observed: Some(card.fingerprint),
-        });
-    }
-    let has_target_button = match decision {
-        ApprovalDecision::AllowOnce => card.allow_once.is_some(),
-        ApprovalDecision::AlwaysAllow => card.always_allow.is_some(),
-        ApprovalDecision::Deny => card.deny.is_some(),
-    };
-    if !has_target_button {
-        return Err(DomError::ApprovalCardNotFound);
-    }
+) -> impl std::future::Future<Output = Result<ApprovalCardInfo, DomError>> + Send + 'a {
+    let selectors = selectors.clone();
+    async move {
+        let selectors = &selectors;
+        let initial = probe_page(cdp, selectors).await?;
+        let Some(card) = initial.approval_card else {
+            return Err(DomError::ApprovalCardNotFound);
+        };
+        if let Some(expected) = expected_fingerprint
+            && card.fingerprint != expected
+        {
+            return Err(DomError::ApprovalCardChanged {
+                expected,
+                observed: Some(card.fingerprint),
+            });
+        }
+        let has_target_button = match decision {
+            ApprovalDecision::AllowOnce => card.allow_once.is_some(),
+            ApprovalDecision::AlwaysAllow => card.always_allow.is_some(),
+            ApprovalDecision::Deny => card.deny.is_some(),
+        };
+        if !has_target_button {
+            return Err(DomError::ApprovalCardNotFound);
+        }
 
-    cdp.bring_to_front().await?;
-    for attempt in 0..2 {
-        let dom_click = attempt == 1;
-        if dom_click {
-            let _ = locate_approval_button_point(cdp, selectors, decision, true).await?;
-        } else {
-            let settle_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
-            let point =
-                wait_settled_approval_button_point(cdp, selectors, decision, settle_deadline)
-                    .await?;
-            if let Some((x, y)) = point {
-                cdp.mouse_click(x, y).await?;
-            } else if let Some(pt) = match decision {
-                ApprovalDecision::AllowOnce => {
-                    card.allow_once.as_ref().and_then(|b| b.point.as_ref())
+        cdp.bring_to_front().await?;
+        for attempt in 0..2 {
+            let dom_click = attempt == 1;
+            if dom_click {
+                let _ = locate_approval_button_point(cdp, selectors, decision, true).await?;
+            } else {
+                let settle_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+                let point =
+                    wait_settled_approval_button_point(cdp, selectors, decision, settle_deadline)
+                        .await?;
+                if let Some((x, y)) = point {
+                    cdp.mouse_click(x, y).await?;
+                } else if let Some(pt) = match decision {
+                    ApprovalDecision::AllowOnce => {
+                        card.allow_once.as_ref().and_then(|b| b.point.as_ref())
+                    }
+                    ApprovalDecision::AlwaysAllow => {
+                        card.always_allow.as_ref().and_then(|b| b.point.as_ref())
+                    }
+                    ApprovalDecision::Deny => card.deny.as_ref().and_then(|b| b.point.as_ref()),
+                } && pt.w > 0.0
+                    && pt.h > 0.0
+                {
+                    cdp.mouse_click(pt.x, pt.y).await?;
                 }
-                ApprovalDecision::AlwaysAllow => {
-                    card.always_allow.as_ref().and_then(|b| b.point.as_ref())
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+            while tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let probe = probe_page(cdp, selectors).await?;
+                if probe
+                    .approval_card
+                    .as_ref()
+                    .is_none_or(|current| current.fingerprint != card.fingerprint)
+                {
+                    return Ok(card);
                 }
-                ApprovalDecision::Deny => card.deny.as_ref().and_then(|b| b.point.as_ref()),
-            } && pt.w > 0.0
-                && pt.h > 0.0
-            {
-                cdp.mouse_click(pt.x, pt.y).await?;
             }
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-        while tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let probe = probe_page(cdp, selectors).await?;
-            if probe
-                .approval_card
-                .as_ref()
-                .is_none_or(|current| current.fingerprint != card.fingerprint)
-            {
-                return Ok(card);
-            }
+        let final_probe = probe_page(cdp, selectors).await?;
+        if final_probe
+            .approval_card
+            .as_ref()
+            .is_none_or(|current| current.fingerprint != card.fingerprint)
+        {
+            return Ok(card);
         }
+        Err(DomError::ApprovalRequired {
+            url: final_probe.url,
+            last_reply_preview: final_probe.last_reply_preview,
+        })
     }
-    let final_probe = probe_page(cdp, selectors).await?;
-    if final_probe
-        .approval_card
-        .as_ref()
-        .is_none_or(|current| current.fingerprint != card.fingerprint)
-    {
-        return Ok(card);
-    }
-    Err(DomError::ApprovalRequired {
-        url: final_probe.url,
-        last_reply_preview: final_probe.last_reply_preview,
-    })
 }
 
 async fn locate_continue_button_point(
@@ -1135,52 +1156,56 @@ async fn locate_continue_button_point(
     Ok(extract_point(&val))
 }
 
-pub async fn click_continue_button(
-    cdp: &CdpClient,
+pub fn click_continue_button<'a>(
+    cdp: &'a CdpClient,
     selectors: &DomSelectors,
     expected_fingerprint: Option<u32>,
-) -> Result<bool, DomError> {
-    let initial = probe_page(cdp, selectors).await?;
-    let Some(prompt) = initial.continue_prompt else {
-        return Err(DomError::ContinuePromptNotFound);
-    };
-    if let Some(expected) = expected_fingerprint
-        && prompt.fingerprint != expected
-    {
-        return Err(DomError::ContinuePromptNotFound);
-    }
-
-    cdp.bring_to_front().await?;
-    for attempt in 0..2 {
-        let dom_click = attempt == 1;
-        if let Some((x, y)) = locate_continue_button_point(cdp, selectors, dom_click).await?
-            && !dom_click
+) -> impl std::future::Future<Output = Result<bool, DomError>> + Send + 'a {
+    let selectors = selectors.clone();
+    async move {
+        let selectors = &selectors;
+        let initial = probe_page(cdp, selectors).await?;
+        let Some(prompt) = initial.continue_prompt else {
+            return Err(DomError::ContinuePromptNotFound);
+        };
+        if let Some(expected) = expected_fingerprint
+            && prompt.fingerprint != expected
         {
-            cdp.mouse_click(x, y).await?;
-        } else if !dom_click
-            && let Some(pt) = prompt.point.as_ref()
-            && pt.w > 0.0
-            && pt.h > 0.0
-        {
-            cdp.mouse_click(pt.x, pt.y).await?;
+            return Err(DomError::ContinuePromptNotFound);
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-        while tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(150)).await;
-            let probe = probe_page(cdp, selectors).await?;
-            if probe
-                .continue_prompt
-                .as_ref()
-                .is_none_or(|c| c.fingerprint != prompt.fingerprint)
-                || probe.generating
-                || probe.tool_running
-                || probe.thinking
+
+        cdp.bring_to_front().await?;
+        for attempt in 0..2 {
+            let dom_click = attempt == 1;
+            if let Some((x, y)) = locate_continue_button_point(cdp, selectors, dom_click).await?
+                && !dom_click
             {
-                return Ok(true);
+                cdp.mouse_click(x, y).await?;
+            } else if !dom_click
+                && let Some(pt) = prompt.point.as_ref()
+                && pt.w > 0.0
+                && pt.h > 0.0
+            {
+                cdp.mouse_click(pt.x, pt.y).await?;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+            while tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let probe = probe_page(cdp, selectors).await?;
+                if probe
+                    .continue_prompt
+                    .as_ref()
+                    .is_none_or(|c| c.fingerprint != prompt.fingerprint)
+                    || probe.generating
+                    || probe.tool_running
+                    || probe.thinking
+                {
+                    return Ok(true);
+                }
             }
         }
+        Ok(false)
     }
-    Ok(false)
 }
 
 async fn focus_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
@@ -1882,6 +1907,15 @@ pub async fn attach_files(
     selectors: &DomSelectors,
     files: &[PathBuf],
 ) -> Result<(), DomError> {
+    attach_files_with_timeout(cdp, selectors, files, None).await
+}
+
+pub async fn attach_files_with_timeout(
+    cdp: &CdpClient,
+    selectors: &DomSelectors,
+    files: &[PathBuf],
+    attach_timeout_sec: Option<u64>,
+) -> Result<(), DomError> {
     if files.is_empty() {
         return Ok(());
     }
@@ -2019,7 +2053,8 @@ pub async fn attach_files(
         return Err(DomError::AttachmentFailed(msg));
     }
 
-    let timeout_secs = resolve_attach_timeout_secs();
+    let timeout_secs =
+        attach_timeout_sec.map_or_else(resolve_attach_timeout_secs, |secs| secs.clamp(1, 120));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let expected_count = baseline_preview_count + files.len();
 

@@ -5,11 +5,11 @@ use std::sync::Arc;
 use clap::Parser;
 use geminix::browser::{BrowserOutputFormat, BrowserStartOptions, run_browser_start};
 use geminix::delegate::{
-    BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
-    DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
-    run_delegate, run_delegate_batch, run_delegate_check_only, run_delegate_worker, run_doctor,
-    run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait, run_workspace_get,
-    run_workspace_set,
+    BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DelegateSupervisor,
+    DoctorFormat, DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json,
+    parse_web_model_candidates, run_delegate, run_delegate_batch, run_delegate_check_only,
+    run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
+    run_workspace_get, run_workspace_set,
 };
 use geminix::guard::ExecutionGuard;
 use geminix::install_rule::{InstallRuleOptions, run_install_rule};
@@ -148,9 +148,25 @@ async fn run(cli: Cli) -> AppResult<()> {
         paths,
     });
     let server = McpServer::from_shared(shared_tools, guard.clone(), tool_options);
+    let supervisor = enable_delegate.then(|| {
+        Arc::new(DelegateSupervisor::new(Arc::new(managed::ManagedHost {
+            manager: Arc::clone(&manager),
+            server: server.clone(),
+        })))
+    });
+    if let Some(sup) = &supervisor {
+        sup.reconcile_startup().await?;
+    }
     manager.resume_managed_workspace().await?;
-    manager.monitor_managed_tasks(guard.clone(), shutdown.clone());
-    let router = app(server, manager, key, address.port(), shutdown.clone());
+    manager.monitor_managed_tasks(guard.clone(), shutdown.clone(), supervisor.clone());
+    let router = app_with_supervisor(
+        server,
+        manager,
+        supervisor,
+        key,
+        address.port(),
+        shutdown.clone(),
+    );
     if unrestricted_fs {
         eprintln!(
             "WARNING: geminix --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and secret.key remain protected)"
@@ -203,9 +219,6 @@ async fn main() {
                 CliFormat::Markdown => OutputFormat::Markdown,
             };
             std::process::exit(run_wait(port, &task_id, timeout, format).await);
-        }
-        Some(Commands::DelegateWorker { task_id }) => {
-            std::process::exit(run_delegate_worker(&task_id).await)
         }
         Some(Commands::Delegate(args)) => {
             let args = *args;

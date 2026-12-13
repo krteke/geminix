@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use crate::redact::Redactor;
@@ -28,36 +28,6 @@ pub struct WorkspaceInfoResponse {
     pub redaction: crate::redact::RedactionConfig,
     #[serde(default)]
     pub redaction_key_file: Option<PathBuf>,
-}
-
-impl WorkspaceInfoResponse {
-    pub(super) fn redactor(&self) -> Result<crate::redact::Redactor, DelegateError> {
-        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-
-        let load = || -> Result<_, Box<dyn std::error::Error>> {
-            let mut redactor =
-                crate::redact::Redactor::new(&self.redaction, Some(Path::new(&self.root)))?;
-            if let Some(path) = &self.redaction_key_file {
-                if !fs::symlink_metadata(path)?.file_type().is_file() {
-                    return Err(std::io::Error::other("redaction key is not a regular file").into());
-                }
-                let mut key = String::new();
-                fs::File::open(path)?.take(46).read_to_string(&mut key)?;
-                let key = key.trim_end_matches(['\r', '\n']);
-                if key.len() != 43 || URL_SAFE_NO_PAD.decode(key)?.len() != 32 {
-                    return Err(std::io::Error::other("invalid gateway key format").into());
-                }
-                redactor = redactor.with_exact_secret(key);
-            }
-            Ok(redactor)
-        };
-        load().map_err(|_| {
-            DelegateError::new(
-                DelegateErrorKind::LocalError,
-                "unable to load the local gateway redaction policy",
-            )
-        })
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -97,10 +67,35 @@ pub(super) fn resolve_attachments(
     resolve_and_validate_attachments_with_limit(raw_paths, policy, redactor, MAX_ATTACHMENT_BYTES)
 }
 
+pub(super) fn resolve_attachments_with_cwd(
+    raw_paths: &[String],
+    policy: &AttachmentPolicy,
+    redactor: &Redactor,
+    client_cwd: Option<&Path>,
+) -> Result<Vec<PathBuf>, DelegateError> {
+    resolve_and_validate_attachments_with_cwd(
+        raw_paths,
+        policy,
+        redactor,
+        client_cwd,
+        MAX_ATTACHMENT_BYTES,
+    )
+}
+
 pub(crate) fn resolve_and_validate_attachments_with_limit(
     raw_paths: &[String],
     policy: &AttachmentPolicy,
     redactor: &Redactor,
+    max_bytes: u64,
+) -> Result<Vec<PathBuf>, DelegateError> {
+    resolve_and_validate_attachments_with_cwd(raw_paths, policy, redactor, None, max_bytes)
+}
+
+pub(crate) fn resolve_and_validate_attachments_with_cwd(
+    raw_paths: &[String],
+    policy: &AttachmentPolicy,
+    redactor: &Redactor,
+    client_cwd: Option<&Path>,
     max_bytes: u64,
 ) -> Result<Vec<PathBuf>, DelegateError> {
     if raw_paths.is_empty() {
@@ -151,10 +146,11 @@ pub(crate) fn resolve_and_validate_attachments_with_limit(
                             && !Path::new(raw).is_absolute()
                             && !raw_has_parent_dir(raw) =>
                     {
-                        if let Some(cwd_candidate) = std::env::current_dir()
-                            .ok()
-                            .map(|cwd| cwd.join(raw))
-                            .filter(|p| p.exists())
+                        let fallback_cwd = client_cwd
+                            .map(PathBuf::from)
+                            .or_else(|| std::env::current_dir().ok());
+                        if let Some(cwd_candidate) =
+                            fallback_cwd.map(|cwd| cwd.join(raw)).filter(|p| p.exists())
                         {
                             let canon = fs::canonicalize(&cwd_candidate).map_err(|e| {
                                 DelegateError::new(
@@ -195,12 +191,13 @@ pub(crate) fn resolve_and_validate_attachments_with_limit(
                 .map_err(|e| map_sandbox_err(raw, e))?
                 .path
         } else {
+            let fallback_cwd = client_cwd
+                .map(PathBuf::from)
+                .or_else(|| std::env::current_dir().ok());
             let candidate = if Path::new(raw).is_absolute() {
                 PathBuf::from(raw)
-            } else if let Some(cwd_candidate) = std::env::current_dir()
-                .ok()
-                .map(|cwd| cwd.join(raw))
-                .filter(|p| p.exists())
+            } else if let Some(cwd_candidate) =
+                fallback_cwd.map(|cwd| cwd.join(raw)).filter(|p| p.exists())
             {
                 cwd_candidate
             } else {

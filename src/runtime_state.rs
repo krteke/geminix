@@ -11,6 +11,7 @@ use tempfile::NamedTempFile;
 use crate::delegate::DelegateReport;
 
 const LEASE: &str = "isolation_lease.json";
+const TAB_LEASES: &str = "tab_leases.json";
 const COOLDOWNS: &str = "model_cooldowns.json";
 pub const DEFAULT_RETRY_AFTER_SEC: u64 = 600;
 
@@ -143,6 +144,14 @@ impl RuntimeState {
 
     pub fn clear_lease(&self) -> io::Result<()> {
         fs::remove_file(self.dir.join(LEASE))
+    }
+
+    pub fn tab_leases(&self) -> io::Result<Vec<crate::delegate::TabLease>> {
+        Ok(read_json(&self.dir.join(TAB_LEASES), 256 * 1024)?.unwrap_or_default())
+    }
+
+    pub fn set_tab_leases(&self, leases: &[crate::delegate::TabLease]) -> io::Result<()> {
+        write_json(&self.dir.join(TAB_LEASES), &leases)
     }
 
     pub fn full_report_path(&self, id: &str) -> io::Result<PathBuf> {

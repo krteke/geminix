@@ -48,6 +48,8 @@ struct GatewayGuard {
     port: u16,
     key: String,
     paths: AppPaths,
+    enable_delegate: bool,
+    read_roots: Vec<String>,
 }
 
 impl GatewayGuard {
@@ -55,17 +57,17 @@ impl GatewayGuard {
         Self::spawn_with_read_roots(enable_delegate, &[]).await
     }
 
-    async fn spawn_with_read_roots(enable_delegate: bool, read_roots: &[String]) -> Self {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("root");
-        fs::create_dir(&root).unwrap();
-        let allowlist = dir.path().join("allowlist.toml");
-        fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
-        let key_file = dir.path().join("secret.key");
-        let worktree_cache = dir.path().join("worktree-cache");
-        fs::create_dir(&worktree_cache).unwrap();
-        let paths = AppPaths::from_base(&dir.path().join("xdg"));
-        let port = free_port();
+    async fn spawn_child(
+        dir: &std::path::Path,
+        paths: &AppPaths,
+        port: u16,
+        enable_delegate: bool,
+        read_roots: &[String],
+    ) -> Child {
+        let root = dir.join("root");
+        let allowlist = dir.join("allowlist.toml");
+        let key_file = dir.join("secret.key");
+        let worktree_cache = dir.join("worktree-cache");
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_geminix"));
         cmd.args([
@@ -92,7 +94,8 @@ impl GatewayGuard {
         if enable_delegate {
             cmd.arg("--enable-delegate");
         }
-        cmd.env("GEMINIX_WORKTREE_CACHE", &worktree_cache)
+        cmd.env("GEMINIX_NO_NOTIFY", "1")
+            .env("GEMINIX_WORKTREE_CACHE", &worktree_cache)
             .env("GEMINIX_CONFIG_DIR", &paths.config_dir)
             .env("GEMINIX_DATA_DIR", &paths.data_dir)
             .env("GEMINIX_STATE_DIR", &paths.state_dir)
@@ -117,6 +120,22 @@ impl GatewayGuard {
             assert!(Instant::now() < deadline, "gateway not ready");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        child
+    }
+
+    async fn spawn_with_read_roots(enable_delegate: bool, read_roots: &[String]) -> Self {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let allowlist = dir.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+        let key_file = dir.path().join("secret.key");
+        let worktree_cache = dir.path().join("worktree-cache");
+        fs::create_dir(&worktree_cache).unwrap();
+        let paths = AppPaths::from_base(&dir.path().join("xdg"));
+        let port = free_port();
+
+        let child = Self::spawn_child(dir.path(), &paths, port, enable_delegate, read_roots).await;
         let key = fs::read_to_string(&key_file).unwrap().trim().to_owned();
         Self {
             _dir: dir,
@@ -124,7 +143,22 @@ impl GatewayGuard {
             port,
             key,
             paths,
+            enable_delegate,
+            read_roots: read_roots.to_vec(),
         }
+    }
+
+    async fn restart(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.child = Self::spawn_child(
+            self._dir.path(),
+            &self.paths,
+            self.port,
+            self.enable_delegate,
+            &self.read_roots,
+        )
+        .await;
     }
 
     async fn active_task_id(&self) -> Option<String> {
@@ -185,6 +219,7 @@ enum MockMode {
     LoginRedirect,
     RateLimited,
     ApprovalCard,
+    ApprovalCardResumable,
     TimeoutGenerating,
     LostSendConfirmation,
     FallbackReply(String),
@@ -365,15 +400,43 @@ async fn spawn_mock_chrome(
                     let method = req["method"].as_str().unwrap_or("");
                     let result = match method {
                         "Input.dispatchKeyEvent" | "Input.dispatchMouseEvent" => {
-                            assert!(!approval_detected, "browser input after approval detection");
-                            if matches!(mode, MockMode::SwitchChatToTask)
+                            if matches!(mode, MockMode::ApprovalCardResumable)
+                                && approval_detected
                                 && method == "Input.dispatchMouseEvent"
                                 && req["params"]["type"] == "mousePressed"
                             {
-                                switched_to_task = true;
-                                recorded.lock().unwrap().push("mode click".into());
+                                approval_detected = false;
+                                recorded.lock().unwrap().push("approval clicked".into());
+                                if let Some(tid) = last_task_id.lock().unwrap().clone() {
+                                    let key = gw_key.clone();
+                                    let nonce_replies = nonce_replies.clone();
+                                    tokio::spawn(async move {
+                                        respond_to_task(
+                                            gw_port,
+                                            &key,
+                                            &tid,
+                                            MockMode::NormalMcp,
+                                            &nonce_replies,
+                                        )
+                                        .await;
+                                    });
+                                }
+                                json!({})
+                            } else {
+                                assert!(
+                                    matches!(mode, MockMode::ApprovalCardResumable)
+                                        || !approval_detected,
+                                    "browser input after approval detection"
+                                );
+                                if matches!(mode, MockMode::SwitchChatToTask)
+                                    && method == "Input.dispatchMouseEvent"
+                                    && req["params"]["type"] == "mousePressed"
+                                {
+                                    switched_to_task = true;
+                                    recorded.lock().unwrap().push("mode click".into());
+                                }
+                                json!({})
                             }
-                            json!({})
                         }
                         "Input.insertText" => {
                             assert!(!approval_detected, "prompt inserted under an approval card");
@@ -428,7 +491,9 @@ async fn spawn_mock_chrome(
                         "Runtime.evaluate" => {
                             let expr = req["params"]["expression"].as_str().unwrap_or("");
                             assert!(
-                                !approval_detected || !expr.contains(".click()"),
+                                matches!(mode, MockMode::ApprovalCardResumable)
+                                    || !approval_detected
+                                    || !expr.contains(".click()"),
                                 "page clicks after approval detection"
                             );
                             if expr.contains("btn.click()") {
@@ -444,6 +509,11 @@ async fn spawn_mock_chrome(
                                 {
                                     // Keep the connection usable but drop this observation reply.
                                     continue;
+                                }
+                                if matches!(mode, MockMode::ApprovalCardResumable)
+                                    && post_send_probes == 1
+                                {
+                                    approval_detected = true;
                                 }
                                 if matches!(mode, MockMode::ApprovalCard)
                                     && post_send_probes > 1
@@ -562,6 +632,24 @@ async fn spawn_mock_chrome(
                                 if matches!(mode, MockMode::RateLimited) {
                                     probe["rate_limited"] = json!(true);
                                     probe["retry_after_sec"] = json!(120);
+                                }
+                                if matches!(mode, MockMode::ApprovalCardResumable)
+                                    && approval_detected
+                                {
+                                    probe["approval_card"] = json!({
+                                        "title": "Allow tool call",
+                                        "details": "Allow geminix safe_patch?",
+                                        "fingerprint": 12345,
+                                        "scope": "turn",
+                                        "allow_once": {
+                                            "label": "Allow",
+                                            "point": {"x": 120.0, "y": 240.0, "w": 80.0, "h": 32.0}
+                                        },
+                                        "deny": {
+                                            "label": "Deny",
+                                            "point": {"x": 220.0, "y": 240.0, "w": 80.0, "h": 32.0}
+                                        }
+                                    });
                                 }
                                 if expr.contains("last_reply: lastText") {
                                     probe["last_reply"] = json!(reply_text);
@@ -793,7 +881,9 @@ async fn managed_detach_wait_commits_after_review_and_keeps_original_status() {
     .await;
     let started = cli_json(&dispatch, 0);
     let id = started["task_id"].as_str().unwrap();
-    assert!(started["worker_pid"].as_u64().unwrap() > 0);
+    assert_eq!(started["status"], "running");
+    assert!(!started["target_id"].as_str().unwrap_or("").is_empty());
+    assert!(!started["session_url"].as_str().unwrap_or("").is_empty());
     let wait = run_cli(
         ["wait", id, "--port", &port, "--timeout", "40"]
             .map(str::to_owned)
@@ -901,7 +991,7 @@ async fn wait_for_lease_release(lease_path: &std::path::Path) {
 
 #[tokio::test]
 async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
-    let gateway = GatewayGuard::spawn(true).await;
+    let mut gateway = GatewayGuard::spawn(true).await;
     let root = isolated_repo(&gateway);
     let before = git_in(&root, &["status", "--porcelain=v1", "-z"]);
     let (chrome, _) = spawn_mock_chrome(
@@ -931,7 +1021,7 @@ async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
         0,
     );
     let id = started["task_id"].as_str().unwrap();
-    let pid = started["worker_pid"].as_u64().unwrap() as u32;
+    assert_eq!(started["status"], "running");
     let lease_path = gateway.runtime_dir().join("isolation_lease.json");
     let preserved = cli_json(
         &run_cli(
@@ -945,7 +1035,7 @@ async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
     assert_eq!(preserved["exit_reason"], "wait_timeout");
     let lease: geminix::runtime_state::Lease =
         serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
-    assert_eq!(lease.worker_pid, Some(pid));
+    assert!(lease.worker_pid.is_none());
     let isolation = lease.isolation.as_ref().unwrap();
     assert!(isolation.worktree_path.is_dir());
     fs::write(
@@ -962,12 +1052,23 @@ async fn expired_dead_worker_is_recovered_without_wait_side_effects() {
     .await
     .unwrap_err();
     assert!(blocked.to_string().contains("workspace_conflict"));
-    #[cfg(unix)]
-    unsafe {
-        assert_eq!(libc::kill(pid as i32, libc::SIGKILL), 0);
-    }
+
+    // Simulate a Gateway crash and restart; startup reconciliation must downgrade active tab
+    // leases to Dirty and recover the orphaned isolation worktree into failed.patch.
+    gateway.restart().await;
     wait_for_lease_release(&lease_path).await;
     assert!(lease.expires_at > chrono::Utc::now());
+    let tabs: Value = get_json(gateway.port, "/local/tabs", Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(
+        tabs["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["state"] == "dirty"),
+        "expected crashed tab lease downgraded to dirty: {tabs}"
+    );
     let recovered = cli_json(
         &run_cli(
             ["wait", id, "--port", &port, "--timeout", "1"]
@@ -3365,4 +3466,189 @@ async fn delegate_attach_validates_policy_uploads_before_send_and_fails_closed_o
         !evs_fail.iter().any(|e| e.starts_with("insertText:")),
         "must never send prompt when attachment preview fails: {evs_fail:?}"
     );
+}
+
+#[tokio::test]
+async fn supervisor_tab_lease_and_suspend_approve_flow() {
+    let gateway = GatewayGuard::spawn(true).await;
+    let port = gateway.port.to_string();
+
+    // 1. --detach with a gate mismatch must fail synchronously in Phase 1 (exit 13), never fake "running".
+    let (mismatch_chrome, _) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::WrongModeChatNeon,
+    )
+    .await;
+    let mismatch = gateway
+        .run_cli(
+            [
+                "delegate",
+                "--port",
+                &port,
+                "--cdp-port",
+                &mismatch_chrome.to_string(),
+                "--prompt",
+                "Gate mismatch under detach",
+                "--ui-mode",
+                "task",
+                "--detach",
+                "--format",
+                "json",
+            ]
+            .map(str::to_owned)
+            .into(),
+        )
+        .await;
+    assert_eq!(mismatch.status.code(), Some(13));
+    assert!(gateway.active_task_id().await.is_none());
+
+    // 2. Suspend approval policy keeps isolated worktree alive, surfaces approval_card + can_resume,
+    //    and resumes to completion when POST /local/tasks/{id}/approve is called.
+    let root = isolated_repo(&gateway);
+    let before = git_in(&root, &["status", "--porcelain=v1", "-z"]);
+    let (approve_chrome, approve_recorded) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::ApprovalCardResumable,
+    )
+    .await;
+    let start_resp: Value = geminix::local_http::post_json(
+        gateway.port,
+        "/local/delegate",
+        &json!({
+            "cdp_port": approve_chrome,
+            "prompt": "Suspend for approval then resume",
+            "managed": {"isolate": true},
+            "approval_policy": "suspend",
+            "approval_timeout_sec": 30,
+            "no_notify": true,
+            "timeout_sec": 60,
+            "idle_timeout_sec": 30,
+        }),
+        Duration::from_secs(20),
+    )
+    .await
+    .unwrap();
+    let task_id = start_resp["task_id"].as_str().unwrap().to_owned();
+    assert_eq!(start_resp["status"], "running");
+
+    // Wait until task transitions to awaiting_human with can_resume=true and tab_state=suspended.
+    let wait_deadline = Instant::now() + Duration::from_secs(15);
+    let mut seq = 0u64;
+    let env = loop {
+        let env: Value = get_json(
+            gateway.port,
+            &format!("/local/tasks/{task_id}/wait?after_seq={seq}&timeout_ms=1000"),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        seq = env["seq"].as_u64().unwrap_or(seq);
+        if env["task"]["status"] == "awaiting_human" && env["can_resume"] == true {
+            break env;
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "timed out waiting for awaiting_human: {env}"
+        );
+    };
+    assert_eq!(env["tab_state"], "suspended");
+    assert_eq!(env["approval_card"]["title"], "Allow tool call");
+    let lease_path = gateway.runtime_dir().join("isolation_lease.json");
+    let lease: geminix::runtime_state::Lease =
+        serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
+    assert!(lease.isolation.as_ref().unwrap().worktree_path.is_dir());
+
+    // Approve via Gateway endpoint and verify task resumes and completes.
+    let approved: Value = geminix::local_http::post_json(
+        gateway.port,
+        &format!("/local/tasks/{task_id}/approve"),
+        &json!({"decision": "allow_once"}),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(approved["title"], "Allow tool call");
+    assert_eq!(approved["fingerprint"], 12345);
+    assert!(
+        approve_recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e == "approval clicked")
+    );
+
+    let final_wait = gateway
+        .run_cli(
+            ["wait", &task_id, "--port", &port, "--timeout", "20"]
+                .map(str::to_owned)
+                .into(),
+        )
+        .await;
+    let report = cli_json(&final_wait, 0);
+    assert_eq!(report["status"], "completed");
+    wait_for_lease_release(&lease_path).await;
+    assert_eq!(git_in(&root, &["status", "--porcelain=v1", "-z"]), before);
+
+    // 3. Active supervised task supports /local/tabs visibility, /local/tasks/{id}/nudge,
+    //    and /local/tasks/{id}/cancel cleanly releasing lease.
+    let (long_chrome, long_recorded) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::FallbackReply("Working on it...".into()),
+    )
+    .await;
+    let long_start: Value = geminix::local_http::post_json(
+        gateway.port,
+        "/local/delegate",
+        &json!({
+            "cdp_port": long_chrome,
+            "prompt": "Stay running for nudge and cancel",
+            "no_notify": true,
+            "timeout_sec": 60,
+            "idle_timeout_sec": 30,
+        }),
+        Duration::from_secs(20),
+    )
+    .await
+    .unwrap();
+    let long_id = long_start["task_id"].as_str().unwrap().to_owned();
+    let tabs: Value = get_json(gateway.port, "/local/tabs", Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert!(
+        tabs["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["task_id"] == long_id && t["state"] == "busy"),
+        "expected busy tab lease in /local/tabs: {tabs}"
+    );
+    let nudged: Value = geminix::local_http::post_json(
+        gateway.port,
+        &format!("/local/tasks/{long_id}/nudge"),
+        &json!({"message": "Please summarize progress now."}),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(nudged["nudged"], true);
+    assert!(
+        long_recorded
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.contains("Please summarize progress now."))
+    );
+    let cancelled: Value = geminix::local_http::post_json(
+        gateway.port,
+        &format!("/local/tasks/{long_id}/cancel"),
+        &json!({"abort_inflight": true}),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    assert!(gateway.active_task_id().await.is_none());
 }

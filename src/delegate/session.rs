@@ -3,18 +3,18 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+#[cfg(test)]
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::NamedTempFile;
 
-use crate::cdp::{CdpClient, CdpTarget, open_tab};
-use crate::gemini_dom::{DomError, DomSelectors, probe_page};
+use crate::gemini_dom::DomError;
 use crate::local_http::{LocalHttpError, get_json, post_json};
 use crate::sandbox::strip_verbatim_prefix;
-use crate::task_bus::{McpHeartbeat, TaskRecord, TaskStatus};
+use crate::task_bus::{McpHeartbeat, TaskRecord};
 
-use super::{DelegateError, DelegateErrorKind, GEMINI_APP_URL};
+use super::{DelegateError, DelegateErrorKind};
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct WebSessionMeta {
@@ -35,20 +35,20 @@ pub(super) struct DelegateSession {
 }
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
-pub(super) struct HealthResponse {
-    pub(super) status: String,
+pub struct HealthResponse {
+    pub status: String,
     #[serde(default)]
-    pub(super) version: Option<String>,
+    pub version: Option<String>,
     #[serde(default)]
-    pub(super) tools: Option<usize>,
-    pub(super) delegate: Option<bool>,
+    pub tools: Option<usize>,
+    pub delegate: Option<bool>,
     #[serde(default)]
-    pub(super) redaction: Option<bool>,
-    pub(super) root: Option<String>,
+    pub redaction: Option<bool>,
+    pub root: Option<String>,
     #[serde(default)]
-    pub(super) fs_mode: Option<String>,
+    pub fs_mode: Option<String>,
     #[serde(default)]
-    pub(super) unrestricted_fs: Option<bool>,
+    pub unrestricted_fs: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -237,54 +237,25 @@ pub(super) async fn switch_gateway_workspace(
     }
 }
 
-#[derive(Clone, Debug, Deserialize, serde::Serialize)]
-pub(super) struct SubmitResponse {
-    pub(super) task_id: String,
-    pub(super) seq: u64,
-    #[serde(default)]
-    pub(super) report_path: Option<PathBuf>,
-    #[serde(default)]
-    pub(super) root: Option<PathBuf>,
-    #[serde(default)]
-    pub(super) isolation_branch: Option<String>,
-}
-
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct TaskEnvelope {
     pub(super) task: TaskRecord,
+    #[allow(dead_code)]
     pub(super) mcp_heartbeat: McpHeartbeat,
     pub(super) seq: u64,
     #[serde(default)]
     pub(super) delegate_report: Option<super::DelegateReport>,
+    #[allow(dead_code)]
     pub(super) ledger_summary: Option<String>,
-}
-
-pub(super) struct FinalizeRemoteInput<'a> {
-    pub(super) status: TaskStatus,
-    pub(super) summary: Option<&'a str>,
-    pub(super) changed_files: &'a [String],
-    pub(super) verification: Option<&'a str>,
-    pub(super) blockers: &'a [String],
-    pub(super) questions: &'a [String],
-    pub(super) risk_points: &'a [String],
-    pub(super) abort_inflight: bool,
-    pub(super) approval_card: bool,
-}
-
-impl<'a> FinalizeRemoteInput<'a> {
-    pub(super) fn new(status: TaskStatus, summary: &'a str) -> Self {
-        Self {
-            status,
-            summary: Some(summary),
-            changed_files: &[],
-            verification: None,
-            blockers: &[],
-            questions: &[],
-            risk_points: &[],
-            abort_inflight: false,
-            approval_card: false,
-        }
-    }
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) approval_card: Option<crate::gemini_dom::ApprovalCardInfo>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) can_resume: bool,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub(super) tab_state: Option<super::TabLeaseState>,
 }
 
 pub(super) fn classify_http_error(err: &LocalHttpError, context: &str) -> DelegateError {
@@ -356,7 +327,7 @@ pub fn is_specific_gemini_chat_url(url: &str) -> bool {
     }
 }
 
-pub fn is_fresh_gemini_app_url(url: &str) -> bool {
+pub(super) fn is_fresh_gemini_app_url(url: &str) -> bool {
     let trimmed = url.trim();
     let rest = trimmed
         .strip_prefix("https://")
@@ -384,24 +355,6 @@ pub fn is_fresh_gemini_app_url(url: &str) -> bool {
     }
 }
 
-pub(super) fn maybe_update_session_chat_url(
-    persist_session: bool,
-    workspace_root: Option<&Path>,
-    session: &mut DelegateSession,
-    last_saved_url: &mut String,
-    candidate_url: &str,
-) {
-    if !is_specific_gemini_chat_url(candidate_url) || candidate_url == *last_saved_url {
-        return;
-    }
-    session.chat_url = candidate_url.to_owned();
-    session.updated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
-    if persist_session && let Some(root) = workspace_root {
-        let _ = save_session(root, session);
-    }
-    *last_saved_url = candidate_url.to_owned();
-}
-
 #[cfg(test)]
 pub(super) fn maybe_update_session_chat_url_at(
     persist_session: bool,
@@ -421,172 +374,19 @@ pub(super) fn maybe_update_session_chat_url_at(
     *last_saved_url = candidate_url.to_owned();
 }
 
-pub(super) async fn refresh_final_chat_url(
-    persist_session: bool,
-    cdp: &CdpClient,
-    current_url: &mut String,
-    workspace_root: Option<&Path>,
-    session: &mut DelegateSession,
-    last_saved_url: &mut String,
-) {
-    if is_specific_gemini_chat_url(current_url) {
-        maybe_update_session_chat_url(
-            persist_session,
-            workspace_root,
-            session,
-            last_saved_url,
-            current_url,
-        );
-        return;
-    }
-    if let Ok(Ok(val)) = tokio::time::timeout(
-        Duration::from_millis(800),
-        cdp.eval_json("location.href || ''"),
-    )
-    .await
-        && let Some(fresh_url) = val.as_str()
-        && !fresh_url.is_empty()
-        && is_specific_gemini_chat_url(fresh_url)
-    {
-        *current_url = fresh_url.to_owned();
-        maybe_update_session_chat_url(
-            persist_session,
-            workspace_root,
-            session,
-            last_saved_url,
-            fresh_url,
-        );
-    }
-}
-
-pub(super) async fn select_or_open_tab(
-    cdp_port: u16,
-    targets: &[CdpTarget],
-    session: Option<&DelegateSession>,
-    continue_chat: bool,
-    selectors: &DomSelectors,
-) -> Result<(CdpTarget, bool, bool), String> {
-    let pages: Vec<&CdpTarget> = targets
-        .iter()
-        .filter(|t| t.target_type == "page" && t.web_socket_debugger_url.is_some())
-        .collect();
-    if continue_chat {
-        if let Some(sess) = session
-            && let Some(found) = pages
-                .iter()
-                .find(|t| t.id == sess.target_id || t.url == sess.chat_url)
-        {
-            return Ok(((*found).clone(), true, false));
-        }
-        return Err(
-            "no matching previous delegate session tab found for --continue; start a fresh chat with --new-chat".into(),
-        );
-    }
-    // Reuse an already-hydrated idle fresh `/app` landing tab when available to avoid
-    // cold-booting heavy Gemini landing pages and piling up orphan tabs.
-    for candidate in pages.iter().filter(|t| is_fresh_gemini_app_url(&t.url)) {
-        let Some(ws_url) = candidate.web_socket_debugger_url.as_deref() else {
-            continue;
-        };
-        let Ok(cdp) = CdpClient::connect(ws_url, Duration::from_secs(2)).await else {
-            continue;
-        };
-        let Ok(Ok(probe)) =
-            tokio::time::timeout(Duration::from_secs(2), probe_page(&cdp, selectors)).await
-        else {
-            continue;
-        };
-        let url_ok = probe.url.is_empty() || is_fresh_gemini_app_url(&probe.url);
-        if url_ok
-            && probe.input_ready
-            && probe.reply_count == 0
-            && !probe.generating
-            && !probe.approval_card_visible
-            && !probe.login_redirect
-            && !probe.captcha_required
-            && !probe.rate_limited
-        {
-            return Ok(((*candidate).clone(), false, false));
-        }
-    }
-    open_tab(cdp_port, GEMINI_APP_URL, Duration::from_secs(5))
-        .await
-        .map(|tab| (tab, false, true))
-        .map_err(|e| format!("failed to open Gemini tab via CDP: {e}"))
-}
-
-pub(super) async fn transition_remote(
-    port: u16,
-    task_id: &str,
-    status: TaskStatus,
-    reason: Option<&str>,
-) -> Result<(), DelegateError> {
-    post_json::<Value>(
-        port,
-        &format!("/local/tasks/{task_id}/state"),
-        &json!({
-            "status": status,
-            "reason": reason,
-        }),
-        Duration::from_secs(3),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|err| classify_http_error(&err, "failed to transition task state"))
-}
-
-pub(super) async fn cancel_remote(
-    port: u16,
-    task_id: &str,
-    abort_inflight: bool,
-) -> Result<(), String> {
-    post_json::<Value>(
-        port,
-        &format!("/local/tasks/{task_id}/cancel"),
-        &json!({ "abort_inflight": abort_inflight }),
-        Duration::from_secs(3),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
-}
-
-pub(super) async fn finalize_remote(
-    port: u16,
-    task_id: &str,
-    input: FinalizeRemoteInput<'_>,
-) -> Result<(), String> {
-    let mut payload = json!({
-        "status": input.status,
-        "summary": input.summary,
-        "changed_files": input.changed_files,
-        "verification": input.verification,
-        "blockers": input.blockers,
-        "questions": input.questions,
-        "risk_points": input.risk_points,
-        "abort_inflight": input.abort_inflight,
-    });
-    if input.approval_card {
-        payload["approval_card"] = Value::Bool(true);
-    }
-    post_json::<Value>(
-        port,
-        &format!("/local/tasks/{task_id}/finalize"),
-        &payload,
-        Duration::from_secs(3),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
-}
-
-fn session_path(root: &Path) -> Option<PathBuf> {
+fn session_path_with(paths: Option<&crate::paths::AppPaths>, root: &Path) -> Option<PathBuf> {
     let canonical_root = fs::canonicalize(root)
         .or_else(|_| std::path::absolute(root))
         .ok()?;
-    let file = crate::paths::AppPaths::resolve()
-        .ok()?
-        .workspace_session_path(&canonical_root);
+    let resolved_paths;
+    let paths_ref = match paths {
+        Some(p) => p,
+        None => {
+            resolved_paths = crate::paths::AppPaths::resolve().ok()?;
+            &resolved_paths
+        }
+    };
+    let file = paths_ref.workspace_session_path(&canonical_root);
     if let Some(parent) = file.parent()
         && fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
     {
@@ -598,8 +398,11 @@ fn session_path(root: &Path) -> Option<PathBuf> {
     Some(file)
 }
 
-pub(super) fn load_session(root: &Path) -> Option<DelegateSession> {
-    let path = session_path(root)?;
+pub(super) fn load_session_with(
+    paths: Option<&crate::paths::AppPaths>,
+    root: &Path,
+) -> Option<DelegateSession> {
+    let path = session_path_with(paths, root)?;
     load_session_at(&path)
 }
 
@@ -607,8 +410,13 @@ pub(super) fn load_session_at(path: &Path) -> Option<DelegateSession> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
 }
 
-pub(super) fn save_session(root: &Path, session: &DelegateSession) -> Result<(), String> {
-    let path = session_path(root).ok_or_else(|| "unsafe session storage path".to_owned())?;
+pub(super) fn save_session_with(
+    paths: Option<&crate::paths::AppPaths>,
+    root: &Path,
+    session: &DelegateSession,
+) -> Result<(), String> {
+    let path =
+        session_path_with(paths, root).ok_or_else(|| "unsafe session storage path".to_owned())?;
     save_session_at(&path, session)
 }
 
@@ -621,4 +429,63 @@ pub(super) fn save_session_at(path: &Path, session: &DelegateSession) -> Result<
     temp.as_file().sync_all().map_err(|e| e.to_string())?;
     temp.persist(path).map_err(|e| e.error.to_string())?;
     Ok(())
+}
+
+pub(super) fn filter_model_candidates_against(
+    candidates: &mut Vec<String>,
+    cooldowns: &std::collections::BTreeMap<String, u64>,
+) -> Result<(), DelegateError> {
+    if let Some(retry) = cooldowns.get("*") {
+        return Err(rate_limit_error(*retry));
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let mut earliest = None::<u64>;
+    candidates.retain(|candidate| {
+        if let Some(retry) = model_cooldown_retry(cooldowns, candidate) {
+            earliest = Some(earliest.map_or(retry, |prior| prior.min(retry)));
+            false
+        } else {
+            true
+        }
+    });
+    if candidates.is_empty()
+        && let Some(retry) = earliest
+    {
+        return Err(rate_limit_error(retry));
+    }
+    Ok(())
+}
+
+pub(super) fn ensure_model_not_cooling(
+    cooldowns: &std::collections::BTreeMap<String, u64>,
+    model: &str,
+) -> Result<(), DelegateError> {
+    model_cooldown_retry(cooldowns, model).map_or(Ok(()), |retry| Err(rate_limit_error(retry)))
+}
+
+fn model_cooldown_retry(
+    cooldowns: &std::collections::BTreeMap<String, u64>,
+    model: &str,
+) -> Option<u64> {
+    let normalized = crate::runtime_state::normalize_model(model);
+    cooldowns
+        .iter()
+        .filter(|(label, _)| {
+            **label == "*"
+                || **label == normalized
+                || crate::gemini_dom::web_model_matches(Some(label), &normalized)
+        })
+        .map(|(_, seconds)| *seconds)
+        .max()
+}
+
+pub(super) fn rate_limit_error(seconds: u64) -> DelegateError {
+    let mut error = DelegateError::new(
+        DelegateErrorKind::RateLimited,
+        format!("Gemini Web model is cooling down; retry after {seconds}s"),
+    );
+    error.retry_after_sec = Some(seconds);
+    error
 }

@@ -1,21 +1,27 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::{get, post};
+use axum::routing::get;
 use axum::{Json, Router};
+use geminix::delegate::attach::WorkspaceInfoResponse;
 use geminix::delegate::{
-    DelegateReport, EXIT_COMPLETED, exit_code_for_status, exit_reason_for_status, worktree,
+    BoxFuture, DelegateError, DelegateErrorKind, DelegateReport, DelegateSupervisor,
+    EXIT_COMPLETED, GatewayHost, HealthResponse, HostSubmitRequest, HostSubmittedTask,
+    exit_code_for_status, exit_reason_for_status, worktree,
 };
 use geminix::guard::ExecutionGuard;
+use geminix::paths::AppPaths;
 use geminix::redact::TextKind;
 use geminix::runtime_state::{Lease, RuntimeState, new_managed_id};
 use geminix::sandbox::strip_verbatim_prefix;
 use geminix::task_bus::{
     FinalizeTaskRequest, SubmitTaskRequest, TaskSnapshot, TaskStatus, TaskTemplate,
 };
+use geminix::tools::{AgentTools, McpServer};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -193,25 +199,36 @@ impl WorkspaceManager {
         prepared
     }
 
-    pub(super) fn task_response(
+    pub(super) fn task_response_with_extras(
         &self,
         snapshot: TaskSnapshot,
         ledger_summary: String,
+        supervisor: Option<&DelegateSupervisor>,
     ) -> HttpResult<Value> {
-        let report = if snapshot.task.managed
-            && !self
-                .managed_lease()?
-                .is_some_and(|lease| lease.task_id == snapshot.task.task_id)
+        let report = if snapshot.task.status.is_terminal()
+            && (!snapshot.task.managed
+                || !self
+                    .managed_lease()?
+                    .is_some_and(|lease| lease.task_id == snapshot.task.task_id))
         {
-            self.runtime()?
-                .completed_report(&snapshot.task.task_id)
-                .map_err(internal)?
+            self.runtime
+                .as_ref()
+                .and_then(|rt| rt.completed_report(&snapshot.task.task_id).ok().flatten())
         } else {
             None
         };
+        let (approval_card, can_resume, tab_state) = supervisor
+            .map(|sup| sup.task_wait_extras(&snapshot.task.task_id))
+            .unwrap_or((None, false, None));
         Ok(json!({
-            "task": snapshot.task, "mcp_heartbeat": snapshot.mcp_heartbeat,
-            "seq": snapshot.seq, "ledger_summary": ledger_summary, "delegate_report": report
+            "task": snapshot.task,
+            "mcp_heartbeat": snapshot.mcp_heartbeat,
+            "seq": snapshot.seq,
+            "ledger_summary": ledger_summary,
+            "delegate_report": report,
+            "approval_card": approval_card,
+            "can_resume": can_resume,
+            "tab_state": tab_state,
         }))
     }
 
@@ -239,6 +256,7 @@ impl WorkspaceManager {
         self: &Arc<Self>,
         guard: ExecutionGuard,
         shutdown: CancellationToken,
+        supervisor: Option<Arc<DelegateSupervisor>>,
     ) {
         if self.runtime.is_none() {
             return;
@@ -253,6 +271,9 @@ impl WorkspaceManager {
                         let _switch = manager.switch_lock.lock().await;
                         if let Ok(Some(lease)) = manager.managed_lease()
                             && lease.orphaned()
+                            && !supervisor
+                                .as_ref()
+                                .is_some_and(|sup| sup.has_active_run(&lease.task_id))
                         {
                             let _ = manager.recover(&lease, &guard).await;
                         }
@@ -383,9 +404,247 @@ impl WorkspaceManager {
     }
 }
 
-#[derive(Deserialize)]
-struct WorkerRequest {
-    pid: u32,
+pub(super) struct ManagedHost {
+    pub(super) manager: Arc<WorkspaceManager>,
+    pub(super) server: McpServer,
+}
+
+fn map_http_error(err: HttpError) -> DelegateError {
+    let (status, Json(body)) = err;
+    let msg = body
+        .get("message")
+        .or_else(|| body.get("error"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| body.to_string());
+    let kind = match status {
+        StatusCode::CONFLICT => DelegateErrorKind::WorkspaceConflict,
+        StatusCode::FORBIDDEN => DelegateErrorKind::GatewayUnreachable,
+        StatusCode::TOO_MANY_REQUESTS => DelegateErrorKind::RateLimited,
+        _ => DelegateErrorKind::LocalError,
+    };
+    DelegateError::new(kind, msg)
+}
+
+impl GatewayHost for ManagedHost {
+    fn paths(&self) -> Option<AppPaths> {
+        Some(self.manager.paths.clone())
+    }
+
+    fn runtime(&self) -> Option<Arc<RuntimeState>> {
+        self.manager.runtime.clone()
+    }
+
+    fn active_tools(&self) -> Arc<AgentTools> {
+        self.manager.current_tools()
+    }
+
+    fn execution_guard(&self) -> ExecutionGuard {
+        self.server.execution_guard()
+    }
+
+    fn ledger_summary(&self) -> String {
+        self.server.ledger_summary()
+    }
+
+    fn health_snapshot(&self) -> HealthResponse {
+        let tools = self.manager.current_tools();
+        let unrestricted_fs = tools.is_unrestricted();
+        HealthResponse {
+            status: "ok".to_owned(),
+            version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            tools: None,
+            delegate: Some(self.manager.enable_delegate),
+            redaction: Some(tools.redactor().is_enabled()),
+            root: Some(strip_verbatim_prefix(tools.root()).display().to_string()),
+            fs_mode: Some(if unrestricted_fs {
+                "unrestricted".to_owned()
+            } else {
+                "sandbox".to_owned()
+            }),
+            unrestricted_fs: Some(unrestricted_fs),
+        }
+    }
+
+    fn workspace_info(&self) -> WorkspaceInfoResponse {
+        let tools = self.manager.current_tools();
+        WorkspaceInfoResponse {
+            root: strip_verbatim_prefix(tools.root()).display().to_string(),
+            unrestricted_fs: tools.is_unrestricted(),
+            read_roots: tools
+                .read_roots()
+                .iter()
+                .map(|rr| geminix::delegate::attach::WorkspaceReadRoot {
+                    alias: rr.alias.clone(),
+                    root: strip_verbatim_prefix(&rr.root).display().to_string(),
+                })
+                .collect(),
+            protected_paths: tools
+                .protected_paths()
+                .iter()
+                .map(|p| strip_verbatim_prefix(p).display().to_string())
+                .collect(),
+            redaction: tools.redaction_config().clone(),
+            redaction_key_file: None,
+        }
+    }
+
+    fn switch_workspace(
+        &self,
+        target: PathBuf,
+    ) -> BoxFuture<'static, Result<PathBuf, DelegateError>> {
+        let manager = Arc::clone(&self.manager);
+        Box::pin(async move {
+            let resp = manager.switch_root(&target).await.map_err(map_http_error)?;
+            Ok(resp
+                .get("root")
+                .and_then(Value::as_str)
+                .map(PathBuf::from)
+                .unwrap_or(target))
+        })
+    }
+
+    fn submit_managed_task(
+        &self,
+        req: HostSubmitRequest,
+    ) -> BoxFuture<'static, Result<HostSubmittedTask, DelegateError>> {
+        let manager = Arc::clone(&self.manager);
+        let guard = self.server.execution_guard();
+        Box::pin(async move {
+            let mut submit = req.submit;
+            if submit.workspace_root.is_none() {
+                submit.workspace_root = req.workspace_root;
+            }
+            let value = manager
+                .submit_task(submit, &guard)
+                .await
+                .map_err(map_http_error)?;
+            Ok(HostSubmittedTask {
+                task_id: value
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                seq: value.get("seq").and_then(Value::as_u64).unwrap_or(0),
+                report_path: value
+                    .get("report_path")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from),
+                root: value.get("root").and_then(Value::as_str).map(PathBuf::from),
+                isolation_branch: value
+                    .get("isolation_branch")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                base_head: value
+                    .get("base_head")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            })
+        })
+    }
+
+    fn finish_managed_task(
+        &self,
+        task_id: String,
+        report: DelegateReport,
+    ) -> BoxFuture<'static, Result<DelegateReport, DelegateError>> {
+        let manager = Arc::clone(&self.manager);
+        Box::pin(async move {
+            let _switch = manager.switch_lock.lock().await;
+            let runtime = manager.runtime().map_err(map_http_error)?;
+            if let Some(saved) = runtime
+                .completed_report(&task_id)
+                .map_err(|e| DelegateError::new(DelegateErrorKind::LocalError, e.to_string()))?
+            {
+                if let Some(lease) = manager
+                    .managed_lease()
+                    .map_err(map_http_error)?
+                    .filter(|lease| lease.task_id == task_id)
+                {
+                    manager
+                        .release(&lease, runtime)
+                        .await
+                        .map_err(map_http_error)?;
+                }
+                return Ok(saved);
+            }
+            let Some(lease) = manager
+                .managed_lease()
+                .map_err(map_http_error)?
+                .filter(|lease| lease.task_id == task_id)
+            else {
+                return Ok(report);
+            };
+            manager.finish(&lease, report).await.map_err(map_http_error)
+        })
+    }
+
+    fn release_failed_submit(&self, task_id: String, cancel_task: bool) -> BoxFuture<'static, ()> {
+        let manager = Arc::clone(&self.manager);
+        let guard = self.server.execution_guard();
+        Box::pin(async move {
+            let _switch = manager.switch_lock.lock().await;
+            if cancel_task && let Some(bus) = manager.current_tools().task_bus() {
+                if let Ok(rec) = bus.cancel_task(&task_id)
+                    && rec.status == TaskStatus::Cancelled
+                {
+                    bus.arm_revocation_barrier(&task_id, TaskStatus::Cancelled);
+                }
+                guard.cancel_all();
+            }
+            if let Ok(runtime) = manager.runtime()
+                && let Ok(Some(lease)) = manager.managed_lease()
+                && lease.task_id == task_id
+            {
+                let _ = manager.release(&lease, runtime).await;
+            }
+        })
+    }
+
+    fn recover_orphaned_lease(
+        &self,
+        lease: Lease,
+    ) -> BoxFuture<'static, Result<(), DelegateError>> {
+        let manager = Arc::clone(&self.manager);
+        let guard = self.server.execution_guard();
+        Box::pin(async move {
+            let _switch = manager.switch_lock.lock().await;
+            if manager
+                .managed_lease()
+                .map_err(map_http_error)?
+                .is_some_and(|current| current.task_id == lease.task_id)
+            {
+                manager
+                    .recover(&lease, &guard)
+                    .await
+                    .map_err(map_http_error)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn record_model_cooldown(
+        &self,
+        model: String,
+        retry_after_sec: u64,
+    ) -> Result<(), DelegateError> {
+        let redacted = self
+            .manager
+            .current_tools()
+            .redactor()
+            .redact(TextKind::Source, &model);
+        let runtime = self.manager.runtime().map_err(map_http_error)?;
+        runtime
+            .record_cooldown(&redacted, retry_after_sec)
+            .map_err(|e| DelegateError::new(DelegateErrorKind::LocalError, e.to_string()))
+    }
+
+    fn model_cooldowns(&self) -> Result<BTreeMap<String, u64>, DelegateError> {
+        let runtime = self.manager.runtime().map_err(map_http_error)?;
+        runtime
+            .cooldowns()
+            .map_err(|e| DelegateError::new(DelegateErrorKind::LocalError, e.to_string()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -395,90 +654,30 @@ struct CooldownRequest {
 }
 
 pub(super) fn routes() -> Router<LocalAppState> {
-    Router::new()
-        .route(
-            "/local/models/cooldowns",
-            get(|State(state): State<LocalAppState>| async move {
+    Router::new().route(
+        "/local/models/cooldowns",
+        get(|State(state): State<LocalAppState>| async move {
+            state
+                .manager
+                .runtime()?
+                .cooldowns()
+                .map(Json)
+                .map_err(internal)
+        })
+        .post(
+            |State(state): State<LocalAppState>, Json(req): Json<CooldownRequest>| async move {
+                let model = state
+                    .manager
+                    .current_tools()
+                    .redactor()
+                    .redact(TextKind::Source, &req.model);
                 state
                     .manager
                     .runtime()?
-                    .cooldowns()
-                    .map(Json)
-                    .map_err(internal)
-            })
-            .post(
-                |State(state): State<LocalAppState>, Json(req): Json<CooldownRequest>| async move {
-                    let model = state
-                        .manager
-                        .current_tools()
-                        .redactor()
-                        .redact(TextKind::Source, &req.model);
-                    state
-                        .manager
-                        .runtime()?
-                        .record_cooldown(&model, req.retry_after_sec)
-                        .map_err(internal)?;
-                    Ok::<_, HttpError>(Json(json!({"recorded": true})))
-                },
-            ),
-        )
-        .route(
-            "/local/tasks/{id}/worker",
-            post(
-                |State(state): State<LocalAppState>,
-                 AxumPath(id): AxumPath<String>,
-                 Json(req): Json<WorkerRequest>| async move {
-                    let _switch = state.manager.switch_lock.lock().await;
-                    let mut lease = state
-                        .manager
-                        .managed_lease()?
-                        .filter(|lease| lease.task_id == id)
-                        .ok_or_else(|| workspace_conflict("task lease is no longer active"))?;
-                    if req.pid == 0 || lease.worker_pid.is_some_and(|pid| pid != req.pid) {
-                        return Err(workspace_conflict("task already has a worker"));
-                    }
-                    lease.worker_pid = Some(req.pid);
-                    state
-                        .manager
-                        .runtime()?
-                        .set_lease(&lease)
-                        .map_err(internal)?;
-                    Ok(Json(json!({"task_id": id, "worker_pid": req.pid})))
-                },
-            ),
-        )
-        .route(
-            "/local/tasks/{id}/finish",
-            post(
-                |State(state): State<LocalAppState>,
-                 AxumPath(id): AxumPath<String>,
-                 Json(report): Json<DelegateReport>| async move {
-                    let _switch = state.manager.switch_lock.lock().await;
-                    if report.task_id != id {
-                        return Err(error(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_task_id",
-                            "report task ID does not match the URL",
-                        ));
-                    }
-                    let runtime = state.manager.runtime()?;
-                    if let Some(saved) = runtime.completed_report(&id).map_err(internal)? {
-                        if let Some(lease) = state
-                            .manager
-                            .managed_lease()?
-                            .filter(|lease| lease.task_id == id)
-                        {
-                            state.manager.release(&lease, runtime).await?;
-                        }
-                        return Ok(Json(saved));
-                    }
-                    let lease = state
-                        .manager
-                        .managed_lease()?
-                        .filter(|lease| lease.task_id == id)
-                        .ok_or_else(|| workspace_conflict("task lease is no longer active"))?;
-                    state.manager.finish(&lease, report).await.map(Json)
-                },
-            ),
-        )
+                    .record_cooldown(&model, req.retry_after_sec)
+                    .map_err(internal)?;
+                Ok::<_, HttpError>(Json(json!({"recorded": true})))
+            },
+        ),
+    )
 }

@@ -286,3 +286,278 @@ fn preflight_workspace_checks_containment_subdirs_and_switch_flags() {
     assert!(!unrestricted_plan.preflight.will_switch);
     assert!(unrestricted_plan.preflight.unrestricted_fs);
 }
+
+#[test]
+fn tab_lease_reconcile_startup_downgrades_busy_and_suspended_to_dirty() {
+    use super::tab_lease::{TabLease, TabLeaseState, TabLeaseStore};
+    use crate::runtime_state::RuntimeState;
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let rt =
+        Arc::new(RuntimeState::open(&dir.path().join("state"), &dir.path().join("hooks")).unwrap());
+    let ws = dir.path().join("ws");
+    fs::create_dir(&ws).unwrap();
+    let make_lease = |id: &str, task: Option<&str>, state: TabLeaseState| TabLease {
+        target_id: id.into(),
+        cdp_port: 9222,
+        chat_url: format!("https://gemini.google.com/app/{id}"),
+        task_id: task.map(str::to_owned),
+        workspace_root: ws.clone(),
+        isolation_branch: task.map(|t| format!("geminix/{t}")),
+        mentioned_app: Some("geminix".into()),
+        ui_mode: Some("task".into()),
+        web_model: Some("Pro".into()),
+        state,
+        leased_at: "2026-12-13T00:00:00.000Z".into(),
+        updated_at: "2026-12-13T00:00:00.000Z".into(),
+    };
+    rt.set_tab_leases(&[
+        make_lease("tab-busy", Some("task_1"), TabLeaseState::Busy),
+        make_lease("tab-susp", Some("task_2"), TabLeaseState::Suspended),
+        make_lease("tab-idle", None, TabLeaseState::Idle),
+    ])
+    .unwrap();
+
+    let store = TabLeaseStore::new(Some(Arc::clone(&rt)));
+    let mut crashed = store.reconcile_startup();
+    crashed.sort();
+    assert_eq!(crashed, vec!["task_1".to_owned(), "task_2".to_owned()]);
+
+    let snap = store.snapshot();
+    assert_eq!(snap.len(), 3);
+    for lease in &snap {
+        match lease.target_id.as_str() {
+            "tab-busy" | "tab-susp" => {
+                assert_eq!(lease.state, TabLeaseState::Dirty);
+                assert!(lease.task_id.is_none());
+                assert!(lease.isolation_branch.is_none());
+            }
+            "tab-idle" => {
+                assert_eq!(lease.state, TabLeaseState::Idle);
+                assert!(lease.task_id.is_none());
+            }
+            other => panic!("unexpected target {other}"),
+        }
+    }
+    let persisted = rt.tab_leases().unwrap();
+    assert_eq!(persisted.len(), 3);
+    assert!(
+        persisted
+            .iter()
+            .filter(|l| l.target_id != "tab-idle")
+            .all(|l| l.state == TabLeaseState::Dirty && l.task_id.is_none())
+    );
+}
+
+#[tokio::test]
+async fn tab_lease_continue_conflicts_when_busy_and_isolate_preserves_legacy_session() {
+    use super::session::{DelegateSession, load_session_with, save_session_with};
+    use super::tab_lease::{TabAcquireParams, TabLease, TabLeaseState, TabLeaseStore};
+    use crate::cdp::CdpTarget;
+    use crate::gemini_dom::DomSelectors;
+    use crate::paths::AppPaths;
+    use crate::runtime_state::RuntimeState;
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let paths = AppPaths::from_base(&dir.path().join("xdg"));
+    let ws = dir.path().join("ws");
+    fs::create_dir(&ws).unwrap();
+    let rt =
+        Arc::new(RuntimeState::open(&dir.path().join("state"), &dir.path().join("hooks")).unwrap());
+    let legacy = DelegateSession {
+        target_id: "TAB_1".into(),
+        chat_url: "https://gemini.google.com/app/chat_a".into(),
+        mentioned_app: Some("geminix".into()),
+        ui_mode: Some("task".into()),
+        web_model: Some("Pro".into()),
+        updated_at: "2026-12-13T00:00:00.000Z".into(),
+    };
+    save_session_with(Some(&paths), &ws, &legacy).unwrap();
+    rt.set_tab_leases(&[TabLease {
+        target_id: "TAB_1".into(),
+        cdp_port: 9222,
+        chat_url: "https://gemini.google.com/app/chat_a".into(),
+        task_id: None,
+        workspace_root: fs::canonicalize(&ws).unwrap(),
+        isolation_branch: None,
+        mentioned_app: Some("geminix".into()),
+        ui_mode: Some("task".into()),
+        web_model: Some("Pro".into()),
+        state: TabLeaseState::Idle,
+        leased_at: "2026-12-13T00:00:00.000Z".into(),
+        updated_at: "2026-12-13T00:00:00.000Z".into(),
+    }])
+    .unwrap();
+
+    let store = Arc::new(TabLeaseStore::new(Some(rt)));
+    assert!(store.reconcile_startup().is_empty());
+
+    let targets = vec![CdpTarget {
+        id: "TAB_1".into(),
+        target_type: "page".into(),
+        title: "Gemini".into(),
+        url: "https://gemini.google.com/app/chat_a".into(),
+        web_socket_debugger_url: Some("ws://127.0.0.1:9222/devtools/page/TAB_1".into()),
+    }];
+
+    // First --continue succeeds and locks TAB_1 as Busy.
+    let first = Arc::clone(&store)
+        .acquire_for_task(TabAcquireParams {
+            cdp_port: 9222,
+            targets: targets.clone(),
+            selectors: DomSelectors::default(),
+            task_id: "task_iso".into(),
+            workspace_root: ws.clone(),
+            continue_chat: true,
+            isolation_branch: Some("geminix/task_iso".into()),
+            mention: Some("geminix".into()),
+            persist_legacy_session: false,
+            paths: Some(paths.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(first.target.id, "TAB_1");
+    assert!(first.skip_mention);
+    assert_eq!(
+        store.tab_state_for_task("task_iso"),
+        Some(TabLeaseState::Busy)
+    );
+
+    // Concurrent --continue on the same Busy tab is rejected with WorkspaceConflict.
+    let conflict = Arc::clone(&store)
+        .acquire_for_task(TabAcquireParams {
+            cdp_port: 9222,
+            targets: targets.clone(),
+            selectors: DomSelectors::default(),
+            task_id: "task_conflict".into(),
+            workspace_root: ws.clone(),
+            continue_chat: true,
+            isolation_branch: None,
+            mention: Some("geminix".into()),
+            persist_legacy_session: true,
+            paths: Some(paths.clone()),
+        })
+        .await
+        .err()
+        .expect("concurrent --continue must fail");
+    assert_eq!(conflict.kind, DelegateErrorKind::WorkspaceConflict);
+
+    // Finishing isolated run (persist_legacy_session = false) does not clobber delegate-session.json.
+    store.observe_url(
+        "TAB_1",
+        "task_iso",
+        "https://gemini.google.com/app/chat_iso",
+        Some("task"),
+        Some("Pro"),
+        false,
+        Some(&paths),
+    );
+    store.finish_task(
+        "TAB_1",
+        "task_iso",
+        TabLeaseState::Idle,
+        Some("https://gemini.google.com/app/chat_iso"),
+        Some("task"),
+        Some("Pro"),
+        false,
+        Some(&paths),
+    );
+    let saved_after_iso = load_session_with(Some(&paths), &ws).unwrap();
+    assert_eq!(
+        saved_after_iso.chat_url,
+        "https://gemini.google.com/app/chat_a"
+    );
+
+    // Non-isolated finish (persist_legacy_session = true) updates delegate-session.json.
+    let second = Arc::clone(&store)
+        .acquire_for_task(TabAcquireParams {
+            cdp_port: 9222,
+            targets,
+            selectors: DomSelectors::default(),
+            task_id: "task_regular".into(),
+            workspace_root: ws.clone(),
+            continue_chat: true,
+            isolation_branch: None,
+            mention: Some("geminix".into()),
+            persist_legacy_session: true,
+            paths: Some(paths.clone()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(second.target.id, "TAB_1");
+    store.finish_task(
+        "TAB_1",
+        "task_regular",
+        TabLeaseState::Idle,
+        Some("https://gemini.google.com/app/chat_b"),
+        Some("task"),
+        Some("Pro"),
+        true,
+        Some(&paths),
+    );
+    let saved_after_reg = load_session_with(Some(&paths), &ws).unwrap();
+    assert_eq!(
+        saved_after_reg.chat_url,
+        "https://gemini.google.com/app/chat_b"
+    );
+}
+
+#[tokio::test]
+async fn tab_lease_dirty_tab_is_not_reused_for_new_chat() {
+    use super::tab_lease::{TabAcquireParams, TabLease, TabLeaseState, TabLeaseStore};
+    use crate::cdp::CdpTarget;
+    use crate::gemini_dom::DomSelectors;
+    use crate::runtime_state::RuntimeState;
+    use std::sync::Arc;
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir(&ws).unwrap();
+    let rt =
+        Arc::new(RuntimeState::open(&dir.path().join("state"), &dir.path().join("hooks")).unwrap());
+    rt.set_tab_leases(&[TabLease {
+        target_id: "TAB_DIRTY".into(),
+        cdp_port: 1,
+        chat_url: "https://gemini.google.com/app".into(),
+        task_id: None,
+        workspace_root: fs::canonicalize(&ws).unwrap(),
+        isolation_branch: None,
+        mentioned_app: None,
+        ui_mode: None,
+        web_model: None,
+        state: TabLeaseState::Dirty,
+        leased_at: "2026-12-13T00:00:00.000Z".into(),
+        updated_at: "2026-12-13T00:00:00.000Z".into(),
+    }])
+    .unwrap();
+    let store = Arc::new(TabLeaseStore::new(Some(rt)));
+    store.reconcile_startup();
+
+    // Even with a fresh `/app` URL, a Dirty tab must be skipped; acquire falls through to open_tab
+    // on unused port 1 and fails with CdpUnavailable instead of returning TAB_DIRTY.
+    let err = store
+        .acquire_for_task(TabAcquireParams {
+            cdp_port: 1,
+            targets: vec![CdpTarget {
+                id: "TAB_DIRTY".into(),
+                target_type: "page".into(),
+                title: "Gemini".into(),
+                url: "https://gemini.google.com/app".into(),
+                web_socket_debugger_url: Some("ws://127.0.0.1:1/devtools/page/TAB_DIRTY".into()),
+            }],
+            selectors: DomSelectors::default(),
+            task_id: "task_fresh".into(),
+            workspace_root: ws,
+            continue_chat: false,
+            isolation_branch: None,
+            mention: None,
+            persist_legacy_session: false,
+            paths: None,
+        })
+        .await
+        .err()
+        .expect("Dirty tab must not be reused");
+    assert_eq!(err.kind, DelegateErrorKind::CdpUnavailable);
+}

@@ -4,8 +4,10 @@ use tokio::time::{sleep, timeout};
 
 use crate::cdp::{CdpClient, CdpError};
 use crate::gemini_dom::{DomError, DomSelectors, PageProbe, probe_page, probe_page_with_reply};
+#[cfg(test)]
 use crate::local_http::{LocalHttpError, get_json};
 
+#[cfg(test)]
 use super::session::TaskEnvelope;
 
 const GRACE: Duration = Duration::from_secs(15);
@@ -22,6 +24,7 @@ pub(super) struct Observation<T> {
     pub(super) recovered: bool,
 }
 
+#[cfg(test)]
 async fn retry_read<T, E>(
     mut read: impl AsyncFnMut(bool, Duration) -> Result<T, E>,
     is_transient: impl Fn(&E) -> bool,
@@ -49,6 +52,7 @@ async fn retry_read<T, E>(
         .unwrap_or_else(|_| Err(timed_out(GRACE)))
 }
 
+#[cfg(test)]
 pub(super) async fn observe_task(
     port: u16,
     path: &str,
@@ -72,43 +76,80 @@ pub(super) async fn observe_task(
     .await
 }
 
-pub(super) async fn observe_page(
-    cdp: &mut CdpClient,
+pub(super) fn observe_page<'a>(
+    cdp: &'a mut CdpClient,
     selectors: &DomSelectors,
-) -> Result<Observation<PageProbe>, DomError> {
-    observe_cdp(cdp, async |client| probe_page(client, selectors).await).await
-}
-
-pub(super) async fn observe_reply(
-    cdp: &mut CdpClient,
-    selectors: &DomSelectors,
-) -> Result<Observation<(PageProbe, String)>, DomError> {
-    observe_cdp(cdp, async |client| {
-        probe_page_with_reply(client, selectors).await
-    })
-    .await
-}
-
-async fn observe_cdp<T>(
-    cdp: &mut CdpClient,
-    mut probe: impl AsyncFnMut(&CdpClient) -> Result<T, DomError>,
-) -> Result<Observation<T>, DomError> {
-    Box::pin(retry_read(
-        async |reconnect, limit| {
-            if reconnect {
-                cdp.reconnect_for_observation(limit).await?;
-            }
-            probe(cdp).await
-        },
-        |err| matches!(err, DomError::Cdp(err) if err.is_connection_fault()),
-        |limit| {
-            DomError::Cdp(CdpError::Timeout {
-                method: "Runtime.evaluate".into(),
-                timeout_ms: limit.as_millis() as u64,
+) -> impl std::future::Future<Output = Result<Observation<PageProbe>, DomError>> + Send + 'a {
+    let selectors = selectors.clone();
+    async move {
+        Box::pin(observe_cdp_inner(cdp, selectors, false))
+            .await
+            .map(|obs| Observation {
+                value: obs.value.0,
+                recovered: obs.recovered,
             })
-        },
-    ))
-    .await
+    }
+}
+
+pub(super) fn observe_reply<'a>(
+    cdp: &'a mut CdpClient,
+    selectors: &DomSelectors,
+) -> impl std::future::Future<Output = Result<Observation<(PageProbe, String)>, DomError>> + Send + 'a
+{
+    let selectors = selectors.clone();
+    async move { Box::pin(observe_cdp_inner(cdp, selectors, true)).await }
+}
+
+async fn observe_cdp_inner(
+    cdp: &mut CdpClient,
+    selectors: DomSelectors,
+    include_reply: bool,
+) -> Result<Observation<(PageProbe, String)>, DomError> {
+    let is_transient =
+        |err: &DomError| matches!(err, DomError::Cdp(err) if err.is_connection_fault());
+    let timed_out = |limit: Duration| {
+        DomError::Cdp(CdpError::Timeout {
+            method: "Runtime.evaluate".into(),
+            timeout_ms: limit.as_millis() as u64,
+        })
+    };
+    let run = async {
+        let mut result = timeout(INITIAL_TIMEOUT, async {
+            if include_reply {
+                probe_page_with_reply(cdp, &selectors).await
+            } else {
+                probe_page(cdp, &selectors)
+                    .await
+                    .map(|probe| (probe, String::new()))
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err(timed_out(INITIAL_TIMEOUT)));
+        let mut recovered = false;
+        for delay in BACKOFF {
+            if !result.as_ref().err().is_some_and(&is_transient) {
+                break;
+            }
+            sleep(delay).await;
+            result = timeout(RETRY_TIMEOUT, async {
+                cdp.reconnect_for_observation(RETRY_TIMEOUT).await?;
+                if include_reply {
+                    probe_page_with_reply(cdp, &selectors).await
+                } else {
+                    probe_page(cdp, &selectors)
+                        .await
+                        .map(|probe| (probe, String::new()))
+                }
+            })
+            .await
+            .unwrap_or_else(|_| Err(timed_out(RETRY_TIMEOUT)));
+            recovered = true;
+        }
+        result.map(|value| Observation { value, recovered })
+    };
+    timeout(GRACE, run)
+        .await
+        .unwrap_or_else(|_| Err(timed_out(GRACE)))
 }
 
 #[cfg(test)]

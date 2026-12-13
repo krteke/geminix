@@ -106,11 +106,6 @@ pub(super) enum Commands {
         #[arg(long, value_enum, default_value_t = CliFormat::Json)]
         format: CliFormat,
     },
-    #[command(hide = true)]
-    DelegateWorker {
-        #[arg(long)]
-        task_id: String,
-    },
     /// Execute a sequential batch queue of delegated tasks from a JSON manifest.
     DelegateBatch(DelegateBatchArgs),
     /// Manage delegated tasks or probe Chrome CDP connectivity.

@@ -6,8 +6,9 @@ mod monitor;
 mod report;
 mod review;
 mod session;
+pub mod supervisor;
+pub mod tab_lease;
 mod watchdog;
-mod worker;
 pub mod worktree;
 
 #[cfg(test)]
@@ -22,23 +23,29 @@ pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, ru
 pub use report::update_managed_full_report;
 pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
 pub use review::{CrossReviewSummary, parse_review_findings};
-pub use session::{WorkspacePreflight, is_specific_gemini_chat_url};
-pub use worker::{run_delegate_worker, run_wait};
+pub use session::{HealthResponse, WorkspacePreflight, is_specific_gemini_chat_url};
+pub use supervisor::{
+    ApprovalPolicy, ApproveRequest, BoxFuture, DelegateStartRequest, DelegateStartResponse,
+    DelegateSupervisor, GatewayHost, HostSubmitRequest, HostSubmittedTask, NudgeRequest,
+};
+pub use tab_lease::{TabLease, TabLeaseState, TabLeaseStore};
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cdp::{CdpClient, CdpTarget, list_targets};
 use crate::gemini_dom::{DomSelectors, PageProbe, probe_page};
-use crate::local_http::{get_json, post_json};
+use crate::local_http::{LocalHttpError, get_json, post_json};
+use crate::runtime_state::validate_task_id;
 use crate::sandbox::strip_verbatim_prefix;
 use crate::task_bus::{TaskStatus, TaskTemplate};
 
 use report::emit_report;
-use watchdog::execute_delegate_internal;
+use session::{TaskEnvelope, classify_http_error};
 
 pub(crate) const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
 pub const MAX_COMPACT_REPORT_BYTES: usize = 3 * 1024;
@@ -522,15 +529,211 @@ pub async fn run_delegate_check_only(
     }
 }
 
+#[derive(Deserialize)]
+struct GatewayDelegateErrorBody {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    retry_after_sec: Option<u64>,
+}
+
+fn parse_gateway_delegate_error(err: &LocalHttpError, fallback_ctx: &str) -> DelegateError {
+    if let LocalHttpError::HttpStatus { status: _, body } = err
+        && let Ok(parsed) = serde_json::from_str::<GatewayDelegateErrorBody>(body)
+        && parsed.error.as_deref() == Some("delegate_error")
+    {
+        let kind = match parsed.kind.as_deref() {
+            Some("rate_limited") => DelegateErrorKind::RateLimited,
+            Some("gateway_unreachable") => DelegateErrorKind::GatewayUnreachable,
+            Some("workspace_conflict") => DelegateErrorKind::WorkspaceConflict,
+            Some("cdp_unavailable") => DelegateErrorKind::CdpUnavailable,
+            Some("gate_mismatch") => DelegateErrorKind::GateMismatch,
+            _ => DelegateErrorKind::LocalError,
+        };
+        let mut out = DelegateError::new(kind, parsed.message.unwrap_or_else(|| body.clone()));
+        out.retry_after_sec = parsed.retry_after_sec;
+        return out;
+    }
+    classify_http_error(err, fallback_ctx)
+}
+
+pub(super) async fn execute_delegate_via_gateway(
+    opts: DelegateOptions,
+) -> Result<Option<DelegateReport>, DelegateError> {
+    let start_req = DelegateStartRequest::from_delegate_options(&opts)?;
+    let ready_sec = start_req.ready_timeout_sec.unwrap_or(60).clamp(1, 300);
+    let attach_sec = start_req.attach_timeout_sec.unwrap_or(30).clamp(1, 120);
+    let phase1_http_timeout = Duration::from_secs(ready_sec * 2 + attach_sec * 2 + 90);
+
+    let req_payload = serde_json::to_value(&start_req)
+        .map_err(|err| DelegateError::new(DelegateErrorKind::LocalError, err.to_string()))?;
+    let started = post_json::<DelegateStartResponse>(
+        opts.port,
+        "/local/delegate",
+        &req_payload,
+        phase1_http_timeout,
+    )
+    .await
+    .map_err(|err| parse_gateway_delegate_error(&err, "starting delegated task"))?;
+
+    if let Some(report) = started.delegate_report {
+        if report.status == TaskStatus::NeedsHuman
+            && report.blockers.iter().any(|b| b.contains("Allow/Deny"))
+        {
+            eprintln!(
+                "\x07[GemiNix] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny."
+            );
+        }
+        return Ok(Some(report));
+    }
+
+    if opts.detach {
+        println!(
+            "{}",
+            json!({
+                "task_id": started.task_id,
+                "status": started.status,
+                "target_id": started.target_id,
+                "session_url": started.session_url,
+                "isolation_branch": started.isolation_branch,
+                "report_path": started.report_path,
+            })
+        );
+        return Ok(None);
+    }
+
+    let total_wait_sec = opts
+        .timeout_sec
+        .saturating_add(if opts.cross_review {
+            opts.review_timeout_sec
+        } else {
+            0
+        })
+        .saturating_add(120)
+        .clamp(10, 86_400);
+    let report = wait_for_task_report(opts.port, &started.task_id, total_wait_sec, true).await?;
+    if report.status == TaskStatus::NeedsHuman
+        && report.blockers.iter().any(|b| b.contains("Allow/Deny"))
+    {
+        eprintln!(
+            "\x07[GemiNix] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny."
+        );
+    }
+    Ok(Some(report))
+}
+
+async fn wait_for_task_report(
+    port: u16,
+    id: &str,
+    timeout_sec: u64,
+    cancel_on_ctrl_c: bool,
+) -> Result<DelegateReport, DelegateError> {
+    validate_task_id(id)
+        .map_err(|e| DelegateError::new(DelegateErrorKind::LocalError, e.to_string()))?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_sec.clamp(1, 86_400));
+    let mut seq = 0u64;
+    let mut cancel_sent = false;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(DelegateReport {
+                task_id: id.into(),
+                status: TaskStatus::TimedOut,
+                exit_code: EXIT_TIMED_OUT,
+                exit_reason: "wait_timeout".into(),
+                summary: "wait timed out; the delegated task may still be running".into(),
+                ..Default::default()
+            });
+        }
+        let interval = remaining.min(Duration::from_secs(25));
+        let url = format!(
+            "/local/tasks/{id}/wait?after_seq={seq}&timeout_ms={}",
+            interval.as_millis() as u64
+        );
+        let req_fut = get_json::<TaskEnvelope>(port, &url, interval + Duration::from_secs(2));
+        let poll_res = if cancel_on_ctrl_c && !cancel_sent {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    cancel_sent = true;
+                    let _ = post_json::<Value>(
+                        port,
+                        &format!("/local/tasks/{id}/cancel"),
+                        &json!({ "abort_inflight": true }),
+                        Duration::from_secs(8),
+                    )
+                    .await;
+                    continue;
+                }
+                res = req_fut => res,
+            }
+        } else {
+            req_fut.await
+        };
+
+        let env = match poll_res {
+            Ok(env) => env,
+            Err(LocalHttpError::Timeout(_) | LocalHttpError::Io(_))
+                if remaining > Duration::from_millis(500) =>
+            {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                continue;
+            }
+            Err(err) => return Err(classify_http_error(&err, "waiting for delegated task")),
+        };
+        seq = env.seq;
+        if let Some(report) = env.delegate_report {
+            return Ok(report);
+        }
+        if env.task.status.is_terminal() {
+            if env.task.managed {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+            let status = env.task.status;
+            let mut report = DelegateReport {
+                task_id: id.into(),
+                status,
+                exit_code: exit_code_for_status(status),
+                exit_reason: exit_reason_for_status(status).into(),
+                ..Default::default()
+            };
+            if let Some(summary) = env.task.report {
+                report.summary = summary.summary;
+                report.changed_files = summary.changed_files;
+                report.blockers = summary.blockers;
+                report.acceptance_passed = summary.acceptance_passed;
+                report.acceptance_attempts = env.task.acceptance_attempts;
+            }
+            return Ok(report);
+        }
+    }
+}
+
+pub async fn run_wait(port: u16, id: &str, timeout: u64, format: OutputFormat) -> i32 {
+    match wait_for_task_report(port, id, timeout, false).await {
+        Ok(report) => {
+            emit_report(&report, format, MAX_COMPACT_REPORT_BYTES - 1);
+            report.exit_code
+        }
+        Err(error) => {
+            if format == OutputFormat::Json {
+                println!("{}", emit_error_json(&error));
+            } else {
+                eprintln!("geminix wait: {}", error.message);
+            }
+            error.kind.exit_code()
+        }
+    }
+}
+
 pub async fn run_delegate(opts: DelegateOptions) -> i32 {
     let format = opts.format;
     let max_stdout_bytes = opts.max_stdout_bytes;
-    let result = if opts.managed.is_some() {
-        Box::pin(worker::run_managed(opts)).await
-    } else {
-        Box::pin(execute_delegate_internal(opts)).await.map(Some)
-    };
-    match result {
+    match execute_delegate_via_gateway(opts).await {
         Ok(Some(report)) => {
             emit_report(&report, format, max_stdout_bytes);
             report.exit_code

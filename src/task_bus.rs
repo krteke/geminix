@@ -918,21 +918,25 @@ impl TaskBus {
     ) -> Result<Option<TaskRecord>, TaskBusError> {
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let mut next_data = guard.data.clone();
+        let can_claim = |task: &TaskRecord| {
+            task.status.is_claimable()
+                || (task.claimed_at.is_none()
+                    && matches!(task.status, TaskStatus::AwaitingHuman | TaskStatus::Running))
+        };
         let index = match task_id {
             Some(id) => next_data
                 .tasks
                 .iter()
-                .rposition(|task| task.task_id == id && task.status.is_claimable()),
-            None => next_data
-                .tasks
-                .iter()
-                .rposition(|task| task.status.is_claimable()),
+                .rposition(|task| task.task_id == id && can_claim(task)),
+            None => next_data.tasks.iter().rposition(can_claim),
         };
         let Some(index) = index else {
             return Ok(None);
         };
         let task = &mut next_data.tasks[index];
-        let pending = task.status == TaskStatus::Pending;
+        let pending = task.status == TaskStatus::Pending
+            || (task.claimed_at.is_none()
+                && matches!(task.status, TaskStatus::AwaitingHuman | TaskStatus::Running));
         let needs_nonce =
             task.nonce.is_none() && task.template.is_some_and(TaskTemplate::is_read_only);
         let needs_exec_token = task.exec_token.is_none();
@@ -943,6 +947,8 @@ impl TaskBus {
             if pending {
                 task.status = TaskStatus::Claimed;
                 task.claimed_at = Some(timestamp.clone());
+                task.pause_reason = None;
+                task.paused_at = None;
             }
             if needs_nonce {
                 task.nonce = Some(generate_nonce());

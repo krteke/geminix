@@ -61,68 +61,84 @@ pub async fn list_targets(cdp_port: u16, timeout: Duration) -> Result<Vec<CdpTar
     Ok(get_json(cdp_port, "/json/list", timeout).await?)
 }
 
-pub async fn open_tab(cdp_port: u16, url: &str, timeout: Duration) -> Result<CdpTarget, CdpError> {
+pub fn open_tab(
+    cdp_port: u16,
+    url: &str,
+    timeout: Duration,
+) -> impl std::future::Future<Output = Result<CdpTarget, CdpError>> + Send + 'static {
     let path = format!("/json/new?{url}");
-    match put_json(cdp_port, &path, timeout).await {
-        Ok(target) => Ok(target),
-        Err(LocalHttpError::HttpStatus { status: 405, .. }) => {
-            Ok(get_json(cdp_port, &path, timeout).await?)
+    async move {
+        match put_json(cdp_port, &path, timeout).await {
+            Ok(target) => Ok(target),
+            Err(LocalHttpError::HttpStatus { status: 405, .. }) => {
+                Ok(get_json(cdp_port, &path, timeout).await?)
+            }
+            Err(error) => Err(error.into()),
         }
-        Err(error) => Err(error.into()),
     }
 }
 
-pub async fn activate_tab(
+pub fn activate_tab(
     cdp_port: u16,
     target_id: &str,
     timeout: Duration,
-) -> Result<(), CdpError> {
-    if target_id.is_empty() || target_id.contains(['/', '?', '#', ' ']) {
-        return Err(CdpError::Protocol(format!(
-            "invalid target_id: {target_id}"
-        )));
-    }
-    let resp = request_raw(
-        cdp_port,
-        "GET",
-        &format!("/json/activate/{target_id}"),
-        None,
-        timeout,
-    )
-    .await?;
-    if (200..300).contains(&resp.status) {
-        Ok(())
-    } else {
-        Err(LocalHttpError::HttpStatus {
-            status: resp.status,
-            body: resp.body,
+) -> impl std::future::Future<Output = Result<(), CdpError>> + Send + 'static {
+    let target_id = target_id.to_owned();
+    async move {
+        if target_id.is_empty() || target_id.contains(['/', '?', '#', ' ']) {
+            return Err(CdpError::Protocol(format!(
+                "invalid target_id: {target_id}"
+            )));
         }
-        .into())
+        let resp = request_raw(
+            cdp_port,
+            "GET",
+            &format!("/json/activate/{target_id}"),
+            None,
+            timeout,
+        )
+        .await?;
+        if (200..300).contains(&resp.status) {
+            Ok(())
+        } else {
+            Err(LocalHttpError::HttpStatus {
+                status: resp.status,
+                body: resp.body,
+            }
+            .into())
+        }
     }
 }
 
-pub async fn close_tab(cdp_port: u16, target_id: &str, timeout: Duration) -> Result<(), CdpError> {
-    if target_id.is_empty() || target_id.contains(['/', '?', '#', ' ']) {
-        return Err(CdpError::Protocol(format!(
-            "invalid target_id: {target_id}"
-        )));
-    }
-    let resp = request_raw(
-        cdp_port,
-        "GET",
-        &format!("/json/close/{target_id}"),
-        None,
-        timeout,
-    )
-    .await?;
-    if (200..300).contains(&resp.status) {
-        Ok(())
-    } else {
-        Err(LocalHttpError::HttpStatus {
-            status: resp.status,
-            body: resp.body,
+pub fn close_tab(
+    cdp_port: u16,
+    target_id: &str,
+    timeout: Duration,
+) -> impl std::future::Future<Output = Result<(), CdpError>> + Send + 'static {
+    let target_id = target_id.to_owned();
+    async move {
+        if target_id.is_empty() || target_id.contains(['/', '?', '#', ' ']) {
+            return Err(CdpError::Protocol(format!(
+                "invalid target_id: {target_id}"
+            )));
         }
-        .into())
+        let resp = request_raw(
+            cdp_port,
+            "GET",
+            &format!("/json/close/{target_id}"),
+            None,
+            timeout,
+        )
+        .await?;
+        if (200..300).contains(&resp.status) {
+            Ok(())
+        } else {
+            Err(LocalHttpError::HttpStatus {
+                status: resp.status,
+                body: resp.body,
+            }
+            .into())
+        }
     }
 }
 
@@ -286,46 +302,51 @@ impl CdpClient {
         Ok(())
     }
 
-    pub async fn call(
-        &self,
+    pub fn call<'a>(
+        &'a self,
         method: &str,
         params: Value,
         timeout: Duration,
-    ) -> Result<Value, CdpError> {
+    ) -> impl std::future::Future<Output = Result<Value, CdpError>> + Send + 'a {
+        let method_name = method.to_owned();
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (resp_tx, resp_rx) = oneshot::channel();
-        {
-            let mut map = self.pending.lock().map_err(|_| CdpError::Closed)?;
-            if self.closed.is_cancelled() {
+        let payload = json!({ "id": id, "method": method_name, "params": params }).to_string();
+        async move {
+            let (resp_tx, resp_rx) = oneshot::channel();
+            {
+                let mut map = self.pending.lock().map_err(|_| CdpError::Closed)?;
+                if self.closed.is_cancelled() {
+                    return Err(CdpError::Closed);
+                }
+                map.insert(id, resp_tx);
+            }
+            let _request = PendingRequest {
+                id,
+                pending: &self.pending,
+            };
+            if self.tx.send(payload).is_err() {
                 return Err(CdpError::Closed);
             }
-            map.insert(id, resp_tx);
-        }
-        let _request = PendingRequest {
-            id,
-            pending: &self.pending,
-        };
-        let payload = json!({ "id": id, "method": method, "params": params }).to_string();
-        if self.tx.send(payload).is_err() {
-            return Err(CdpError::Closed);
-        }
-        match tokio::time::timeout(timeout, resp_rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(CdpError::Closed),
-            Err(_) => Err(CdpError::Timeout {
-                method: method.to_owned(),
-                timeout_ms: timeout.as_millis() as u64,
-            }),
+            match tokio::time::timeout(timeout, resp_rx).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(CdpError::Closed),
+                Err(_) => Err(CdpError::Timeout {
+                    method: method_name,
+                    timeout_ms: timeout.as_millis() as u64,
+                }),
+            }
         }
     }
 
-    pub async fn navigate(&self, url: &str) -> Result<Value, CdpError> {
-        self.call(
-            "Page.navigate",
-            json!({ "url": url }),
-            Duration::from_secs(10),
-        )
-        .await
+    pub fn navigate<'a>(
+        &'a self,
+        url: &str,
+    ) -> impl std::future::Future<Output = Result<Value, CdpError>> + Send + 'a {
+        let params = json!({ "url": url });
+        async move {
+            self.call("Page.navigate", params, Duration::from_secs(10))
+                .await
+        }
     }
 
     pub async fn bring_to_front(&self) -> Result<(), CdpError> {
@@ -335,37 +356,41 @@ impl CdpClient {
         Ok(())
     }
 
-    pub async fn eval_json(&self, expression: &str) -> Result<Value, CdpError> {
-        let res = self
-            .call(
-                "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": true,
-                }),
-                Duration::from_secs(10),
-            )
-            .await?;
-        if let Some(details) = res.get("exceptionDetails") {
-            return Err(CdpError::JsException(details.to_string()));
+    pub fn eval_json<'a>(
+        &'a self,
+        expression: &str,
+    ) -> impl std::future::Future<Output = Result<Value, CdpError>> + Send + 'a {
+        let params = json!({
+            "expression": expression,
+            "returnByValue": true,
+            "awaitPromise": true,
+        });
+        async move {
+            let res = self
+                .call("Runtime.evaluate", params, Duration::from_secs(10))
+                .await?;
+            if let Some(details) = res.get("exceptionDetails") {
+                return Err(CdpError::JsException(details.to_string()));
+            }
+            Ok(res
+                .get("result")
+                .and_then(|r| r.get("value"))
+                .cloned()
+                .unwrap_or(Value::Null))
         }
-        Ok(res
-            .get("result")
-            .and_then(|r| r.get("value"))
-            .cloned()
-            .unwrap_or(Value::Null))
     }
 
-    pub async fn insert_text(&self, text: &str) -> Result<(), CdpError> {
-        let _ = self
-            .call(
-                "Input.insertText",
-                json!({ "text": text }),
-                Duration::from_secs(10),
-            )
-            .await?;
-        Ok(())
+    pub fn insert_text<'a>(
+        &'a self,
+        text: &str,
+    ) -> impl std::future::Future<Output = Result<(), CdpError>> + Send + 'a {
+        let params = json!({ "text": text });
+        async move {
+            let _ = self
+                .call("Input.insertText", params, Duration::from_secs(10))
+                .await?;
+            Ok(())
+        }
     }
 
     pub async fn press_key(&self, key: &str, code: &str, key_code: i64) -> Result<(), CdpError> {

@@ -15,7 +15,6 @@ use crate::task_bus::TaskTemplate;
 use super::session::{
     HealthResponse, check_gateway_health, preflight_workspace, switch_gateway_workspace,
 };
-use super::watchdog::execute_delegate_internal;
 use super::{
     DelegateError, DelegateErrorKind, EXIT_CANCELLED, EXIT_CDP_UNAVAILABLE, EXIT_COMPLETED,
     EXIT_COMPLETED_UNREPORTED, EXIT_FAILED, EXIT_GATE_MISMATCH, EXIT_GATEWAY_UNREACHABLE,
@@ -615,8 +614,8 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
         };
 
         let item_started = Instant::now();
-        match execute_delegate_internal(item_opts).await {
-            Ok(rep) => {
+        match super::execute_delegate_via_gateway(item_opts).await {
+            Ok(Some(rep)) => {
                 let code = rep.exit_code;
                 let reason = rep.exit_reason.clone();
                 if code != EXIT_COMPLETED {
@@ -640,6 +639,24 @@ pub async fn run_delegate_batch(cli: BatchCliOptions) -> i32 {
                     duration_ms: rep.duration_ms,
                     report_path: rep.report_path,
                     summary: Some(truncate_utf8(&rep.summary, 200, "…")),
+                });
+            }
+            Ok(None) => {
+                let reason = "local_error".to_owned();
+                error_codes.push(EXIT_LOCAL_ERROR);
+                if global_stop_on_error {
+                    abort_reason = Some(format!("Aborted after '{item_id}' returned no report"));
+                }
+                items_out.push(BatchItemCompact {
+                    id: item_id,
+                    index: idx,
+                    task_id: None,
+                    status: reason.clone(),
+                    exit_code: EXIT_LOCAL_ERROR,
+                    exit_reason: reason,
+                    duration_ms: item_started.elapsed().as_millis() as u64,
+                    report_path: None,
+                    summary: Some("Delegated task returned no report.".into()),
                 });
             }
             Err(err) => {

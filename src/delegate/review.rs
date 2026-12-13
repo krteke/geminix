@@ -7,7 +7,6 @@ use crate::task_bus::TaskTemplate;
 
 use super::DelegateOptions;
 use super::report::{DelegateReport, has_workspace_git_diff};
-use super::watchdog::execute_delegate_internal;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CrossReviewSummary {
@@ -164,14 +163,13 @@ pub fn parse_review_findings(text: &str) -> (Option<String>, usize, usize) {
     (verdict, blocker_count, warning_count)
 }
 
-pub(super) async fn run_cross_review(
-    primary_opts: &DelegateOptions,
+pub(super) fn should_skip_cross_review(
     primary_report: &DelegateReport,
     workspace_root: Option<&Path>,
-) -> CrossReviewSummary {
+) -> Option<CrossReviewSummary> {
     let has_git_diff = workspace_root.is_some_and(has_workspace_git_diff);
     if primary_report.changed_files.is_empty() && !has_git_diff {
-        return CrossReviewSummary {
+        return Some(CrossReviewSummary {
             status: "skipped_no_changes".into(),
             verdict: None,
             blocker_count: 0,
@@ -180,9 +178,15 @@ pub(super) async fn run_cross_review(
             review_task_id: None,
             review_chat_url: None,
             review_report_path: None,
-        };
+        });
     }
+    None
+}
 
+pub(super) fn build_cross_review_options(
+    primary_opts: &DelegateOptions,
+    primary_report: &DelegateReport,
+) -> DelegateOptions {
     let review_models = if primary_opts.review_model_candidates.is_empty() {
         primary_opts.web_model_candidates.clone()
     } else {
@@ -216,7 +220,7 @@ pub(super) async fn run_cross_review(
          - Include an explicit `VERDICT: APPROVE`, `VERDICT: CHANGES_REQUESTED`, or `VERDICT: COMMENT` in the final result."
     );
 
-    let review_opts = DelegateOptions {
+    DelegateOptions {
         prompt: review_prompt,
         constraints: vec![
             "Strictly read-only review: do NOT modify files or run mutating commands.".into(),
@@ -265,9 +269,13 @@ pub(super) async fn run_cross_review(
             .managed
             .as_ref()
             .map(|_| primary_report.task_id.clone()),
-    };
+    }
+}
 
-    match Box::pin(execute_delegate_internal(review_opts)).await {
+pub(super) fn summarize_cross_review_result(
+    res: Result<DelegateReport, super::DelegateError>,
+) -> CrossReviewSummary {
+    match res {
         Ok(rev) => {
             let combined_text = format!("{}\n{}", rev.summary, rev.blockers.join("\n"));
             let (verdict, blocker_count, warning_count) = parse_review_findings(&combined_text);
