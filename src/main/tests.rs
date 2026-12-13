@@ -296,6 +296,40 @@ fn cli_parses_read_image_and_repeatable_read_roots() {
     );
 }
 
+#[test]
+fn cli_parses_browser_start_options() {
+    let cli = Cli::try_parse_from([
+        "geminix",
+        "browser",
+        "start",
+        "--cdp-port",
+        "9333",
+        "--profile-dir",
+        "/tmp/custom-profile",
+        "--browser",
+        "/usr/bin/chromium",
+        "--url",
+        "https://gemini.google.com/app",
+        "--wait-timeout-sec",
+        "20",
+        "--format",
+        "json",
+    ])
+    .unwrap();
+    let Some(Commands::Browser {
+        action: BrowserAction::Start(args),
+    }) = cli.command
+    else {
+        panic!("expected browser start subcommand");
+    };
+    assert_eq!(args.cdp_port, 9333);
+    assert_eq!(args.profile_dir, Some(PathBuf::from("/tmp/custom-profile")));
+    assert_eq!(args.browser, Some(PathBuf::from("/usr/bin/chromium")));
+    assert_eq!(args.url, "https://gemini.google.com/app");
+    assert_eq!(args.wait_timeout_sec, 20);
+    assert!(matches!(args.format, BrowserCliFormat::Json));
+}
+
 #[tokio::test]
 async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
     let dir = tempdir().unwrap();

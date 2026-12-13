@@ -14,7 +14,7 @@ flowchart TD
     GW -->|"report_task_done -> <=3 KiB JSON + exit 0-7, 10-15"| AG
 ```
 
-**Safe-by-Default opt-in switches** (default exposes **8 tools** locked to `--root`; disabled tools are hidden and direct calls return JSON-RPC `-32601`; `/health` reports `version`, `tools`, `shell_exec`, `delegate`, `read_image`, `extra_read_roots_count`, `redaction`, `isolation_lease`, `fs_mode`, `unrestricted_fs`; `geminix doctor` verifies `/health`, delegate mode, and Chrome CDP readiness):
+**Safe-by-Default opt-in switches** (default exposes **8 tools** locked to `--root`; disabled tools are hidden and direct calls return JSON-RPC `-32601`; `/health` reports `version`, `tools`, `shell_exec`, `delegate`, `read_image`, `extra_read_roots_count`, `redaction`, `isolation_lease`, `fs_mode`, `unrestricted_fs`; `geminix browser start` launches a detached Linux Chromium instance with loopback CDP and profile lock checks; `geminix doctor` verifies `/health`, delegate mode, and Chrome CDP readiness):
 - `--enable-shell-exec` (`allow_shell_exec = true`): exposes `shell_exec` (unrestricted OS shell, no rollback).
 - `--enable-delegate` (`enable_delegate = true`): exposes local task bus + `get_pending_task` & `report_task_done` (`10` tools; `11` with shell; `12` with both shell and `read_image`).
 - `--enable-read-image` (`allow_read_image = true`): exposes the read-only `read_image` MCP tool (PNG/JPEG/WebP/GIF `ImageContent`). Kept opt-in because Gemini Web Developer Mode's cloud MCP bridge currently strips `ImageContent` blocks from MCP tool responses; use `geminix delegate --attach <FILE>` to send local images into Gemini Web's native vision pipeline, or enable `read_image` for MCP clients that render `ImageContent` directly.

@@ -1,9 +1,13 @@
+use std::path::Path;
+
 use serde::Serialize;
 
+use crate::browser::{ProfileLockStatus, inspect_profile_lock};
 use crate::gemini_dom::PageProbe;
 
 use super::{
     CdpProbeResult, DoctorCheck, DoctorCheckStatus, DoctorOptions, DoctorReport, HealthResponse,
+    default_cloudflared_config_dir,
 };
 use DoctorCheckStatus::{Fail, Pass, Skip, Warn};
 
@@ -28,14 +32,72 @@ pub(super) fn build_doctor_report(
     tunnel_res: Option<TunnelProbe>,
     cdp_res: Option<Result<CdpProbeResult, String>>,
 ) -> DoctorReport {
+    let cloudflared_dir = default_cloudflared_config_dir();
+    let profile_dir = crate::paths::AppPaths::resolve()
+        .ok()
+        .map(|paths| paths.chrome_profile_dir());
+    let profile_lock = if !opts.skip_cdp && !cdp_is_connected(cdp_res.as_ref()) {
+        profile_dir.as_deref().map(inspect_profile_lock)
+    } else {
+        None
+    };
+    build_doctor_report_with_context(
+        opts,
+        health_res,
+        tunnel_res,
+        cdp_res,
+        cloudflared_dir.as_deref(),
+        profile_dir.as_deref(),
+        profile_lock.as_ref(),
+    )
+}
+
+#[cfg(test)]
+fn build_doctor_report_with_cloudflared_dir(
+    opts: &DoctorOptions,
+    health_res: Result<HealthResponse, String>,
+    tunnel_res: Option<TunnelProbe>,
+    cdp_res: Option<Result<CdpProbeResult, String>>,
+    cloudflared_dir: Option<&Path>,
+) -> DoctorReport {
+    build_doctor_report_with_context(
+        opts,
+        health_res,
+        tunnel_res,
+        cdp_res,
+        cloudflared_dir,
+        None,
+        None,
+    )
+}
+
+fn build_doctor_report_with_context(
+    opts: &DoctorOptions,
+    health_res: Result<HealthResponse, String>,
+    tunnel_res: Option<TunnelProbe>,
+    cdp_res: Option<Result<CdpProbeResult, String>>,
+    cloudflared_dir: Option<&Path>,
+    profile_dir: Option<&Path>,
+    profile_lock: Option<&ProfileLockStatus>,
+) -> DoctorReport {
     let gateway = gateway_check(opts.port, &health_res);
     let delegate = delegate_mode_check(
         opts.skip_cdp,
         gateway.status == Pass,
         health_res.as_ref().ok(),
     );
-    let mut checks = vec![gateway, tunnel_check(tunnel_res.as_ref()), delegate];
-    append_cdp_checks(&mut checks, opts, cdp_res.as_ref());
+    let mut checks = vec![
+        gateway,
+        tunnel_check(opts.port, tunnel_res.as_ref(), cloudflared_dir),
+        delegate,
+    ];
+    append_cdp_checks(
+        &mut checks,
+        opts,
+        cdp_res.as_ref(),
+        profile_dir,
+        profile_lock,
+    );
     let ok = !checks.iter().any(|c| c.status == Fail);
     let next_steps = checks
         .iter()
@@ -54,6 +116,13 @@ pub(super) fn build_doctor_report(
         checks,
         next_steps,
     }
+}
+
+fn cdp_is_connected(cdp: Option<&Result<CdpProbeResult, String>>) -> bool {
+    matches!(
+        cdp,
+        Some(Ok(cdp)) if cdp.error.is_none() || cdp.page_tabs > 0 || cdp.gemini_tab_found
+    )
 }
 
 fn check(
@@ -107,7 +176,18 @@ fn gateway_check(port: u16, health: &Result<HealthResponse, String>) -> DoctorCh
     }
 }
 
-fn tunnel_check(tunnel: Option<&TunnelProbe>) -> DoctorCheck {
+fn existing_cloudflared_config(cloudflared_dir: Option<&Path>) -> Option<&'static str> {
+    let dir = cloudflared_dir?;
+    ["config.yml", "config.yaml"]
+        .into_iter()
+        .find(|name| dir.join(name).is_file())
+}
+
+fn tunnel_check(
+    port: u16,
+    tunnel: Option<&TunnelProbe>,
+    cloudflared_dir: Option<&Path>,
+) -> DoctorCheck {
     match tunnel.filter(|t| t.active) {
         Some(t) => {
             let provider = t.provider.as_deref().unwrap_or("unknown provider");
@@ -117,12 +197,22 @@ fn tunnel_check(tunnel: Option<&TunnelProbe>) -> DoctorCheck {
             };
             check("tunnel", Pass, detail, None)
         }
-        None => check(
-            "tunnel",
-            Warn,
-            "no local public HTTPS tunnel detected",
-            Some("Gemini Web requires a public HTTPS tunnel (localhost is not accepted). Start ngrok http 127.0.0.1:<port> or cloudflared tunnel --url http://127.0.0.1:<port>.".into()),
-        ),
+        None => {
+            let mut hint = format!(
+                "Gemini Web requires a public HTTPS tunnel (localhost is not accepted). Start `cloudflared tunnel --url http://127.0.0.1:{port}` or `ngrok http 127.0.0.1:{port}`."
+            );
+            if let Some(config_name) = existing_cloudflared_config(cloudflared_dir) {
+                hint.push_str(&format!(
+                    " Note: ~/.cloudflared/{config_name} exists and can conflict with `cloudflared` Quick Tunnels (`--url`); run your named tunnel with `cloudflared tunnel run` or pass `--config /dev/null` for a Quick Tunnel."
+                ));
+            }
+            check(
+                "tunnel",
+                Warn,
+                "no local public HTTPS tunnel detected",
+                Some(hint),
+            )
+        }
     }
 }
 
@@ -148,30 +238,56 @@ fn delegate_mode_check(
             None,
         )
     } else {
+        let allowlist = crate::paths::AppPaths::resolve()
+            .map(|paths| paths.allowlist_file().display().to_string())
+            .unwrap_or_else(|_| "$XDG_CONFIG_HOME/geminix/allowlist.toml".to_owned());
         check(
             "delegate_mode",
             Fail,
             "delegate mode is disabled on the running gateway",
-            Some("Restart the gateway with --enable-delegate (or set enable_delegate = true in allowlist.toml), or pass --skip-cdp to check Mode 1 only.".into()),
+            Some(format!(
+                "Restart the gateway with --enable-delegate (or set enable_delegate = true in {allowlist}), or pass --skip-cdp to check Mode 1 only."
+            )),
         )
     }
 }
 
-fn cdp_launch_hint(cdp_port: u16) -> String {
-    let profile = crate::paths::AppPaths::resolve()
-        .map(|paths| paths.chrome_profile_dir().display().to_string())
-        .unwrap_or_else(|_| "$HOME/.cache/geminix/chrome-profile".to_owned());
+fn cdp_launch_hint_for(cdp_port: u16, profile_dir: Option<&Path>) -> String {
+    let profile = profile_dir
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "$XDG_CACHE_HOME/geminix/chrome-profile".to_owned());
     format!(
-        "Start Chrome with remote debugging: google-chrome --remote-debugging-port={cdp_port} --user-data-dir=\"{profile}\" (Chrome 136+ requires a dedicated --user-data-dir; use google-chrome-stable, chromium, or chromium-browser if google-chrome is unavailable)."
+        "Start Chrome with remote debugging: `geminix browser start --cdp-port {cdp_port}` or manually run `google-chrome --remote-debugging-port={cdp_port} --user-data-dir=\"{profile}\"` (Chrome 136+ requires a dedicated --user-data-dir; use google-chrome-stable, chromium, or chromium-browser if google-chrome is unavailable)."
+    )
+}
+
+fn cdp_launch_hint(cdp_port: u16, profile_dir: Option<&Path>) -> String {
+    if profile_dir.is_some() {
+        return cdp_launch_hint_for(cdp_port, profile_dir);
+    }
+    let resolved = crate::paths::AppPaths::resolve()
+        .ok()
+        .map(|paths| paths.chrome_profile_dir());
+    cdp_launch_hint_for(cdp_port, resolved.as_deref())
+}
+
+fn cdp_profile_lock_conflict_hint(cdp_port: u16, profile_dir: Option<&Path>, pid: u32) -> String {
+    let profile = profile_dir
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "$XDG_CACHE_HOME/geminix/chrome-profile".to_owned());
+    format!(
+        "Chrome profile \"{profile}\" is already locked by live PID {pid} without CDP on 127.0.0.1:{cdp_port}; starting Chrome against a locked profile silently hands off via SingletonSocket and ignores --remote-debugging-port={cdp_port}. Close PID {pid} and run `geminix browser start --cdp-port {cdp_port}` (or pass a different `--profile-dir` / `--user-data-dir`)."
     )
 }
 
 fn cdp_connection_check(
     opts: &DoctorOptions,
     cdp: Option<&Result<CdpProbeResult, String>>,
+    profile_dir: Option<&Path>,
+    profile_lock: Option<&ProfileLockStatus>,
 ) -> DoctorCheck {
     let port = opts.cdp_port;
-    let (status, detail) = match cdp.filter(|_| !opts.skip_cdp) {
+    let (status, mut detail) = match cdp.filter(|_| !opts.skip_cdp) {
         Some(Ok(cdp)) if cdp.error.is_none() || cdp.page_tabs > 0 || cdp.gemini_tab_found => (
             Pass,
             format!(
@@ -190,12 +306,22 @@ fn cdp_connection_check(
         None if opts.skip_cdp => (Skip, "skipped (--skip-cdp)".into()),
         None => (Skip, "CDP connection was not probed".into()),
     };
-    check(
-        "cdp_connection",
-        status,
-        detail,
-        (status == Fail).then(|| cdp_launch_hint(port)),
-    )
+    let hint = if status == Fail {
+        if let Some(ProfileLockStatus::Live { pid, .. }) = profile_lock {
+            let profile = profile_dir
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "$XDG_CACHE_HOME/geminix/chrome-profile".to_owned());
+            detail.push_str(&format!(
+                "; profile \"{profile}\" is locked by live Chrome PID {pid} (SingletonSocket handoff suppresses --remote-debugging-port={port})"
+            ));
+            Some(cdp_profile_lock_conflict_hint(port, profile_dir, *pid))
+        } else {
+            Some(cdp_launch_hint(port, profile_dir))
+        }
+    } else {
+        None
+    };
+    check("cdp_connection", status, detail, hint)
 }
 
 fn gemini_tab_check(cdp: &CdpProbeResult) -> DoctorCheck {
@@ -315,8 +441,10 @@ fn append_cdp_checks(
     checks: &mut Vec<DoctorCheck>,
     opts: &DoctorOptions,
     cdp: Option<&Result<CdpProbeResult, String>>,
+    profile_dir: Option<&Path>,
+    profile_lock: Option<&ProfileLockStatus>,
 ) {
-    let connection = cdp_connection_check(opts, cdp);
+    let connection = cdp_connection_check(opts, cdp, profile_dir, profile_lock);
     let connected = connection.status == Pass;
     checks.push(connection);
     let Some(Ok(cdp)) = cdp.filter(|_| connected) else {
@@ -432,18 +560,24 @@ mod tests {
 
     #[test]
     fn tunnel_absence_warns_without_failing_even_when_cdp_is_skipped() {
-        let report = build_doctor_report(&options(true), healthy_gateway(false), None, None);
+        let mut opts = options(true);
+        opts.port = 4123;
+        let report = build_doctor_report_with_cloudflared_dir(
+            &opts,
+            healthy_gateway(false),
+            None,
+            None,
+            None,
+        );
         assert!(report.ok);
         assert_eq!(named_check(&report, "gateway").status, Pass);
         let tunnel = named_check(&report, "tunnel");
         assert_eq!(tunnel.status, Warn);
-        assert!(
-            tunnel
-                .hint
-                .as_deref()
-                .unwrap()
-                .contains("public HTTPS tunnel")
-        );
+        let hint = tunnel.hint.as_deref().unwrap();
+        assert!(hint.contains("public HTTPS tunnel"));
+        assert!(hint.contains("cloudflared tunnel --url http://127.0.0.1:4123"));
+        assert!(hint.contains("ngrok http 127.0.0.1:4123"));
+        assert!(!hint.contains("config.yml"));
         assert!(report.checks[2..].iter().all(|check| check.status == Skip));
         assert_eq!(report.next_steps, [tunnel.hint.clone().unwrap()]);
         assert!(
@@ -455,6 +589,25 @@ mod tests {
     }
 
     #[test]
+    fn tunnel_absence_notes_existing_cloudflared_config_conflict() {
+        for filename in ["config.yml", "config.yaml"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join(filename), "tunnel: demo\n").unwrap();
+            let report = build_doctor_report_with_cloudflared_dir(
+                &options(true),
+                healthy_gateway(false),
+                None,
+                None,
+                Some(dir.path()),
+            );
+            let hint = named_check(&report, "tunnel").hint.as_deref().unwrap();
+            assert!(hint.contains("cloudflared tunnel --url http://127.0.0.1:3006"));
+            assert!(hint.contains(filename), "{hint}");
+            assert!(hint.contains("Quick Tunnel"), "{hint}");
+        }
+    }
+
+    #[test]
     fn active_tunnel_passes_and_serializes_provider_origin_and_source() {
         let tunnel = TunnelProbe {
             active: true,
@@ -462,8 +615,13 @@ mod tests {
             public_origin: Some("https://test.ngrok-free.app".into()),
             source: Some("ngrok_api".into()),
         };
-        let report =
-            build_doctor_report(&options(true), healthy_gateway(false), Some(tunnel), None);
+        let report = build_doctor_report_with_cloudflared_dir(
+            &options(true),
+            healthy_gateway(false),
+            Some(tunnel),
+            None,
+            None,
+        );
         assert!(report.ok);
         let check = named_check(&report, "tunnel");
         assert_eq!(check.status, Pass);
@@ -490,11 +648,12 @@ mod tests {
             (Some(""), Skip),
             (None, Skip),
         ] {
-            let report = build_doctor_report(
+            let report = build_doctor_report_with_cloudflared_dir(
                 &options(false),
                 healthy_gateway(true),
                 None,
                 Some(Ok(ready_cdp(lang))),
+                None,
             );
             assert!(report.ok);
             let language = named_check(&report, "gemini_language");
@@ -523,11 +682,12 @@ mod tests {
         unreachable.probe = None;
         unreachable.error = Some("connection refused".into());
         unreachable.hint = Some("generic launch hint".into());
-        let report = build_doctor_report(
+        let report = build_doctor_report_with_cloudflared_dir(
             &options(false),
             healthy_gateway(true),
             None,
             Some(Ok(unreachable)),
+            None,
         );
         assert!(!report.ok);
         assert_eq!(named_check(&report, "gemini_language").status, Skip);
@@ -535,10 +695,16 @@ mod tests {
         assert_eq!(connection.status, Fail);
         let hint = connection.hint.as_deref().unwrap();
         assert!(hint.starts_with("Start Chrome with remote debugging:"));
+        assert!(hint.contains("geminix browser start --cdp-port 9222"));
         assert!(hint.contains("--remote-debugging-port=9222"));
         assert!(hint.contains("--user-data-dir"));
         assert!(hint.contains("google-chrome --remote-debugging-port"));
         assert!(hint.contains("chromium"));
+
+        let fallback_hint = cdp_launch_hint_for(9222, None);
+        assert!(fallback_hint.contains("geminix browser start --cdp-port 9222"));
+        assert!(fallback_hint.contains("$XDG_CACHE_HOME/geminix/chrome-profile"));
+        assert!(fallback_hint.contains("google-chrome --remote-debugging-port=9222"));
 
         let mut tab_missing = ready_cdp(None);
         tab_missing.gemini_tab_found = false;
@@ -547,10 +713,56 @@ mod tests {
         dom_error.probe = None;
         dom_error.error = Some("DOM error".into());
         for cdp in [Ok(tab_missing), Ok(dom_error), Err("CDP error".into())] {
-            let report =
-                build_doctor_report(&options(false), healthy_gateway(true), None, Some(cdp));
+            let report = build_doctor_report_with_cloudflared_dir(
+                &options(false),
+                healthy_gateway(true),
+                None,
+                Some(cdp),
+                None,
+            );
             assert!(!report.ok);
             assert_eq!(named_check(&report, "gemini_language").status, Skip);
         }
+    }
+
+    #[test]
+    fn cdp_failure_surfaces_live_profile_lock_conflict() {
+        let mut unreachable = ready_cdp(None);
+        unreachable.page_tabs = 0;
+        unreachable.gemini_tab_found = false;
+        unreachable.probe = None;
+        unreachable.error = Some("connection refused".into());
+        let profile = Path::new("/tmp/geminix/chrome-profile");
+        let lock = ProfileLockStatus::Live {
+            pid: 8842,
+            hostname: "dev-box".into(),
+            cmdline: Some("/usr/bin/google-chrome".into()),
+            socket_active: true,
+        };
+        let report = build_doctor_report_with_context(
+            &options(false),
+            healthy_gateway(true),
+            None,
+            Some(Ok(unreachable)),
+            None,
+            Some(profile),
+            Some(&lock),
+        );
+        assert!(!report.ok);
+        let connection = named_check(&report, "cdp_connection");
+        assert_eq!(connection.status, Fail);
+        assert!(connection.detail.contains("8842"), "{}", connection.detail);
+        assert!(
+            connection.detail.contains("/tmp/geminix/chrome-profile"),
+            "{}",
+            connection.detail
+        );
+        let hint = connection.hint.as_deref().unwrap();
+        assert!(hint.contains("8842"), "{hint}");
+        assert!(hint.contains("SingletonSocket"), "{hint}");
+        assert!(
+            hint.contains("geminix browser start --cdp-port 9222"),
+            "{hint}"
+        );
     }
 }

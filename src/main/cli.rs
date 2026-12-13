@@ -125,6 +125,11 @@ pub(super) enum Commands {
     },
     /// Diagnose the local gateway, public tunnel, Chrome CDP, and Gemini Web readiness.
     Doctor(DoctorArgs),
+    /// Manage the local Chromium browser instance used for Chrome CDP delegation.
+    Browser {
+        #[command(subcommand)]
+        action: BrowserAction,
+    },
     /// Install a GemiNix delegation rule for Antigravity, Claude Code, or Cursor.
     InstallRule(InstallRuleArgs),
 }
@@ -163,6 +168,40 @@ pub(super) struct InstallRuleArgs {
 pub(super) enum DoctorCliFormat {
     Text,
     Json,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub(super) enum BrowserCliFormat {
+    Text,
+    Json,
+}
+
+#[derive(Subcommand)]
+pub(super) enum BrowserAction {
+    /// Launch a detached Chromium browser with loopback CDP and a dedicated profile.
+    Start(BrowserStartArgs),
+}
+
+#[derive(Args)]
+pub(super) struct BrowserStartArgs {
+    /// Local Chrome DevTools Protocol (CDP) port.
+    #[arg(long, default_value_t = geminix::browser::DEFAULT_CDP_PORT)]
+    pub(super) cdp_port: u16,
+    /// Dedicated Chrome user-data-dir (defaults to ~/.cache/geminix/chrome-profile).
+    #[arg(long)]
+    pub(super) profile_dir: Option<PathBuf>,
+    /// Explicit Chromium/Chrome binary path or executable name (or GEMINIX_BROWSER env).
+    #[arg(long)]
+    pub(super) browser: Option<PathBuf>,
+    /// Initial URL to open when launching the browser.
+    #[arg(long, default_value = geminix::browser::DEFAULT_BROWSER_URL)]
+    pub(super) url: String,
+    /// Seconds to wait for the CDP endpoint to become reachable.
+    #[arg(long, default_value_t = geminix::browser::DEFAULT_WAIT_TIMEOUT_SEC, value_parser = clap::value_parser!(u64).range(1..=300))]
+    pub(super) wait_timeout_sec: u64,
+    /// Output format on stdout.
+    #[arg(long, value_enum, default_value_t = BrowserCliFormat::Text)]
+    pub(super) format: BrowserCliFormat,
 }
 
 #[derive(Args)]

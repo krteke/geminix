@@ -1,3 +1,4 @@
+pub mod browser;
 pub mod cdp;
 pub mod delegate;
 pub mod exec;

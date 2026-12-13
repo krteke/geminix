@@ -7,7 +7,10 @@ GemiNix 提供 **本地任务总线 + 纯 Rust CDP 闭环委派 + 服务端验�
 ### 1.1 以远程调试端口启动独立配置目录 Chrome（仅回环 `127.0.0.1`）
 
 ```bash
-# Linux
+# Linux（推荐一键启动：自动发现 Chrome/Chromium/Brave 并检测 profile 锁冲突）
+geminix browser start --cdp-port 9222
+
+# 或手动启动
 google-chrome --remote-debugging-port=9222 --user-data-dir="${XDG_CACHE_HOME:-$HOME/.cache}/geminix/chrome-profile"
 ```
 
@@ -89,7 +92,7 @@ geminix delegate-batch --batch-file .geminix/batch.json --stop-on-error --web-mo
 [PASS] tunnel: active (ngrok, https://your-domain.ngrok-free.app)
 [PASS] delegate_mode: enable_delegate=true (get_pending_task & report_task_done active)
 [FAIL] cdp_connection: cannot connect to 127.0.0.1:9222: connection refused
-  Hint: Start Chrome with remote debugging: google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.geminix-chrome-profile" (Chrome 136+ requires a dedicated --user-data-dir; use google-chrome-stable, chromium, or chromium-browser if google-chrome is unavailable).
+  Hint: Start Chrome with remote debugging: `geminix browser start --cdp-port 9222` or manually run `google-chrome --remote-debugging-port=9222 --user-data-dir="${XDG_CACHE_HOME:-$HOME/.cache}/geminix/chrome-profile"` (Chrome 136+ requires a dedicated --user-data-dir; use google-chrome-stable, chromium, or chromium-browser if google-chrome is unavailable).
 [SKIP] gemini_tab: skipped because CDP connection failed
 [SKIP] gemini_language: skipped because CDP connection failed
 [SKIP] gemini_login: skipped because CDP connection failed

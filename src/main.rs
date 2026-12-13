@@ -3,6 +3,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use clap::Parser;
+use geminix::browser::{BrowserOutputFormat, BrowserStartOptions, run_browser_start};
 use geminix::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DoctorFormat,
     DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json, parse_web_model_candidates,
@@ -403,6 +404,27 @@ async fn main() {
                 skip_cdp: args.skip_cdp,
             })
             .await;
+            std::process::exit(code);
+        }
+        Some(Commands::Browser { action }) => {
+            let code = match action {
+                BrowserAction::Start(args) => {
+                    let format = match args.format {
+                        BrowserCliFormat::Text => BrowserOutputFormat::Text,
+                        BrowserCliFormat::Json => BrowserOutputFormat::Json,
+                    };
+                    run_browser_start(
+                        BrowserStartOptions::new()
+                            .with_cdp_port(args.cdp_port)
+                            .with_profile_dir(args.profile_dir)
+                            .with_browser(args.browser)
+                            .with_url(args.url)
+                            .with_wait_timeout_sec(args.wait_timeout_sec)
+                            .with_format(format),
+                    )
+                    .await
+                }
+            };
             std::process::exit(code);
         }
         Some(Commands::InstallRule(args)) => {

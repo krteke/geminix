@@ -51,14 +51,17 @@ Produces `target/release/geminix` (Linux/macOS).
 ./target/release/geminix --root /path/to/your/project --enable-delegate                                                       # Subagent delegation (10 tools)
 ./target/release/geminix --unrestricted-fs --root /path/to/projects                                                           # Optional cross-directory browsing/editing without delegation
 ./target/release/geminix install-rule --agent antigravity --mention <AppName>                                                 # Install host-agent delegation rule (antigravity | claude | cursor)
+./target/release/geminix browser start --cdp-port 9222                                                                        # Launch detached Chromium with CDP 9222 and dedicated profile
 ./target/release/geminix doctor --port 3006 --cdp-port 9222                                                                   # One-command health check (add --skip-cdp for Mode 1 only)
 ```
 
 Keep any custom `--allowlist` outside `--root` (the default `~/.config/geminix/allowlist.toml` is already outside every project). If the key file does not exist yet, `geminix` auto-creates `~/.local/share/geminix/secret.key` on first run with `0600` permissions. In a second terminal, run `ngrok http 127.0.0.1:3006` (recommended) or `cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate`, then combine `https://<your-domain>` with the 43-char key in `secret.key`: `https://<your-domain>/mcp/<43-char-key>`.
 
-To launch Chrome 136+ with CDP 9222 and a dedicated profile:
+To launch Chrome 136+ with CDP 9222 and a dedicated profile, run `geminix browser start` (auto-discovers Chrome/Chromium/Brave on Linux, validates `SingletonLock` conflicts, and polls CDP readiness) or start Chromium manually:
 
 ```bash
+geminix browser start --cdp-port 9222
+# or manually:
 google-chrome --remote-debugging-port=9222 --user-data-dir="${XDG_CACHE_HOME:-$HOME/.cache}/geminix/chrome-profile"
 # use google-chrome-stable, chromium, or chromium-browser if google-chrome is unavailable
 ```

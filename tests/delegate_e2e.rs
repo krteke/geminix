@@ -2574,8 +2574,8 @@ async fn doctor_reports_gemini_language_without_failing_on_non_english_ui() {
 async fn doctor_detects_live_tunnel_metadata_in_mode_one() {
     let gw = GatewayGuard::spawn(false).await;
     let dir = TempDir::new().unwrap();
-    let runtime = dir.path().join(".runtime");
-    fs::create_dir(&runtime).unwrap();
+    let paths = geminix::paths::AppPaths::from_base(dir.path());
+    fs::create_dir_all(&paths.runtime_dir).unwrap();
     let metadata = json!({
         "Tunnel": {
             "Id": std::process::id(),
@@ -2583,9 +2583,10 @@ async fn doctor_detects_live_tunnel_metadata_in_mode_one() {
             "Domain": "https://tunnel.example.test/some/path?unused=yes",
         },
     });
-    fs::write(runtime.join("processes.json"), metadata.to_string()).unwrap();
+    fs::write(paths.runtime_processes_file(), metadata.to_string()).unwrap();
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_geminix"))
         .current_dir(dir.path())
+        .env("GEMINIX_RUNTIME_DIR", &paths.runtime_dir)
         .args(["doctor", "--skip-cdp", "--format", "json", "--port"])
         .arg(gw.port.to_string())
         .output()
@@ -2608,8 +2609,11 @@ async fn doctor_detects_live_tunnel_metadata_in_mode_one() {
             assert_eq!(tunnel["provider"], "cloudflared");
             assert_eq!(tunnel["public_origin"], "https://tunnel.example.test");
         }
-        // An existing local ngrok instance has priority over runtime metadata.
+        // Live ngrok / cloudflared instances have priority over runtime metadata.
         Some("ngrok_api") => assert_eq!(tunnel["provider"], "ngrok"),
+        Some("cloudflared_metrics") | Some("procfs") => {
+            assert_eq!(tunnel["provider"], "cloudflared");
+        }
         source => panic!("unexpected tunnel source: {source:?}"),
     }
 }

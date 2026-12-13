@@ -356,6 +356,213 @@ async fn cdp_events_and_attach_files_cover_primary_fallback_and_error_paths() {
     assert_eq!(trace3.lock().unwrap().intercept_calls, vec![true, false]);
 }
 
+#[derive(Default)]
+struct InterceptRejectTrace {
+    intercept_calls: Vec<bool>,
+    mouse_events: usize,
+    set_files_nodes: Vec<i64>,
+}
+
+async fn spawn_intercept_reject_mock_cdp(
+    has_file_input: bool,
+    disconnect_on_intercept: bool,
+) -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<InterceptRejectTrace>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}/devtools/page/intercept-reject");
+    let trace = std::sync::Arc::new(std::sync::Mutex::new(InterceptRejectTrace::default()));
+    let trace_clone = trace.clone();
+
+    let handle = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+            return;
+        };
+        let mut attached = false;
+        while let Some(Ok(msg)) = futures_util::StreamExt::next(&mut ws).await {
+            let tokio_tungstenite::tungstenite::Message::Text(text) = msg else {
+                continue;
+            };
+            let req: serde_json::Value = serde_json::from_str(&text).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap_or("");
+            let params = &req["params"];
+
+            let resp = match method {
+                "Page.bringToFront" | "Page.enable" | "DOM.enable" => {
+                    serde_json::json!({ "id": id, "result": {} })
+                }
+                "Page.setInterceptFileChooserDialog" => {
+                    let enabled = params
+                        .get("enabled")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    trace_clone.lock().unwrap().intercept_calls.push(enabled);
+                    if disconnect_on_intercept {
+                        let _ = futures_util::SinkExt::close(&mut ws).await;
+                        return;
+                    }
+                    serde_json::json!({
+                        "id": id,
+                        "error": {
+                            "code": -32000,
+                            "message": "file chooser interception unsupported"
+                        }
+                    })
+                }
+                "Input.dispatchMouseEvent" => {
+                    trace_clone.lock().unwrap().mouse_events += 1;
+                    serde_json::json!({ "id": id, "result": {} })
+                }
+                "DOM.getDocument" => {
+                    serde_json::json!({ "id": id, "result": { "root": { "nodeId": 1 } } })
+                }
+                "DOM.querySelector" => {
+                    let node_id = if has_file_input { 77 } else { 0 };
+                    serde_json::json!({ "id": id, "result": { "nodeId": node_id } })
+                }
+                "DOM.setFileInputFiles" => {
+                    if let Some(node_id) = params.get("nodeId").and_then(serde_json::Value::as_i64)
+                    {
+                        trace_clone.lock().unwrap().set_files_nodes.push(node_id);
+                    }
+                    attached = true;
+                    serde_json::json!({ "id": id, "result": {} })
+                }
+                "Runtime.evaluate" => {
+                    let expr = params
+                        .get("expression")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let value = if expr.contains("approval_card_visible") {
+                        serde_json::json!({
+                            "url": "https://gemini.google.com/app",
+                            "page_lang": "en-US",
+                            "ready_state": "complete",
+                            "logged_in": true,
+                            "login_redirect": false,
+                            "captcha_required": false,
+                            "rate_limited": false,
+                            "retry_after_sec": null,
+                            "input_ready": true,
+                            "send_enabled": true,
+                            "generating": false,
+                            "approval_card_visible": false,
+                            "reply_count": 0,
+                            "last_reply_len": 0,
+                            "last_reply_fingerprint": 0,
+                            "last_reply_preview": "",
+                            "last_reply": "",
+                            "ui_mode": null,
+                            "web_model": null
+                        })
+                    } else if expr.contains("preview_count") {
+                        serde_json::json!({
+                            "preview_count": if attached { 1 } else { 0 },
+                            "loading": false,
+                            "images_ready": true,
+                            "upload_error": ""
+                        })
+                    } else {
+                        serde_json::json!({ "x": 120.0, "y": 240.0, "w": 36.0, "h": 36.0 })
+                    };
+                    serde_json::json!({ "id": id, "result": { "result": { "value": value } } })
+                }
+                _ => serde_json::json!({ "id": id, "result": {} }),
+            };
+
+            if futures_util::SinkExt::send(
+                &mut ws,
+                tokio_tungstenite::tungstenite::Message::Text(resp.to_string().into()),
+            )
+            .await
+            .is_err()
+            {
+                return;
+            }
+        }
+    });
+
+    (ws_url, trace, handle)
+}
+
+#[tokio::test]
+async fn attach_files_skips_upload_click_when_intercept_protocol_fails() {
+    let selectors = geminix::gemini_dom::DomSelectors::default();
+    let files = vec![std::path::PathBuf::from("/tmp/sample.txt")];
+
+    // 1. Protocol error on setInterceptFileChooserDialog(true) skips upload clicks and uses DOM fallback.
+    let (ws_url, trace, server) = spawn_intercept_reject_mock_cdp(true, false).await;
+    let client = geminix::cdp::CdpClient::connect(&ws_url, std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    geminix::gemini_dom::attach_files(&client, &selectors, &files)
+        .await
+        .unwrap();
+    {
+        let recorded = trace.lock().unwrap();
+        assert_eq!(recorded.intercept_calls, vec![true]);
+        assert_eq!(recorded.mouse_events, 0);
+        assert_eq!(recorded.set_files_nodes, vec![77]);
+    }
+    drop(client);
+    let _ = server.await;
+
+    // 2. Protocol error with no fallback file input skips clicks and surfaces the intercept error.
+    let (ws_url, trace, server) = spawn_intercept_reject_mock_cdp(false, false).await;
+    let client = geminix::cdp::CdpClient::connect(&ws_url, std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    let err = geminix::gemini_dom::attach_files(&client, &selectors, &files)
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        matches!(err, geminix::gemini_dom::DomError::AttachmentFailed(_)),
+        "unexpected error variant: {msg}"
+    );
+    assert!(
+        msg.contains("Page.setInterceptFileChooserDialog")
+            && msg.contains("file chooser interception unsupported"),
+        "expected intercept detail in error: {msg}"
+    );
+    {
+        let recorded = trace.lock().unwrap();
+        assert_eq!(recorded.intercept_calls, vec![true]);
+        assert_eq!(recorded.mouse_events, 0);
+        assert!(recorded.set_files_nodes.is_empty());
+    }
+    drop(client);
+    let _ = server.await;
+
+    // 3. Connection fault on setInterceptFileChooserDialog(true) propagates DomError::Cdp immediately.
+    let (ws_url, trace, server) = spawn_intercept_reject_mock_cdp(true, true).await;
+    let client = geminix::cdp::CdpClient::connect(&ws_url, std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    let err = geminix::gemini_dom::attach_files(&client, &selectors, &files)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, geminix::gemini_dom::DomError::Cdp(_)),
+        "expected Cdp connection fault, got: {err}"
+    );
+    {
+        let recorded = trace.lock().unwrap();
+        assert_eq!(recorded.intercept_calls, vec![true]);
+        assert_eq!(recorded.mouse_events, 0);
+        assert!(recorded.set_files_nodes.is_empty());
+    }
+    drop(client);
+    let _ = server.await;
+}
+
 #[tokio::test]
 async fn mouse_click_retries_only_transient_mouse_moved_timeout() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

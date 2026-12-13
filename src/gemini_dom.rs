@@ -1218,76 +1218,95 @@ pub async fn attach_files(
     cdp.bring_to_front().await?;
     let baseline_preview_count = probe_attachment_status(cdp, selectors).await?.preview_count;
 
-    let _ = cdp
+    if let Err(e) = cdp
         .call("Page.enable", serde_json::json!({}), Duration::from_secs(3))
-        .await;
-    let _ = cdp
+        .await
+        && e.is_connection_fault()
+    {
+        return Err(DomError::Cdp(e));
+    }
+    if let Err(e) = cdp
         .call("DOM.enable", serde_json::json!({}), Duration::from_secs(3))
-        .await;
+        .await
+        && e.is_connection_fault()
+    {
+        return Err(DomError::Cdp(e));
+    }
 
     let mut attached = false;
+    let mut intercept_error: Option<String> = None;
     let mut events_rx = cdp.subscribe_events();
-    let _ = cdp.set_intercept_file_chooser_dialog(true).await;
-
-    let primary_res: Result<Option<i64>, DomError> = async {
-        let Some((bx, by)) = locate_upload_button_point(cdp, selectors).await? else {
-            return Ok(None);
-        };
-        cdp.click_point(bx, by).await?;
-        let mut chooser = cdp
-            .wait_for_event(
-                &mut events_rx,
-                "Page.fileChooserOpened",
-                Duration::from_millis(700),
-            )
-            .await
-            .ok();
-        if chooser.is_none() {
-            let menu_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            let mut clicked_menu = false;
-            while tokio::time::Instant::now() < menu_deadline {
-                if let Some((mx, my)) = locate_upload_menu_item_point(cdp, selectors).await? {
-                    cdp.click_point(mx, my).await?;
-                    clicked_menu = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            }
-            if clicked_menu {
-                chooser = cdp
+    match cdp.set_intercept_file_chooser_dialog(true).await {
+        Ok(()) => {
+            let primary_res: Result<Option<i64>, DomError> = async {
+                let Some((bx, by)) = locate_upload_button_point(cdp, selectors).await? else {
+                    return Ok(None);
+                };
+                cdp.click_point(bx, by).await?;
+                let mut chooser = cdp
                     .wait_for_event(
                         &mut events_rx,
                         "Page.fileChooserOpened",
-                        Duration::from_secs(5),
+                        Duration::from_millis(700),
                     )
                     .await
                     .ok();
                 if chooser.is_none() {
-                    let _ = cdp.press_key("Escape", "Escape", 27).await;
+                    let menu_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    let mut clicked_menu = false;
+                    while tokio::time::Instant::now() < menu_deadline {
+                        if let Some((mx, my)) =
+                            locate_upload_menu_item_point(cdp, selectors).await?
+                        {
+                            cdp.click_point(mx, my).await?;
+                            clicked_menu = true;
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                    }
+                    if clicked_menu {
+                        chooser = cdp
+                            .wait_for_event(
+                                &mut events_rx,
+                                "Page.fileChooserOpened",
+                                Duration::from_secs(5),
+                            )
+                            .await
+                            .ok();
+                        if chooser.is_none() {
+                            let _ = cdp.press_key("Escape", "Escape", 27).await;
+                        }
+                    } else {
+                        let _ = cdp.press_key("Escape", "Escape", 27).await;
+                    }
                 }
-            } else {
-                let _ = cdp.press_key("Escape", "Escape", 27).await;
+                Ok(chooser.and_then(|params| {
+                    params
+                        .get("backendNodeId")
+                        .and_then(serde_json::Value::as_i64)
+                }))
+            }
+            .await;
+
+            let _ = cdp.set_intercept_file_chooser_dialog(false).await;
+
+            if let Some(backend_node_id) = primary_res? {
+                cdp.set_file_input_files_by_backend_node(backend_node_id, &file_strings)
+                    .await
+                    .map_err(|e| {
+                        DomError::AttachmentFailed(format!(
+                            "DOM.setFileInputFiles (backendNodeId={backend_node_id}) failed: {e}"
+                        ))
+                    })?;
+                attached = true;
             }
         }
-        Ok(chooser.and_then(|params| {
-            params
-                .get("backendNodeId")
-                .and_then(serde_json::Value::as_i64)
-        }))
-    }
-    .await;
-
-    let _ = cdp.set_intercept_file_chooser_dialog(false).await;
-
-    if let Some(backend_node_id) = primary_res? {
-        cdp.set_file_input_files_by_backend_node(backend_node_id, &file_strings)
-            .await
-            .map_err(|e| {
-                DomError::AttachmentFailed(format!(
-                    "DOM.setFileInputFiles (backendNodeId={backend_node_id}) failed: {e}"
-                ))
-            })?;
-        attached = true;
+        Err(e) if e.is_connection_fault() => {
+            return Err(DomError::Cdp(e));
+        }
+        Err(e) => {
+            intercept_error = Some(e.to_string());
+        }
     }
 
     if !attached {
@@ -1307,9 +1326,14 @@ pub async fn attach_files(
     }
 
     if !attached {
-        return Err(DomError::AttachmentFailed(
-            "could not locate Gemini Web upload button, file chooser, or file input element".into(),
-        ));
+        let msg = if let Some(err) = intercept_error {
+            format!(
+                "Page.setInterceptFileChooserDialog(true) failed ({err}) and no fallback file input element was found"
+            )
+        } else {
+            "could not locate Gemini Web upload button, file chooser, or file input element".into()
+        };
+        return Err(DomError::AttachmentFailed(msg));
     }
 
     let timeout_secs = resolve_attach_timeout_secs();
