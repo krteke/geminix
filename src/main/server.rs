@@ -11,7 +11,9 @@ use geminix::exec::AllowlistExecutor;
 use geminix::paths::AppPaths;
 use geminix::runtime_state::RuntimeState;
 use geminix::sandbox::{ReadRootSpec, strip_verbatim_prefix};
-use geminix::task_bus::{CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError};
+use geminix::task_bus::{
+    CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError, TransitionTaskRequest,
+};
 use geminix::tools::{AgentTools, McpServer, tool_definitions_with_options};
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -363,7 +365,11 @@ pub(super) fn app_with_max_mcp_body(
         .route(
             "/local/tasks",
             post(|State(state): State<LocalAppState>, Json(req): Json<SubmitTaskRequest>| async move {
-                state.manager.submit_task(req).await.map(Json)
+                state
+                    .manager
+                    .submit_task(req, &state.server.execution_guard())
+                    .await
+                    .map(Json)
             })
             .get(|State(state): State<LocalAppState>| async move {
                 let srv = &state.server;
@@ -407,6 +413,25 @@ pub(super) fn app_with_max_mcp_body(
             }),
         )
         .route(
+            "/local/tasks/{id}/state",
+            post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, Json(req): Json<TransitionTaskRequest>| async move {
+                let srv = &state.server;
+                let Some(bus) = srv.task_bus() else {
+                    return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
+                };
+                match bus.transition_task(&id, req.status, req.reason) {
+                    Ok(record) => Ok(Json(json!({
+                        "task_id": record.task_id,
+                        "status": record.status,
+                        "seq": record.seq,
+                        "pause_reason": record.pause_reason,
+                        "paused_at": record.paused_at,
+                    }))),
+                    Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
+                }
+            }),
+        )
+        .route(
             "/local/tasks/{id}/cancel",
             post(|State(state): State<LocalAppState>, AxumPath(id): AxumPath<String>, body: Option<Json<CancelTaskRequest>>| async move {
                 let srv = &state.server;
@@ -414,13 +439,22 @@ pub(super) fn app_with_max_mcp_body(
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
                 let req = body.map(|Json(v)| v).unwrap_or_default();
-                let aborted = if req.abort_inflight { srv.execution_guard().cancel_all() } else { 0 };
                 match bus.cancel_task(&id) {
-                    Ok(record) => Ok(Json(json!({
-                        "task_id": record.task_id,
-                        "status": record.status,
-                        "aborted_inflight": aborted,
-                    }))),
+                    Ok(record) => {
+                        if record.status == geminix::task_bus::TaskStatus::Cancelled {
+                            bus.arm_revocation_barrier(&record.task_id, record.status);
+                        }
+                        let aborted = if req.abort_inflight {
+                            srv.execution_guard().cancel_all()
+                        } else {
+                            0
+                        };
+                        Ok(Json(json!({
+                            "task_id": record.task_id,
+                            "status": record.status,
+                            "aborted_inflight": aborted,
+                        })))
+                    }
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }
             }),
@@ -432,13 +466,20 @@ pub(super) fn app_with_max_mcp_body(
                 let Some(bus) = srv.task_bus() else {
                     return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "delegate mode is disabled; restart with --enable-delegate" }))));
                 };
-                let aborted = if req.abort_inflight { srv.execution_guard().cancel_all() } else { 0 };
+                let abort_inflight = req.abort_inflight;
                 match bus.finalize_task(&id, req) {
-                    Ok(record) => Ok(Json(json!({
-                        "task_id": record.task_id,
-                        "status": record.status,
-                        "aborted_inflight": aborted,
-                    }))),
+                    Ok(record) => {
+                        let aborted = if abort_inflight {
+                            srv.execution_guard().cancel_all()
+                        } else {
+                            0
+                        };
+                        Ok(Json(json!({
+                            "task_id": record.task_id,
+                            "status": record.status,
+                            "aborted_inflight": aborted,
+                        })))
+                    }
                     Err(error) => Err((task_bus_status(&error), Json(json!({ "error": error.to_string() })))),
                 }
             }),

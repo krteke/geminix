@@ -391,3 +391,73 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
     assert!(switched.allow_read_image());
     assert_eq!(switched.read_root_aliases(), vec!["@shots"]);
 }
+
+#[tokio::test]
+async fn suspended_tasks_block_workspace_switch() {
+    use geminix::task_bus::{SubmitTaskRequest, TaskStatus};
+
+    let dir = tempdir().unwrap();
+    let root1 = dir.path().join("root1");
+    let root2 = dir.path().join("root2");
+    fs::create_dir_all(&root1).unwrap();
+    fs::create_dir_all(&root2).unwrap();
+    let allowlist = dir.path().join("allowlist.toml");
+    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let key_file = dir.path().join("secret.key");
+    let protected = vec![allowlist.clone(), key_file.clone()];
+    let paths = AppPaths {
+        config_dir: dir.path().join("cfg"),
+        data_dir: dir.path().join("data"),
+        state_dir: dir.path().join("state"),
+        cache_dir: dir.path().join("cache"),
+        runtime_dir: dir.path().join("run"),
+    };
+    let tools = AgentTools::new_with_paths(
+        &root1,
+        &allowlist,
+        false,
+        protected.clone(),
+        Vec::new(),
+        false,
+        &paths,
+    )
+    .unwrap()
+    .with_delegate(true)
+    .unwrap();
+    let bus = tools.task_bus().unwrap();
+    let task = bus
+        .submit_task(
+            serde_json::from_value::<SubmitTaskRequest>(serde_json::json!({
+                "prompt": "Hold workspace while suspended"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    bus.claim_pending_task(Some(&task.task_id)).unwrap();
+
+    let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let manager = WorkspaceManager {
+        current: shared,
+        switch_lock: tokio::sync::Mutex::new(()),
+        allowlist_path: allowlist,
+        key_file_path: key_file,
+        allow_shell_exec: false,
+        enable_delegate: true,
+        allow_read_image: false,
+        unrestricted_fs: false,
+        protected_paths: protected,
+        cli_read_roots: Vec::new(),
+        allow_broad_read_root: false,
+        no_redact: false,
+        redaction_key: None,
+        runtime: None,
+        paths,
+    };
+
+    for suspended in [TaskStatus::AwaitingHuman, TaskStatus::ToolBudgetPaused] {
+        bus.transition_task(&task.task_id, suspended, Some("paused".into()))
+            .unwrap();
+        let (status, _) = manager.switch_root(&root2).await.unwrap_err();
+        assert_eq!(status, axum::http::StatusCode::CONFLICT);
+    }
+}

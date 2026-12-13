@@ -231,12 +231,20 @@ pub fn exit_code_for_status(status: TaskStatus) -> i32 {
         TaskStatus::RateLimited => EXIT_RATE_LIMITED,
         TaskStatus::Cancelled => EXIT_CANCELLED,
         TaskStatus::CompletedUnreported => EXIT_COMPLETED_UNREPORTED,
-        TaskStatus::Pending | TaskStatus::Claimed | TaskStatus::Running => EXIT_LOCAL_ERROR,
+        TaskStatus::Pending
+        | TaskStatus::Claimed
+        | TaskStatus::Running
+        | TaskStatus::AwaitingHuman
+        | TaskStatus::ToolBudgetPaused => EXIT_LOCAL_ERROR,
     }
 }
 
 pub fn exit_reason_for_status(status: TaskStatus) -> &'static str {
-    exit_reason_for_code(exit_code_for_status(status))
+    match status {
+        TaskStatus::AwaitingHuman => "awaiting_human",
+        TaskStatus::ToolBudgetPaused => "tool_budget_paused",
+        _ => exit_reason_for_code(exit_code_for_status(status)),
+    }
 }
 
 #[derive(Clone, Debug, serde::Serialize)]

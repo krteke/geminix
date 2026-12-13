@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,8 @@ pub enum TaskStatus {
     Pending,
     Claimed,
     Running,
+    AwaitingHuman,
+    ToolBudgetPaused,
     Completed,
     Failed,
     NeedsInput,
@@ -71,7 +74,34 @@ pub enum TaskStatus {
 
 impl TaskStatus {
     pub fn is_terminal(self) -> bool {
-        !matches!(self, Self::Pending | Self::Claimed | Self::Running)
+        !matches!(
+            self,
+            Self::Pending
+                | Self::Claimed
+                | Self::Running
+                | Self::AwaitingHuman
+                | Self::ToolBudgetPaused
+        )
+    }
+
+    pub fn is_suspended(self) -> bool {
+        matches!(self, Self::AwaitingHuman | Self::ToolBudgetPaused)
+    }
+
+    pub fn is_claimable(self) -> bool {
+        matches!(self, Self::Pending | Self::Claimed)
+    }
+
+    pub fn can_transition_to(self, next: Self) -> bool {
+        if self.is_terminal() {
+            return false;
+        }
+        next.is_terminal()
+            || matches!(
+                next,
+                Self::Running | Self::AwaitingHuman | Self::ToolBudgetPaused
+            )
+            || (self == Self::Pending && next == Self::Claimed)
     }
 }
 
@@ -225,6 +255,16 @@ pub struct TaskRecord {
     pub template: Option<TaskTemplate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nonce: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revocation_reason: Option<String>,
     #[serde(default)]
     pub context_files: Vec<String>,
     #[serde(default)]
@@ -303,6 +343,14 @@ pub struct CancelTaskRequest {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TransitionTaskRequest {
+    pub status: TaskStatus,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FinalizeTaskRequest {
     pub status: TaskStatus,
     #[serde(default)]
@@ -355,8 +403,19 @@ struct TaskStoreData {
 
 struct BusState {
     data: TaskStoreData,
-    heartbeat: McpHeartbeat,
+    heartbeats: HashMap<String, McpHeartbeat>,
+    unbound_heartbeat: McpHeartbeat,
+    revoked_mutation_barrier: Option<(String, TaskStatus)>,
     seq: u64,
+}
+
+impl BusState {
+    fn prune_heartbeats(&mut self) {
+        let tasks = &self.data.tasks;
+        self.heartbeats.retain(|id, hb| {
+            hb.in_flight_calls > 0 || tasks.iter().any(|task| task.task_id == *id)
+        });
+    }
 }
 
 pub struct TaskBus {
@@ -397,7 +456,9 @@ impl TaskBus {
             storage_path,
             state: Mutex::new(BusState {
                 data,
-                heartbeat: McpHeartbeat::default(),
+                heartbeats: HashMap::new(),
+                unbound_heartbeat: McpHeartbeat::default(),
+                revoked_mutation_barrier: None,
                 seq: initial_seq,
             }),
             notify_tx,
@@ -416,6 +477,7 @@ impl TaskBus {
             let guard = self.state.get_mut().expect("task bus mutex poisoned");
             guard.data = data;
             guard.seq = guard.data.tasks.iter().map(|t| t.seq).max().unwrap_or(0);
+            guard.prune_heartbeats();
             self.notify_tx.send_replace(guard.seq);
         }
         self.storage_path = path;
@@ -444,23 +506,45 @@ impl TaskBus {
     }
 
     pub fn active_write_fence(&self) -> Result<WriteFence, TaskBusError> {
+        self.write_fence_for_binding(None)
+    }
+
+    pub fn write_fence_for_binding(
+        &self,
+        task_id: Option<&str>,
+    ) -> Result<WriteFence, TaskBusError> {
         let guard = self.state.lock().expect("task bus mutex poisoned");
-        match guard
-            .data
-            .tasks
-            .iter()
-            .rev()
-            .find(|task| !task.status.is_terminal())
-        {
+        let task = match task_id {
+            Some(id) => guard
+                .data
+                .tasks
+                .iter()
+                .rev()
+                .find(|task| task.task_id == id && !task.status.is_terminal()),
+            None => guard
+                .data
+                .tasks
+                .iter()
+                .rev()
+                .find(|task| !task.status.is_terminal()),
+        };
+        match task {
             Some(task) => task_write_fence(&task.allowed_write_globs, &task.forbidden_paths),
             None => Ok(WriteFence::default()),
         }
     }
 
-    pub(crate) fn check_mutation(
+    pub fn arm_revocation_barrier(&self, task_id: impl Into<String>, status: TaskStatus) {
+        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        guard.revoked_mutation_barrier = Some((task_id.into(), status));
+    }
+
+    pub(crate) fn validate_call_binding(
         &self,
-        isolation_branch: Option<&str>,
-    ) -> Result<(), &'static str> {
+        task_id: Option<&str>,
+        exec_token: Option<&str>,
+        allow_idempotent_completed: bool,
+    ) -> Result<Option<String>, String> {
         let guard = self.state.lock().expect("task bus mutex poisoned");
         let active = guard
             .data
@@ -468,23 +552,185 @@ impl TaskBus {
             .iter()
             .rev()
             .find(|task| !task.status.is_terminal());
+
+        if task_id.is_none() && exec_token.is_none() {
+            return Ok(active.map(|task| task.task_id.clone()));
+        }
+
+        if allow_idempotent_completed
+            && let Some(req_id) = task_id
+            && let Some(found) = guard
+                .data
+                .tasks
+                .iter()
+                .rev()
+                .find(|task| task.task_id == req_id)
+            && found.status == TaskStatus::Completed
+        {
+            if let Some(token) = exec_token
+                && found.exec_token.as_deref() != Some(token)
+            {
+                return Err("exec_token does not match delegated task".to_owned());
+            }
+            return Ok(Some(found.task_id.clone()));
+        }
+
+        let Some(task) = active else {
+            if let Some(req_id) = task_id
+                && let Some(found) = guard.data.tasks.iter().rev().find(|t| t.task_id == req_id)
+            {
+                return Err(format!(
+                    "delegated task {req_id} was terminated ({:?})",
+                    found.status
+                ));
+            }
+            if let Some((revoked_id, status)) = &guard.revoked_mutation_barrier {
+                return Err(format!(
+                    "delegated task {revoked_id} was terminated ({status:?})"
+                ));
+            }
+            return Err("no active delegated task matches the provided binding".to_owned());
+        };
+
+        if let Some(req_id) = task_id
+            && task.task_id != req_id
+        {
+            if let Some(found) = guard.data.tasks.iter().rev().find(|t| t.task_id == req_id) {
+                return Err(format!(
+                    "delegated task {req_id} was terminated ({:?})",
+                    found.status
+                ));
+            }
+            return Err(format!(
+                "delegated task {req_id} is not the active task ({})",
+                task.task_id
+            ));
+        }
+        if let Some(token) = exec_token
+            && task.exec_token.as_deref() != Some(token)
+        {
+            return Err("exec_token does not match the active delegated task".to_owned());
+        }
+        if task.status.is_suspended() {
+            return Err(format!(
+                "delegated task {} is suspended ({:?})",
+                task.task_id, task.status
+            ));
+        }
+        Ok(Some(task.task_id.clone()))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn check_mutation(&self, isolation_branch: Option<&str>) -> Result<(), String> {
+        self.check_mutation_for_binding(isolation_branch, None, None)
+    }
+
+    pub(crate) fn check_mutation_for_binding(
+        &self,
+        isolation_branch: Option<&str>,
+        task_id: Option<&str>,
+        exec_token: Option<&str>,
+    ) -> Result<(), String> {
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let active = guard
+            .data
+            .tasks
+            .iter()
+            .rev()
+            .find(|task| !task.status.is_terminal());
+
+        if task_id.is_some() || exec_token.is_some() {
+            let Some(task) = active else {
+                if let Some(req_id) = task_id
+                    && let Some(found) = guard.data.tasks.iter().rev().find(|t| t.task_id == req_id)
+                {
+                    return Err(format!(
+                        "delegated task {req_id} was terminated ({:?})",
+                        found.status
+                    ));
+                }
+                if let Some((revoked_id, status)) = &guard.revoked_mutation_barrier {
+                    return Err(format!(
+                        "delegated task {revoked_id} was terminated ({status:?})"
+                    ));
+                }
+                return Err("no active delegated task matches the provided binding".to_owned());
+            };
+            if let Some(req_id) = task_id
+                && task.task_id != req_id
+            {
+                if let Some(found) = guard.data.tasks.iter().rev().find(|t| t.task_id == req_id) {
+                    return Err(format!(
+                        "delegated task {req_id} was terminated ({:?})",
+                        found.status
+                    ));
+                }
+                return Err(format!(
+                    "delegated task {req_id} is not the active task ({})",
+                    task.task_id
+                ));
+            }
+            if let Some(token) = exec_token
+                && task.exec_token.as_deref() != Some(token)
+            {
+                return Err("exec_token does not match the active delegated task".to_owned());
+            }
+            if task.status.is_suspended() {
+                return Err(format!(
+                    "delegated task {} is suspended ({:?})",
+                    task.task_id, task.status
+                ));
+            }
+            if task.template.is_some_and(TaskTemplate::is_read_only) {
+                return Err(
+                    "read-only delegated tasks cannot mutate the workspace or run mutating commands"
+                        .to_owned(),
+                );
+            }
+            if let Some(branch) = isolation_branch
+                && task.isolation_branch.as_deref() != Some(branch)
+            {
+                return Err("isolated workspace is awaiting review or cleanup".to_owned());
+            }
+            return Ok(());
+        }
+
         if let Some(branch) = isolation_branch {
             return match active {
                 Some(task)
                     if task.isolation_branch.as_deref() == Some(branch)
+                        && !task.status.is_suspended()
                         && !task.template.is_some_and(TaskTemplate::is_read_only) =>
                 {
                     Ok(())
                 }
-                _ => Err("isolated workspace is awaiting review or cleanup"),
+                Some(task) if task.status.is_suspended() => Err(format!(
+                    "delegated task {} is suspended ({:?})",
+                    task.task_id, task.status
+                )),
+                _ => Err("isolated workspace is awaiting review or cleanup".to_owned()),
             };
         }
-        if active.is_some_and(|task| task.template.is_some_and(TaskTemplate::is_read_only)) {
-            return Err(
-                "read-only delegated tasks cannot mutate the workspace or run mutating commands",
-            );
+
+        match active {
+            Some(task) if task.template.is_some_and(TaskTemplate::is_read_only) => Err(
+                "read-only delegated tasks cannot mutate the workspace or run mutating commands"
+                    .to_owned(),
+            ),
+            Some(task) if task.status.is_suspended() => Err(format!(
+                "delegated task {} is suspended ({:?})",
+                task.task_id, task.status
+            )),
+            Some(_) => Ok(()),
+            None => {
+                if let Some((revoked_id, status)) = &guard.revoked_mutation_barrier {
+                    return Err(format!(
+                        "delegated task {revoked_id} was terminated ({status:?})"
+                    ));
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     fn report_summary(&self, text: &str) -> String {
@@ -570,6 +816,7 @@ impl TaskBus {
         let timestamp = now();
         let mut next_seq = guard.seq;
 
+        let mut force_revoked = None;
         if let Some(active) = next_data
             .tasks
             .iter_mut()
@@ -583,7 +830,10 @@ impl TaskBus {
             active.status = TaskStatus::Cancelled;
             active.updated_at = timestamp.clone();
             active.completed_at = Some(timestamp.clone());
+            active.revoked_at = Some(timestamp.clone());
+            active.revocation_reason = Some("superseded by force submit".into());
             active.seq = next_seq;
+            force_revoked = Some((active.task_id.clone(), TaskStatus::Cancelled));
         }
 
         next_seq = next_seq.saturating_add(1);
@@ -609,6 +859,11 @@ impl TaskBus {
                 .template
                 .filter(|t| t.is_read_only())
                 .map(|_| generate_nonce()),
+            exec_token: Some(generate_exec_token()),
+            pause_reason: None,
+            paused_at: None,
+            revoked_at: None,
+            revocation_reason: None,
             context_files: req.context_files,
             allowed_write_globs: req.allowed_write_globs,
             forbidden_paths: req.forbidden_paths,
@@ -644,10 +899,16 @@ impl TaskBus {
         self.persist(&next_data)?;
         guard.data = next_data;
         guard.seq = next_seq;
-        guard.heartbeat.total_calls_for_task = 0;
-        guard.heartbeat.last_tool_name = None;
-        guard.heartbeat.last_activity_at = None;
-        guard.heartbeat.recent_tools.clear();
+        guard
+            .heartbeats
+            .insert(record.task_id.clone(), McpHeartbeat::default());
+        guard.prune_heartbeats();
+        if let Some(revoked) = force_revoked {
+            guard.revoked_mutation_barrier = Some(revoked);
+        }
+        if !record.template.is_some_and(TaskTemplate::is_read_only) {
+            guard.revoked_mutation_barrier = None;
+        }
         let _ = self.notify_tx.send(next_seq);
         Ok(record)
     }
@@ -661,11 +922,11 @@ impl TaskBus {
             Some(id) => next_data
                 .tasks
                 .iter()
-                .rposition(|task| task.task_id == id && !task.status.is_terminal()),
+                .rposition(|task| task.task_id == id && task.status.is_claimable()),
             None => next_data
                 .tasks
                 .iter()
-                .rposition(|task| !task.status.is_terminal()),
+                .rposition(|task| task.status.is_claimable()),
         };
         let Some(index) = index else {
             return Ok(None);
@@ -674,8 +935,10 @@ impl TaskBus {
         let pending = task.status == TaskStatus::Pending;
         let needs_nonce =
             task.nonce.is_none() && task.template.is_some_and(TaskTemplate::is_read_only);
+        let needs_exec_token = task.exec_token.is_none();
+        let dirty = pending || needs_nonce || needs_exec_token;
         let next_seq = guard.seq.saturating_add(1);
-        if pending || needs_nonce {
+        if dirty {
             let timestamp = now();
             if pending {
                 task.status = TaskStatus::Claimed;
@@ -684,17 +947,69 @@ impl TaskBus {
             if needs_nonce {
                 task.nonce = Some(generate_nonce());
             }
+            if needs_exec_token {
+                task.exec_token = Some(generate_exec_token());
+            }
             task.updated_at = timestamp;
             task.seq = next_seq;
         }
         let record = task.clone();
-        if pending || needs_nonce {
+        if dirty {
             self.persist(&next_data)?;
             guard.data = next_data;
             guard.seq = next_seq;
             let _ = self.notify_tx.send(next_seq);
         }
         Ok(Some(record))
+    }
+
+    pub fn transition_task(
+        &self,
+        task_id: &str,
+        target: TaskStatus,
+        reason: Option<String>,
+    ) -> Result<TaskRecord, TaskBusError> {
+        if !matches!(
+            target,
+            TaskStatus::Running | TaskStatus::AwaitingHuman | TaskStatus::ToolBudgetPaused
+        ) {
+            return Err(TaskBusError::InvalidInput(format!(
+                "transition target must be running, awaiting_human, or tool_budget_paused, got {target:?}"
+            )));
+        }
+        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut next_data = guard.data.clone();
+        let index = next_data
+            .tasks
+            .iter()
+            .rposition(|task| task.task_id == task_id)
+            .ok_or_else(|| TaskBusError::NotFound(task_id.to_owned()))?;
+        let current = next_data.tasks[index].status;
+        if !current.can_transition_to(target) {
+            return Err(TaskBusError::Conflict(format!(
+                "cannot transition task {task_id} from {current:?} to {target:?}"
+            )));
+        }
+        let timestamp = now();
+        let next_seq = guard.seq.saturating_add(1);
+        let task = &mut next_data.tasks[index];
+        task.status = target;
+        task.updated_at = timestamp.clone();
+        task.seq = next_seq;
+        if target.is_suspended() {
+            task.paused_at = Some(timestamp);
+            task.pause_reason = reason
+                .map(|r| self.redactor().redact(TextKind::Source, &r))
+                .filter(|r| !r.trim().is_empty());
+        } else {
+            task.pause_reason = None;
+        }
+        let record = task.clone();
+        self.persist(&next_data)?;
+        guard.data = next_data;
+        guard.seq = next_seq;
+        let _ = self.notify_tx.send(next_seq);
+        Ok(record)
     }
 
     pub fn report_task_done(
@@ -753,6 +1068,9 @@ impl TaskBus {
         self.persist(&next_data)?;
         guard.data = next_data;
         guard.seq = next_seq;
+        if target_status == TaskStatus::Completed {
+            guard.revoked_mutation_barrier = None;
+        }
         let _ = self.notify_tx.send(next_seq);
         Ok(record)
     }
@@ -820,6 +1138,7 @@ impl TaskBus {
         self.persist(&next_data)?;
         guard.data = next_data;
         guard.seq = next_seq;
+        guard.revoked_mutation_barrier = None;
         let _ = self.notify_tx.send(next_seq);
         Ok(record)
     }
@@ -918,7 +1237,8 @@ impl TaskBus {
             .iter()
             .rposition(|task| task.task_id == task_id)
             .ok_or_else(|| TaskBusError::NotFound(task_id.to_owned()))?;
-        if next_data.tasks[index].status.is_terminal() {
+        let previous = next_data.tasks[index].status;
+        if previous.is_terminal() {
             return Ok(next_data.tasks[index].clone());
         }
         let timestamp = now();
@@ -926,12 +1246,17 @@ impl TaskBus {
         let task = &mut next_data.tasks[index];
         task.status = TaskStatus::Cancelled;
         task.updated_at = timestamp.clone();
-        task.completed_at = Some(timestamp);
+        task.completed_at = Some(timestamp.clone());
+        task.revoked_at = Some(timestamp);
+        task.revocation_reason = Some("cancelled".into());
         task.seq = next_seq;
         let record = task.clone();
         self.persist(&next_data)?;
         guard.data = next_data;
         guard.seq = next_seq;
+        if previous != TaskStatus::Pending {
+            guard.revoked_mutation_barrier = Some((record.task_id.clone(), TaskStatus::Cancelled));
+        }
         let _ = self.notify_tx.send(next_seq);
         Ok(record)
     }
@@ -955,18 +1280,26 @@ impl TaskBus {
             .rposition(|task| task.task_id == task_id)
             .ok_or_else(|| TaskBusError::NotFound(task_id.to_owned()))?;
         let current = next_data.tasks[index].status;
-        // A browser confirmation card can be observed concurrently with an MCP report.
-        let approval_override =
-            req.approval_card && req.status == TaskStatus::NeedsHuman && current != req.status;
-        if current.is_terminal() && !approval_override {
+        if current.is_terminal() {
             return Ok(next_data.tasks[index].clone());
         }
         let timestamp = now();
         let next_seq = guard.seq.saturating_add(1);
+        let revokes = is_revocation_status(req.status);
         let task = &mut next_data.tasks[index];
         task.status = req.status;
         task.updated_at = timestamp.clone();
         task.completed_at = Some(timestamp.clone());
+        if revokes {
+            task.revoked_at = Some(timestamp.clone());
+            task.revocation_reason = req
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| Some(format!("finalized as {:?}", req.status)));
+        }
         task.seq = next_seq;
         if req.summary.is_some()
             || !req.changed_files.is_empty()
@@ -996,6 +1329,11 @@ impl TaskBus {
         self.persist(&next_data)?;
         guard.data = next_data;
         guard.seq = next_seq;
+        if revokes {
+            guard.revoked_mutation_barrier = Some((record.task_id.clone(), req.status));
+        } else if req.status == TaskStatus::Completed {
+            guard.revoked_mutation_barrier = None;
+        }
         let _ = self.notify_tx.send(next_seq);
         Ok(record)
     }
@@ -1010,9 +1348,10 @@ impl TaskBus {
             .find(|task| task.task_id == task_id)
             .cloned()
             .ok_or_else(|| TaskBusError::NotFound(task_id.to_owned()))?;
+        let mcp_heartbeat = guard.heartbeats.get(task_id).cloned().unwrap_or_default();
         Ok(TaskSnapshot {
             task,
-            mcp_heartbeat: guard.heartbeat.clone(),
+            mcp_heartbeat,
             seq: guard.seq,
         })
     }
@@ -1020,15 +1359,21 @@ impl TaskBus {
     pub fn latest_task(&self) -> Option<TaskSnapshot> {
         let guard = self.state.lock().expect("task bus mutex poisoned");
         let task = guard.data.tasks.last().cloned()?;
+        let mcp_heartbeat = guard
+            .heartbeats
+            .get(&task.task_id)
+            .cloned()
+            .unwrap_or_default();
         Some(TaskSnapshot {
             task,
-            mcp_heartbeat: guard.heartbeat.clone(),
+            mcp_heartbeat,
             seq: guard.seq,
         })
     }
 
     pub fn public_snapshot(&self, mut snapshot: TaskSnapshot) -> TaskSnapshot {
         Self::redact_task(&self.redactor(), &mut snapshot.task);
+        snapshot.task.exec_token = None;
         snapshot
     }
 
@@ -1040,6 +1385,12 @@ impl TaskBus {
         redactor.redact_list(TextKind::Source, &mut task.context_files);
         if let Some(feedback) = &mut task.review_feedback {
             *feedback = redactor.redact(TextKind::Source, feedback);
+        }
+        if let Some(reason) = &mut task.pause_reason {
+            *reason = redactor.redact(TextKind::Source, reason);
+        }
+        if let Some(reason) = &mut task.revocation_reason {
+            *reason = redactor.redact(TextKind::Source, reason);
         }
         if let Some(report) = &mut task.report {
             report.summary = redactor.redact(TextKind::Source, &report.summary);
@@ -1087,22 +1438,23 @@ impl TaskBus {
         }
     }
 
-    pub fn on_tool_start(&self, tool_name: &str) {
+    pub fn on_tool_start(&self, tool_name: &str, task_id: Option<String>) {
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let timestamp = now();
-        guard.heartbeat.in_flight_calls = guard.heartbeat.in_flight_calls.saturating_add(1);
-        guard.heartbeat.last_tool_name = Some(tool_name.to_owned());
-        guard.heartbeat.last_activity_at = Some(timestamp.clone());
         let mut should_notify = false;
-        if let Some(index) = guard
-            .data
-            .tasks
-            .iter()
-            .rposition(|task| !task.status.is_terminal())
-        {
-            guard.heartbeat.total_calls_for_task =
-                guard.heartbeat.total_calls_for_task.saturating_add(1);
-            if guard.data.tasks[index].status == TaskStatus::Claimed
+        let known_task_index = task_id
+            .as_deref()
+            .and_then(|id| guard.data.tasks.iter().rposition(|task| task.task_id == id));
+        let bound_id =
+            task_id.filter(|id| known_task_index.is_some() || guard.heartbeats.contains_key(id));
+        if let Some(id) = bound_id {
+            let hb = guard.heartbeats.entry(id).or_default();
+            hb.in_flight_calls = hb.in_flight_calls.saturating_add(1);
+            hb.total_calls_for_task = hb.total_calls_for_task.saturating_add(1);
+            hb.last_tool_name = Some(tool_name.to_owned());
+            hb.last_activity_at = Some(timestamp.clone());
+            if let Some(index) = known_task_index
+                && guard.data.tasks[index].status == TaskStatus::Claimed
                 && tool_name != "get_pending_task"
                 && tool_name != "report_task_done"
             {
@@ -1115,30 +1467,66 @@ impl TaskBus {
                 // Avoid sync fsync under std::sync::Mutex on Tokio async worker threads.
                 should_notify = true;
             }
+        } else {
+            guard.unbound_heartbeat.in_flight_calls =
+                guard.unbound_heartbeat.in_flight_calls.saturating_add(1);
+            guard.unbound_heartbeat.total_calls_for_task = guard
+                .unbound_heartbeat
+                .total_calls_for_task
+                .saturating_add(1);
+            guard.unbound_heartbeat.last_tool_name = Some(tool_name.to_owned());
+            guard.unbound_heartbeat.last_activity_at = Some(timestamp);
         }
         if should_notify {
             let _ = self.notify_tx.send(guard.seq);
         }
     }
 
-    pub fn on_tool_finish(&self, tool_name: &str, ok: bool, duration_ms: u64) {
+    pub fn on_tool_finish(
+        &self,
+        tool_name: &str,
+        task_id: Option<String>,
+        ok: bool,
+        duration_ms: u64,
+    ) {
         let mut guard = self.state.lock().expect("task bus mutex poisoned");
         let timestamp = now();
-        guard.heartbeat.in_flight_calls = guard.heartbeat.in_flight_calls.saturating_sub(1);
-        guard.heartbeat.last_tool_name = Some(tool_name.to_owned());
-        guard.heartbeat.last_activity_at = Some(timestamp.clone());
-        guard.heartbeat.recent_tools.push(ToolTrace {
+        let trace = ToolTrace {
             tool: tool_name.to_owned(),
             ok,
             duration_ms,
-            timestamp,
-        });
-        let excess = guard
-            .heartbeat
-            .recent_tools
-            .len()
-            .saturating_sub(MAX_RECENT_TOOLS);
-        guard.heartbeat.recent_tools.drain(..excess);
+            timestamp: timestamp.clone(),
+        };
+        let mut prune = false;
+        if let Some(id) = task_id.as_deref()
+            && let Some(hb) = guard.heartbeats.get_mut(id)
+        {
+            hb.in_flight_calls = hb.in_flight_calls.saturating_sub(1);
+            hb.last_tool_name = Some(tool_name.to_owned());
+            hb.last_activity_at = Some(timestamp);
+            hb.recent_tools.push(trace);
+            let excess = hb.recent_tools.len().saturating_sub(MAX_RECENT_TOOLS);
+            hb.recent_tools.drain(..excess);
+            prune = hb.in_flight_calls == 0;
+        } else {
+            guard.unbound_heartbeat.in_flight_calls =
+                guard.unbound_heartbeat.in_flight_calls.saturating_sub(1);
+            guard.unbound_heartbeat.last_tool_name = Some(tool_name.to_owned());
+            guard.unbound_heartbeat.last_activity_at = Some(timestamp);
+            guard.unbound_heartbeat.recent_tools.push(trace);
+            let excess = guard
+                .unbound_heartbeat
+                .recent_tools
+                .len()
+                .saturating_sub(MAX_RECENT_TOOLS);
+            guard.unbound_heartbeat.recent_tools.drain(..excess);
+        }
+        if prune {
+            guard.prune_heartbeats();
+        }
+        let next_seq = guard.seq.saturating_add(1);
+        guard.seq = next_seq;
+        let _ = self.notify_tx.send(next_seq);
     }
 
     pub fn active_task_id(&self) -> Option<String> {
@@ -1153,12 +1541,21 @@ impl TaskBus {
     }
 
     pub fn in_flight_calls(&self) -> usize {
-        self.state
-            .lock()
-            .expect("task bus mutex poisoned")
-            .heartbeat
-            .in_flight_calls
+        let guard = self.state.lock().expect("task bus mutex poisoned");
+        let bound: usize = guard.heartbeats.values().map(|hb| hb.in_flight_calls).sum();
+        bound.saturating_add(guard.unbound_heartbeat.in_flight_calls)
     }
+}
+
+fn is_revocation_status(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Cancelled
+            | TaskStatus::TimedOut
+            | TaskStatus::NeedsHuman
+            | TaskStatus::Failed
+            | TaskStatus::RateLimited
+    )
 }
 fn task_write_fence(allowed: &[String], forbidden: &[String]) -> Result<WriteFence, TaskBusError> {
     WriteFence::new(allowed.iter().cloned(), forbidden.iter().cloned())
@@ -1223,6 +1620,12 @@ fn generate_nonce() -> String {
     let mut bytes = [0u8; 8];
     rand::fill(&mut bytes);
     format!("{:016x}", u64::from_be_bytes(bytes))
+}
+
+fn generate_exec_token() -> String {
+    let mut bytes = [0u8; 16];
+    rand::fill(&mut bytes);
+    format!("{:032x}", u128::from_be_bytes(bytes))
 }
 
 fn now() -> String {
@@ -1310,6 +1713,7 @@ mod tests {
                 bus.check_mutation(None),
                 Err(
                     "read-only delegated tasks cannot mutate the workspace or run mutating commands"
+                        .to_owned()
                 )
             );
             bus.claim_pending_task(Some(&task.task_id)).unwrap();
@@ -1365,24 +1769,54 @@ mod tests {
     }
 
     #[test]
-    fn detected_approval_card_overrides_a_concurrent_completion() {
+    fn completed_task_is_not_overridden_by_approval_card_finalize() {
         let temp = tempdir().unwrap();
         let state = tempdir().unwrap();
         let bus = TaskBus::load_at(temp.path(), state.path().join("tasks.json")).unwrap();
         let id = bus.submit_task(sample_req("Build", false)).unwrap().task_id;
-        for (request, expected) in [
-            (r#"{"status":"completed"}"#, TaskStatus::Completed),
-            (r#"{"status":"needs_human"}"#, TaskStatus::Completed),
-            (
-                r#"{"status":"needs_human","approval_card":true,"summary":"Allow/Deny card"}"#,
-                TaskStatus::NeedsHuman,
-            ),
-            (r#"{"status":"completed"}"#, TaskStatus::NeedsHuman),
+        let completed = bus
+            .record_acceptance_pass_and_complete(
+                &id,
+                AcceptanceRecordInput {
+                    total_duration_ms: 12,
+                    results: vec![AcceptanceCommandResult {
+                        command: "preset:cargo_check".into(),
+                        passed: true,
+                        exit_code: Some(0),
+                        timed_out: false,
+                        duration_ms: 12,
+                        output_tail: "ok".into(),
+                    }],
+                    summary: "Built cleanly".into(),
+                    changed_files: vec!["src/lib.rs".into()],
+                    verification: Some("cargo check".into()),
+                    blockers: vec![],
+                    questions: vec![],
+                    risk_points: vec![],
+                    symbol_summary: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(completed.status, TaskStatus::Completed);
+        assert_eq!(
+            completed.report.as_ref().and_then(|r| r.acceptance_passed),
+            Some(true)
+        );
+
+        for request in [
+            r#"{"status":"needs_human","approval_card":true,"summary":"Allow/Deny card"}"#,
+            r#"{"status":"needs_human"}"#,
+            r#"{"status":"cancelled"}"#,
+            r#"{"status":"timed_out"}"#,
         ] {
             let finalized = bus
                 .finalize_task(&id, serde_json::from_str(request).unwrap())
                 .unwrap();
-            assert_eq!(finalized.status, expected);
+            assert_eq!(finalized.status, TaskStatus::Completed);
+            assert_eq!(
+                finalized.report.as_ref().and_then(|r| r.acceptance_passed),
+                Some(true)
+            );
         }
         assert!(bus.active_task_id().is_none());
     }
@@ -1477,16 +1911,173 @@ mod tests {
         let bus = TaskBus::load_at(temp.path(), state.path().join("tasks.json")).unwrap();
         let task = bus.submit_task(sample_req("Analyze", false)).unwrap();
         bus.claim_pending_task(None).unwrap();
-        bus.on_tool_start("code_search");
+        bus.on_tool_start("code_search", Some(task.task_id.clone()));
         assert_eq!(bus.in_flight_calls(), 1);
         let snap = bus.get_task(&task.task_id).unwrap();
         assert_eq!(snap.task.status, TaskStatus::Running);
         assert_eq!(snap.mcp_heartbeat.total_calls_for_task, 1);
-        bus.on_tool_finish("code_search", true, 42);
+        bus.on_tool_finish("code_search", Some(task.task_id.clone()), true, 42);
         assert_eq!(bus.in_flight_calls(), 0);
         let snap = bus.get_task(&task.task_id).unwrap();
         assert_eq!(snap.mcp_heartbeat.recent_tools.len(), 1);
         assert_eq!(snap.mcp_heartbeat.recent_tools[0].tool, "code_search");
+    }
+
+    #[test]
+    fn suspended_states_transition_rules_and_mutation_blocking() {
+        assert!(!TaskStatus::AwaitingHuman.is_terminal());
+        assert!(!TaskStatus::ToolBudgetPaused.is_terminal());
+        assert!(TaskStatus::AwaitingHuman.is_suspended());
+        assert!(TaskStatus::ToolBudgetPaused.is_suspended());
+        assert!(!TaskStatus::Running.is_suspended());
+        assert!(TaskStatus::Pending.is_claimable());
+        assert!(TaskStatus::Claimed.is_claimable());
+        assert!(!TaskStatus::Running.is_claimable());
+        assert!(!TaskStatus::AwaitingHuman.is_claimable());
+        assert!(!TaskStatus::ToolBudgetPaused.is_claimable());
+        assert!(TaskStatus::Pending.can_transition_to(TaskStatus::Claimed));
+        assert!(!TaskStatus::Running.can_transition_to(TaskStatus::Claimed));
+        assert!(TaskStatus::Running.can_transition_to(TaskStatus::AwaitingHuman));
+        assert!(TaskStatus::AwaitingHuman.can_transition_to(TaskStatus::Running));
+        assert!(TaskStatus::Running.can_transition_to(TaskStatus::ToolBudgetPaused));
+        assert!(!TaskStatus::Completed.can_transition_to(TaskStatus::NeedsHuman));
+        assert!(!TaskStatus::Cancelled.can_transition_to(TaskStatus::Running));
+
+        let temp = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let bus = TaskBus::load_at(temp.path(), state.path().join("tasks.json")).unwrap();
+        let task = bus.submit_task(sample_req("Build", false)).unwrap();
+        let claimed = bus
+            .claim_pending_task(Some(&task.task_id))
+            .unwrap()
+            .unwrap();
+        assert!(claimed.exec_token.is_some());
+
+        let paused = bus
+            .transition_task(
+                &task.task_id,
+                TaskStatus::AwaitingHuman,
+                Some("Allow/Deny confirmation card".into()),
+            )
+            .unwrap();
+        assert_eq!(paused.status, TaskStatus::AwaitingHuman);
+        assert!(paused.paused_at.is_some());
+        assert_eq!(
+            paused.pause_reason.as_deref(),
+            Some("Allow/Deny confirmation card")
+        );
+        assert_eq!(bus.active_task_id().as_deref(), Some(task.task_id.as_str()));
+        assert!(
+            bus.claim_pending_task(Some(&task.task_id))
+                .unwrap()
+                .is_none()
+        );
+        assert!(bus.check_mutation(None).is_err());
+
+        let resumed = bus
+            .transition_task(&task.task_id, TaskStatus::Running, None)
+            .unwrap();
+        assert_eq!(resumed.status, TaskStatus::Running);
+        assert!(resumed.pause_reason.is_none());
+        assert!(bus.check_mutation(None).is_ok());
+
+        let budget_paused = bus
+            .transition_task(
+                &task.task_id,
+                TaskStatus::ToolBudgetPaused,
+                Some("tool budget reached".into()),
+            )
+            .unwrap();
+        assert_eq!(budget_paused.status, TaskStatus::ToolBudgetPaused);
+        assert!(bus.check_mutation(None).is_err());
+
+        assert!(matches!(
+            bus.transition_task(&task.task_id, TaskStatus::Completed, None),
+            Err(TaskBusError::InvalidInput(_))
+        ));
+
+        bus.cancel_task(&task.task_id).unwrap();
+        assert!(matches!(
+            bus.transition_task(&task.task_id, TaskStatus::Running, None),
+            Err(TaskBusError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn revocation_barrier_blocks_unbound_mutations_until_next_writable_task() {
+        let temp = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let bus = TaskBus::load_at(temp.path(), state.path().join("tasks.json")).unwrap();
+        let first = bus.submit_task(sample_req("First", false)).unwrap();
+        bus.claim_pending_task(Some(&first.task_id)).unwrap();
+        bus.cancel_task(&first.task_id).unwrap();
+        let err = bus.check_mutation(None).unwrap_err();
+        assert!(
+            err.contains(&first.task_id) && err.contains("was terminated"),
+            "unexpected barrier error: {err}"
+        );
+
+        let second = bus.submit_task(sample_req("Second", false)).unwrap();
+        assert!(bus.check_mutation(None).is_ok());
+        bus.finalize_task(
+            &second.task_id,
+            FinalizeTaskRequest {
+                status: TaskStatus::TimedOut,
+                summary: Some("timeout".into()),
+                changed_files: vec![],
+                verification: None,
+                blockers: vec![],
+                questions: vec![],
+                risk_points: vec![],
+                abort_inflight: true,
+                approval_card: false,
+            },
+        )
+        .unwrap();
+        let err2 = bus.check_mutation(None).unwrap_err();
+        assert!(
+            err2.contains(&second.task_id) && err2.contains("TimedOut"),
+            "unexpected timeout barrier error: {err2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn heartbeats_are_isolated_per_task_and_tool_finish_wakes_waiter() {
+        let temp = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let bus = Arc::new(TaskBus::load_at(temp.path(), state.path().join("tasks.json")).unwrap());
+        let first = bus.submit_task(sample_req("Task A", false)).unwrap();
+        bus.claim_pending_task(Some(&first.task_id)).unwrap();
+        bus.on_tool_start("code_search", Some(first.task_id.clone()));
+
+        let second = bus.submit_task(sample_req("Task B", true)).unwrap();
+        assert_eq!(bus.in_flight_calls(), 1);
+        let snap_b = bus.get_task(&second.task_id).unwrap();
+        assert_eq!(snap_b.mcp_heartbeat.in_flight_calls, 0);
+        assert_eq!(snap_b.mcp_heartbeat.total_calls_for_task, 0);
+
+        let wait_bus = bus.clone();
+        let wait_id = second.task_id.clone();
+        let wait_seq = snap_b.seq;
+        let waiter = tokio::spawn(async move {
+            wait_bus
+                .wait_for_change(&wait_id, wait_seq, Duration::from_secs(5))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let started = tokio::time::Instant::now();
+        bus.on_tool_finish("code_search", Some(first.task_id.clone()), true, 33);
+
+        let woken = waiter.await.unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(woken.seq > wait_seq);
+        assert_eq!(bus.in_flight_calls(), 0);
+        assert!(woken.mcp_heartbeat.recent_tools.is_empty());
+
+        let snap_a = bus.get_task(&first.task_id).unwrap();
+        assert_eq!(snap_a.mcp_heartbeat.in_flight_calls, 0);
+        assert_eq!(snap_a.mcp_heartbeat.recent_tools.len(), 1);
+        assert_eq!(snap_a.mcp_heartbeat.recent_tools[0].tool, "code_search");
     }
 
     #[test]

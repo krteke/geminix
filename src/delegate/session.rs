@@ -515,6 +515,26 @@ pub(super) async fn select_or_open_tab(
         .map_err(|e| format!("failed to open Gemini tab via CDP: {e}"))
 }
 
+pub(super) async fn transition_remote(
+    port: u16,
+    task_id: &str,
+    status: TaskStatus,
+    reason: Option<&str>,
+) -> Result<(), DelegateError> {
+    post_json::<Value>(
+        port,
+        &format!("/local/tasks/{task_id}/state"),
+        &json!({
+            "status": status,
+            "reason": reason,
+        }),
+        Duration::from_secs(3),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| classify_http_error(&err, "failed to transition task state"))
+}
+
 pub(super) async fn cancel_remote(
     port: u16,
     task_id: &str,

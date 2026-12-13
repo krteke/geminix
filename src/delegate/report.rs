@@ -13,7 +13,7 @@ use crate::task_bus::{AcceptanceAttempt, TaskStatus, TaskTemplate};
 
 use super::review::CrossReviewSummary;
 use super::session::{TaskEnvelope, WebSessionMeta};
-use super::{OutputFormat, exit_code_for_status, exit_reason_for_code};
+use super::{OutputFormat, exit_code_for_status, exit_reason_for_status};
 
 const MAX_WEB_EXCERPT_BYTES: usize = 400;
 
@@ -152,12 +152,32 @@ pub(super) fn build_final_report(
         .unwrap_or_default();
     let rep = ctx.envelope.and_then(|e| e.task.report.as_ref());
     let raw_summary_empty = rep.is_none_or(|r| r.summary.trim().is_empty());
+    let pause_reason = ctx
+        .envelope
+        .and_then(|e| e.task.pause_reason.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let summary = rep.map(|r| r.summary.clone()).unwrap_or_else(|| match status {
         TaskStatus::CompletedUnreported => "Gemini Web finished without calling report_task_done; see web_reply_excerpt and git_diff_stat.".into(),
         TaskStatus::NeedsInput => "Gemini Web asked a clarifying question; see web_reply_excerpt.".into(),
+        TaskStatus::AwaitingHuman => pause_reason.map_or_else(
+            || "Delegated task is awaiting human approval or intervention.".into(),
+            |r| format!("Delegated task is awaiting human approval or intervention: {r}"),
+        ),
+        TaskStatus::ToolBudgetPaused => pause_reason.map_or_else(
+            || "Delegated task is paused after reaching the tool budget.".into(),
+            |r| format!("Delegated task is paused after reaching the tool budget: {r}"),
+        ),
         TaskStatus::TimedOut => "Delegated task timed out.".into(),
         TaskStatus::Cancelled => "Delegated task was cancelled.".into(),
         _ => format!("Task ended with status {status:?}."),
+    });
+    let action_required = action_required.or_else(|| {
+        if status.is_suspended() {
+            pause_reason.map(str::to_owned)
+        } else {
+            None
+        }
     });
     assemble_and_persist_reports(
         ctx,
@@ -205,7 +225,11 @@ pub(super) fn build_human_report(
 pub(super) fn has_partial_output(status: TaskStatus) -> bool {
     matches!(
         status,
-        TaskStatus::NeedsHuman | TaskStatus::TimedOut | TaskStatus::CompletedUnreported
+        TaskStatus::NeedsHuman
+            | TaskStatus::AwaitingHuman
+            | TaskStatus::ToolBudgetPaused
+            | TaskStatus::TimedOut
+            | TaskStatus::CompletedUnreported
     )
 }
 
@@ -219,7 +243,7 @@ pub(super) fn assemble_and_persist_reports(
     let input: ReportAssemblyInput =
         serde_json::from_value(payload).expect("report fields preserve their types");
     let exit_code = exit_code_for_status(status);
-    let exit_reason = exit_reason_for_code(exit_code).to_owned();
+    let exit_reason = exit_reason_for_status(status).to_owned();
     let partial_output = has_partial_output(status);
     let duration_ms = ctx.started.elapsed().as_millis() as u64;
     let mcp_tool_calls = ctx
@@ -308,7 +332,11 @@ pub(super) fn assemble_and_persist_reports(
     let compact_excerpt = if (input.allow_compact_excerpt
         && matches!(
             status,
-            TaskStatus::CompletedUnreported | TaskStatus::NeedsInput | TaskStatus::NeedsHuman
+            TaskStatus::CompletedUnreported
+                | TaskStatus::NeedsInput
+                | TaskStatus::NeedsHuman
+                | TaskStatus::AwaitingHuman
+                | TaskStatus::ToolBudgetPaused
         ))
         || (partial_output && full_report.report_path.is_none())
     {

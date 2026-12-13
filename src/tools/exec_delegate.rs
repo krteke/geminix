@@ -2,7 +2,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::args::{GetPendingTaskArgs, ReportTaskDoneArgs, ScopedExecArgs, ShellExecArgs};
 use super::helpers::{poisoned, problem, tail_utf8};
-use super::{AgentTools, ToolResult, ToolText};
+use super::{AgentTools, TaskBinding, ToolResult, ToolText};
 use crate::redact::{PLACEHOLDER_PREFIX, TextKind, text_kind_for_command};
 use crate::shell::Shell;
 use crate::state::CommandRecord;
@@ -80,6 +80,9 @@ impl AgentTools {
         if let Some(nonce) = task.nonce {
             payload["nonce"] = serde_json::Value::String(nonce);
         }
+        if let Some(exec_token) = task.exec_token {
+            payload["exec_token"] = serde_json::Value::String(exec_token);
+        }
         let mut count = task.prompt_redactions;
         for field in [
             "prompt",
@@ -134,11 +137,20 @@ impl AgentTools {
         args: ReportTaskDoneArgs,
         cancel: CancellationToken,
     ) -> String {
+        self.report_task_done_bound(args, None, cancel).await
+    }
+
+    pub(super) async fn report_task_done_bound(
+        &self,
+        args: ReportTaskDoneArgs,
+        exec_token: Option<&str>,
+        cancel: CancellationToken,
+    ) -> String {
         if !self.enable_delegate {
             return "[ERROR] delegate tools are disabled; restart with --enable-delegate or set enable_delegate = true".to_owned();
         }
         self.json_response(
-            self.report_task_done_inner(args, cancel).await,
+            self.report_task_done_inner(args, exec_token, cancel).await,
             Some(super::MUTATION_RESPONSE_BYTES),
         )
     }
@@ -146,6 +158,7 @@ impl AgentTools {
     pub(super) async fn report_task_done_inner(
         &self,
         args: ReportTaskDoneArgs,
+        exec_token: Option<&str>,
         cancel: CancellationToken,
     ) -> ToolResult<String> {
         let bus = self
@@ -153,6 +166,15 @@ impl AgentTools {
             .as_ref()
             .ok_or_else(|| problem("delegate task bus is not enabled"))?;
         let task = bus.get_task(&args.task_id)?.task;
+        if let Some(token) = exec_token
+            && task.exec_token.as_deref() != Some(token)
+        {
+            return Err(problem("exec_token does not match delegated task"));
+        }
+        let binding = TaskBinding {
+            task_id: Some(args.task_id.clone()),
+            exec_token: exec_token.map(str::to_owned),
+        };
         let mut redacted = 0;
         let mut sanitized = serde_json::json!({
             "summary": args.summary,
@@ -198,7 +220,8 @@ impl AgentTools {
                     _ = cancel.cancelled() => return Err(problem("execution was cancelled")),
                     operation = self.mutation.lock() => operation,
                 };
-                self.check_mutation()?;
+                self.check_mutation_for_binding(&binding)?;
+                ensure_task_not_revoked(bus, &args.task_id, exec_token)?;
                 let cwd = if let Some(ref dir) = task.acceptance_cwd {
                     Some(crate::shell::resolve_cwd_with_sandbox(
                         &self.sandbox,
@@ -217,6 +240,8 @@ impl AgentTools {
                     if cancel.is_cancelled() {
                         return Err(problem("execution was cancelled"));
                     }
+                    self.check_mutation_for_binding(&binding)?;
+                    ensure_task_not_revoked(bus, &args.task_id, exec_token)?;
                     let cmd_started = std::time::Instant::now();
                     if cmd.contains(PLACEHOLDER_PREFIX) {
                         return Err(problem(
@@ -326,6 +351,8 @@ impl AgentTools {
                 if cancel.is_cancelled() {
                     return Err(problem("execution was cancelled"));
                 }
+                self.check_mutation_for_binding(&binding)?;
+                ensure_task_not_revoked(bus, &args.task_id, exec_token)?;
                 let total_duration_ms = gate_started.elapsed().as_millis() as u64;
                 if results.iter().all(|r| r.passed) {
                     let (symbols, hits) = self
@@ -448,17 +475,21 @@ impl AgentTools {
     }
 
     pub async fn scoped_exec(&self, args: ScopedExecArgs, cancel: CancellationToken) -> String {
-        self.bounded_mutation_text(self.scoped_exec_inner(args, cancel).await)
-            .text
+        self.bounded_mutation_text(
+            self.scoped_exec_inner(args, &TaskBinding::default(), cancel)
+                .await,
+        )
+        .text
     }
 
     pub(super) async fn scoped_exec_inner(
         &self,
         args: ScopedExecArgs,
+        binding: &TaskBinding,
         cancel: CancellationToken,
     ) -> ToolResult<ToolText> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation()?;
+        self.check_mutation_for_binding(binding)?;
         // Validation failures are rejected calls, not a failed cargo check.
         self.executor
             .validate(&args.preset, args.args.as_deref().unwrap_or(&[]))?;
@@ -490,22 +521,33 @@ impl AgentTools {
     }
 
     pub async fn shell_exec(&self, args: ShellExecArgs, cancel: CancellationToken) -> String {
+        self.shell_exec_bound(args, &TaskBinding::default(), cancel)
+            .await
+    }
+
+    pub(super) async fn shell_exec_bound(
+        &self,
+        args: ShellExecArgs,
+        binding: &TaskBinding,
+        cancel: CancellationToken,
+    ) -> String {
         if !self.allow_shell_exec {
             return "[ERROR] shell_exec is disabled in safe mode; restart with --enable-shell-exec or set allow_shell_exec = true".to_owned();
         }
-        self.json_response(self.shell_exec_inner(args, cancel).await, None)
+        self.json_response(self.shell_exec_inner(args, binding, cancel).await, None)
     }
 
     pub(super) async fn shell_exec_inner(
         &self,
         args: ShellExecArgs,
+        binding: &TaskBinding,
         cancel: CancellationToken,
     ) -> ToolResult<String> {
         let _operation = tokio::select! {
             _ = cancel.cancelled() => return Err(problem("execution was cancelled before starting")),
             operation = self.mutation.lock() => operation,
         };
-        self.check_mutation()?;
+        self.check_mutation_for_binding(binding)?;
         let shell = args.shell.unwrap_or(Shell::Sh);
         let shell_name = match shell {
             Shell::Sh => "sh",
@@ -582,6 +624,35 @@ impl AgentTools {
         let count = self.redactor.redact_value(&mut value);
         json_with_count(value, count)
     }
+}
+
+fn ensure_task_not_revoked(
+    bus: &crate::task_bus::TaskBus,
+    task_id: &str,
+    exec_token: Option<&str>,
+) -> ToolResult<()> {
+    let latest = bus.get_task(task_id)?.task;
+    if latest.status.is_terminal() {
+        return Err(problem(format!(
+            "task {task_id} was terminated ({:?}) before acceptance finished",
+            latest.status
+        )));
+    }
+    if latest.status.is_suspended() {
+        return Err(problem(format!(
+            "task {task_id} is suspended ({:?})",
+            latest.status
+        )));
+    }
+    if latest.revoked_at.is_some() {
+        return Err(problem(format!("task {task_id} was revoked")));
+    }
+    if let Some(token) = exec_token
+        && latest.exec_token.as_deref() != Some(token)
+    {
+        return Err(problem("exec_token does not match delegated task"));
+    }
+    Ok(())
 }
 
 fn json_with_count(mut value: serde_json::Value, count: usize) -> String {

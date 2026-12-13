@@ -58,7 +58,11 @@ impl WorkspaceManager {
         })
     }
 
-    pub(super) async fn submit_task(&self, mut req: SubmitTaskRequest) -> HttpResult<Value> {
+    pub(super) async fn submit_task(
+        &self,
+        mut req: SubmitTaskRequest,
+        guard: &ExecutionGuard,
+    ) -> HttpResult<Value> {
         let _switch = self.switch_lock.lock().await;
         let current = self.current_tools();
         let bus = current.task_bus().ok_or_else(|| {
@@ -100,6 +104,8 @@ impl WorkspaceManager {
             let text = current.redactor().redact(TextKind::Source, &e.to_string());
             (task_bus_status(&e), Json(json!({"error": text})))
         };
+        let force = req.force;
+        let previous_active = bus.active_task_id();
         let Some(request) = req.managed.clone() else {
             if req.base_head.is_none() {
                 req.base_head = resolve_git_head(current.root());
@@ -112,6 +118,9 @@ impl WorkspaceManager {
             let record = bus
                 .submit_task_at(req, current.sandbox(), None, None)
                 .map_err(map_bus)?;
+            if force && previous_active.is_some() {
+                guard.cancel_all();
+            }
             let mut response = json!({
                 "task_id": record.task_id,
                 "status": record.status,
@@ -156,6 +165,9 @@ impl WorkspaceManager {
             let sandbox = tools.as_ref().map_or(current.sandbox(), |tools| tools.sandbox());
             let branch = lease.isolation.as_ref().map(|isolation| isolation.branch.clone());
             let record = bus.submit_task_at(req, sandbox, Some(id.clone()), branch).map_err(map_bus)?;
+            if force && previous_active.is_some() {
+                guard.cancel_all();
+            }
             if let Some(tools) = tools {
                 self.replace_tools(tools);
             }
@@ -242,8 +254,7 @@ impl WorkspaceManager {
                         if let Ok(Some(lease)) = manager.managed_lease()
                             && lease.orphaned()
                         {
-                            guard.cancel_all();
-                            let _ = manager.recover(&lease).await;
+                            let _ = manager.recover(&lease, &guard).await;
                         }
                     }
                 }
@@ -251,7 +262,7 @@ impl WorkspaceManager {
         });
     }
 
-    async fn recover(&self, lease: &Lease) -> HttpResult<()> {
+    async fn recover(&self, lease: &Lease, guard: &ExecutionGuard) -> HttpResult<()> {
         let runtime = self.runtime()?;
         let current = self.current_tools();
         let bus = current
@@ -262,6 +273,8 @@ impl WorkspaceManager {
         {
             bus.cancel_task(&active).map_err(internal)?;
         }
+        bus.arm_revocation_barrier(&lease.task_id, TaskStatus::TimedOut);
+        guard.cancel_all();
         if runtime
             .completed_report(&lease.task_id)
             .map_err(internal)?

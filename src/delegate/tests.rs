@@ -124,6 +124,14 @@ fn refined_exit_codes_and_reasons_cover_all_states() {
     assert_eq!(exit_code_for_status(TaskStatus::TimedOut), 5);
     assert_eq!(exit_code_for_status(TaskStatus::Cancelled), 6);
     assert_eq!(exit_code_for_status(TaskStatus::CompletedUnreported), 7);
+    assert_eq!(
+        exit_reason_for_status(TaskStatus::AwaitingHuman),
+        "awaiting_human"
+    );
+    assert_eq!(
+        exit_reason_for_status(TaskStatus::ToolBudgetPaused),
+        "tool_budget_paused"
+    );
 
     assert_eq!(DelegateErrorKind::LocalError.exit_code(), 1);
     assert_eq!(DelegateErrorKind::GatewayUnreachable.exit_code(), 10);

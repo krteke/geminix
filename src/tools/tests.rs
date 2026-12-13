@@ -785,4 +785,247 @@ mod mcp_tests {
             "SERVER_INSTRUCTIONS leaked raw host path: {instr}"
         );
     }
+
+    #[tokio::test]
+    async fn task_binding_exec_token_and_revocation_barrier_fail_closed_in_guarded_call() {
+        use crate::task_bus::TaskStatus;
+
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file.txt"), "hello world\n").unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
+        let bus = std::sync::Arc::new(
+            TaskBus::load_at(&root, directory.path().join("xdg/state/tasks.json")).unwrap(),
+        );
+        let core = AgentTools::new_with_paths(
+            &root,
+            allowlist,
+            false,
+            Vec::new(),
+            Vec::new(),
+            false,
+            &paths,
+        )
+        .unwrap()
+        .with_task_bus(bus.clone());
+        let mcp = McpServer::new(core, ExecutionGuard::new());
+
+        let request: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "Edit file.txt",
+            "template": "build"
+        }))
+        .unwrap();
+        let created = bus.submit_task(request).unwrap();
+
+        let claimed_res = mcp
+            .guarded_call(
+                CallToolRequestParams::new("get_pending_task").with_arguments(
+                    serde_json::from_value(serde_json::json!({ "task_id": created.task_id }))
+                        .unwrap(),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let claimed_wire = serde_json::to_value(ServerResult::from(claimed_res)).unwrap();
+        assert_eq!(claimed_wire["isError"], false, "{claimed_wire}");
+        let claimed_payload: serde_json::Value =
+            serde_json::from_str(claimed_wire["content"][0]["text"].as_str().unwrap()).unwrap();
+        let exec_token = claimed_payload["exec_token"].as_str().unwrap().to_owned();
+        assert_eq!(exec_token.len(), 32);
+
+        let before_calls = bus
+            .get_task(&created.task_id)
+            .unwrap()
+            .mcp_heartbeat
+            .total_calls_for_task;
+
+        // 1. Wrong exec_token fails closed before touching file or heartbeat.
+        let bad_patch = mcp
+            .guarded_call(
+                CallToolRequestParams::new("safe_patch").with_arguments(
+                    serde_json::from_value(serde_json::json!({
+                        "task_id": created.task_id,
+                        "exec_token": "00000000000000000000000000000000",
+                        "edits": [{
+                            "path": "file.txt",
+                            "old_str": "hello",
+                            "new_str": "hijacked"
+                        }]
+                    }))
+                    .unwrap(),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let bad_wire = serde_json::to_value(ServerResult::from(bad_patch)).unwrap();
+        assert_eq!(bad_wire["isError"], true, "{bad_wire}");
+        assert_eq!(
+            fs::read_to_string(root.join("file.txt")).unwrap(),
+            "hello world\n"
+        );
+        assert_eq!(
+            bus.get_task(&created.task_id)
+                .unwrap()
+                .mcp_heartbeat
+                .total_calls_for_task,
+            before_calls
+        );
+
+        // 2. Valid task_id + exec_token succeeds (and strips binding keys before deny_unknown_fields).
+        let good_patch = mcp
+            .guarded_call(
+                CallToolRequestParams::new("safe_patch").with_arguments(
+                    serde_json::from_value(serde_json::json!({
+                        "task_id": created.task_id,
+                        "exec_token": exec_token,
+                        "edits": [{
+                            "path": "file.txt",
+                            "old_str": "hello",
+                            "new_str": "updated"
+                        }]
+                    }))
+                    .unwrap(),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let good_wire = serde_json::to_value(ServerResult::from(good_patch)).unwrap();
+        assert_eq!(good_wire["isError"], false, "{good_wire}");
+        assert_eq!(
+            fs::read_to_string(root.join("file.txt")).unwrap(),
+            "updated world\n"
+        );
+
+        // 3. Suspended state blocks both bound and unbound mutations.
+        bus.transition_task(
+            &created.task_id,
+            TaskStatus::AwaitingHuman,
+            Some("waiting for approval".into()),
+        )
+        .unwrap();
+        for args in [
+            serde_json::json!({
+                "task_id": created.task_id,
+                "exec_token": exec_token,
+                "edits": [{ "path": "file.txt", "old_str": "updated", "new_str": "blocked" }]
+            }),
+            serde_json::json!({
+                "edits": [{ "path": "file.txt", "old_str": "updated", "new_str": "blocked" }]
+            }),
+        ] {
+            let res = mcp
+                .guarded_call(
+                    CallToolRequestParams::new("safe_patch")
+                        .with_arguments(serde_json::from_value(args).unwrap()),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let wire = serde_json::to_value(ServerResult::from(res)).unwrap();
+            assert_eq!(wire["isError"], true, "{wire}");
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("file.txt")).unwrap(),
+            "updated world\n"
+        );
+
+        // 4. Cancel arms revocation barrier and blocks both bound and late unbound writes.
+        bus.cancel_task(&created.task_id).unwrap();
+        for args in [
+            serde_json::json!({
+                "task_id": created.task_id,
+                "exec_token": exec_token,
+                "edits": [{ "path": "file.txt", "old_str": "updated", "new_str": "late" }]
+            }),
+            serde_json::json!({
+                "edits": [{ "path": "file.txt", "old_str": "updated", "new_str": "late" }]
+            }),
+        ] {
+            let res = mcp
+                .guarded_call(
+                    CallToolRequestParams::new("safe_patch")
+                        .with_arguments(serde_json::from_value(args).unwrap()),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let wire = serde_json::to_value(ServerResult::from(res)).unwrap();
+            assert_eq!(wire["isError"], true, "{wire}");
+        }
+        assert_eq!(
+            fs::read_to_string(root.join("file.txt")).unwrap(),
+            "updated world\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn report_task_done_stops_acceptance_commands_if_task_is_cancelled_between_steps() {
+        use crate::task_bus::TaskStatus;
+
+        let directory = tempdir().unwrap();
+        let root = directory.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
+        let bus = std::sync::Arc::new(
+            TaskBus::load_at(&root, directory.path().join("xdg/state/tasks.json")).unwrap(),
+        );
+        let core = AgentTools::new_with_paths(
+            &root,
+            allowlist,
+            false,
+            Vec::new(),
+            Vec::new(),
+            false,
+            &paths,
+        )
+        .unwrap()
+        .with_task_bus(bus.clone());
+        let mcp = McpServer::new(core, ExecutionGuard::new());
+
+        let request: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+            "prompt": "Run two acceptance commands",
+            "acceptance_commands": ["sleep 0.25", "echo ran > second_cmd_ran.txt"]
+        }))
+        .unwrap();
+        let task = bus.submit_task(request).unwrap();
+        bus.claim_pending_task(Some(&task.task_id)).unwrap();
+
+        let cancel_bus = bus.clone();
+        let cancel_id = task.task_id.clone();
+        let canceller = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            cancel_bus.cancel_task(&cancel_id).unwrap();
+        });
+
+        let report_res = mcp
+            .guarded_call(
+                CallToolRequestParams::new("report_task_done").with_arguments(
+                    serde_json::from_value(serde_json::json!({
+                        "task_id": task.task_id,
+                        "status": "completed",
+                        "summary": "Done"
+                    }))
+                    .unwrap(),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        canceller.await.unwrap();
+        let wire = serde_json::to_value(ServerResult::from(report_res)).unwrap();
+        assert_eq!(wire["isError"], true, "{wire}");
+        assert!(!root.join("second_cmd_ran.txt").exists());
+        assert_eq!(
+            bus.get_task(&task.task_id).unwrap().task.status,
+            TaskStatus::Cancelled
+        );
+    }
 }

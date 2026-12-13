@@ -188,19 +188,27 @@ pub struct McpServer {
     allow_read_image: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct TaskBinding {
+    pub(super) task_id: Option<String>,
+    pub(super) exec_token: Option<String>,
+}
+
 struct HeartbeatGuard {
     bus: Arc<TaskBus>,
     tool_name: String,
+    task_id: Option<String>,
     started: std::time::Instant,
     finished: bool,
 }
 
 impl HeartbeatGuard {
-    fn start(bus: Arc<TaskBus>, tool_name: String) -> Self {
-        bus.on_tool_start(&tool_name);
+    fn start(bus: Arc<TaskBus>, tool_name: String, task_id: Option<String>) -> Self {
+        bus.on_tool_start(&tool_name, task_id.clone());
         Self {
             bus,
             tool_name,
+            task_id,
             started: std::time::Instant::now(),
             finished: false,
         }
@@ -209,6 +217,7 @@ impl HeartbeatGuard {
         self.finished = true;
         self.bus.on_tool_finish(
             &self.tool_name,
+            self.task_id.clone(),
             ok,
             self.started.elapsed().as_millis() as u64,
         );
@@ -220,6 +229,7 @@ impl Drop for HeartbeatGuard {
         if !self.finished {
             self.bus.on_tool_finish(
                 &self.tool_name,
+                self.task_id.clone(),
                 false,
                 self.started.elapsed().as_millis() as u64,
             );
@@ -320,7 +330,7 @@ impl McpServer {
 
     async fn guarded_call(
         &self,
-        request: CallToolRequestParams,
+        mut request: CallToolRequestParams,
         client_cancel: CancellationToken,
     ) -> Result<CallToolResponse, McpError> {
         if request.name == "shell_exec" && !self.allow_shell_exec {
@@ -358,10 +368,62 @@ impl McpServer {
                 None,
             ));
         }
+        let is_shell = request.name == "shell_exec";
+        let uses_json = matches!(
+            request.name.as_ref(),
+            "shell_exec" | "get_pending_task" | "report_task_done"
+        );
+        let binding = extract_task_binding(&mut request)?;
         let core = self.core();
+        let heartbeat_task_id = match core.task_bus() {
+            Some(bus) => {
+                if request.name == "get_pending_task" {
+                    if let Some(token) = binding.exec_token.as_deref()
+                        && let Err(err) = bus.validate_call_binding(
+                            binding.task_id.as_deref(),
+                            Some(token),
+                            false,
+                        )
+                    {
+                        let failure = ToolOutput::failure(&err, uses_json);
+                        return Ok(CallToolResult::error(failure.content).into());
+                    }
+                    binding.task_id.clone().or_else(|| bus.active_task_id())
+                } else {
+                    let allow_idempotent_completed = request.name == "report_task_done"
+                        && request
+                            .arguments
+                            .as_ref()
+                            .and_then(|a| a.get("status"))
+                            .and_then(|v| v.as_str())
+                            == Some("completed");
+                    match bus.validate_call_binding(
+                        binding.task_id.as_deref(),
+                        binding.exec_token.as_deref(),
+                        allow_idempotent_completed,
+                    ) {
+                        Ok(resolved) => resolved,
+                        Err(err) => {
+                            let failure = ToolOutput::failure(&err, uses_json);
+                            return Ok(CallToolResult::error(failure.content).into());
+                        }
+                    }
+                }
+            }
+            None => {
+                if binding.task_id.is_some() || binding.exec_token.is_some() {
+                    let failure = ToolOutput::failure(
+                        "delegate task bus is not enabled for task binding",
+                        uses_json,
+                    );
+                    return Ok(CallToolResult::error(failure.content).into());
+                }
+                None
+            }
+        };
         let heartbeat = core
             .task_bus()
-            .map(|bus| HeartbeatGuard::start(bus, request.name.to_string()));
+            .map(|bus| HeartbeatGuard::start(bus, request.name.to_string(), heartbeat_task_id));
         // JSON-RPC request IDs can be reused by different stateless clients.
         let id = format!("tool-{}", self.next_call.fetch_add(1, Ordering::Relaxed));
         let cancel = client_cancel.child_token();
@@ -372,11 +434,6 @@ impl McpServer {
         };
         let worker_cancel = cancel.clone();
         let runtime = tokio::runtime::Handle::current();
-        let is_shell = request.name == "shell_exec";
-        let uses_json = matches!(
-            request.name.as_ref(),
-            "shell_exec" | "get_pending_task" | "report_task_done"
-        );
         let timeout_ms = if is_shell {
             // The process deadline starts after acquiring the mutation lock.
             // Reserve cleanup time without extending other tools' 20s contract.
@@ -421,12 +478,12 @@ impl McpServer {
                         if is_shell {
                             // Let the supervised process handle cancellation and
                             // persist its final audit record even if HTTP drops.
-                            return dispatch_tool(core, request, worker_cancel).await;
+                            return dispatch_tool(core, request, binding, worker_cancel).await;
                         }
                         tokio::select! {
                             biased;
                             _ = worker_cancel.cancelled() => Ok(ToolOutput::failure("execution was cancelled", uses_json)),
-                            output = dispatch_tool(core, request, worker_cancel.clone()) => output,
+                            output = dispatch_tool(core, request, binding, worker_cancel.clone()) => output,
                         }
                     })).await.map_err(|_| McpError::internal_error("tool worker failed", None))?
                 } => output,
@@ -530,6 +587,50 @@ fn acceptance_guard_timeout_ms(acceptance_timeout_sec: u64, cmd_count: usize) ->
         .saturating_mul(1000)
 }
 
+fn extract_optional_string(
+    map: &mut JsonObject,
+    key: &str,
+    remove: bool,
+) -> Result<Option<String>, McpError> {
+    let value = if remove {
+        map.remove(key)
+    } else {
+        map.get(key).cloned()
+    };
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(McpError::invalid_params(
+            format!("{key} must be a string"),
+            None,
+        )),
+    }
+}
+
+fn extract_task_binding(request: &mut CallToolRequestParams) -> Result<TaskBinding, McpError> {
+    let Some(map) = request.arguments.as_mut() else {
+        return Ok(TaskBinding::default());
+    };
+    let exec_token = extract_optional_string(map, "exec_token", true)?;
+    let is_delegate_tool = matches!(
+        request.name.as_ref(),
+        "get_pending_task" | "report_task_done"
+    );
+    let task_id = if is_delegate_tool {
+        let primary = extract_optional_string(map, "task_id", false)?;
+        let fallback = extract_optional_string(map, "_task_id", true)?;
+        primary.or(fallback)
+    } else {
+        let primary = extract_optional_string(map, "task_id", true)?;
+        let fallback = extract_optional_string(map, "_task_id", true)?;
+        primary.or(fallback)
+    };
+    Ok(TaskBinding {
+        task_id,
+        exec_token,
+    })
+}
+
 fn arguments<A: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<A, McpError> {
     serde_json::from_value(serde_json::Value::Object(arguments.unwrap_or_default()))
         .map_err(|error| McpError::invalid_params(error.to_string(), None))
@@ -538,6 +639,7 @@ fn arguments<A: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<A, Mc
 async fn dispatch_tool(
     core: Arc<AgentTools>,
     request: CallToolRequestParams,
+    binding: TaskBinding,
     cancel: CancellationToken,
 ) -> Result<ToolOutput, McpError> {
     let args = request.arguments;
@@ -559,18 +661,30 @@ async fn dispatch_tool(
         }
         "read_image" => ToolOutput::blocks(core.read_image_inner(arguments(args)?, &cancel)),
         "git_diff" => text_output(core.git_diff_inner(arguments(args)?, cancel).await),
-        "shell_exec" => ToolOutput::json(core.shell_exec(arguments(args)?, cancel).await),
+        "shell_exec" => ToolOutput::json(
+            core.shell_exec_bound(arguments(args)?, &binding, cancel)
+                .await,
+        ),
         "safe_patch" => text_output(
-            core.bounded_mutation_text(core.safe_patch_inner(arguments(args)?, cancel).await),
+            core.bounded_mutation_text(
+                core.safe_patch_inner(arguments(args)?, &binding, cancel)
+                    .await,
+            ),
         ),
         "scoped_exec" => text_output(
-            core.bounded_mutation_text(core.scoped_exec_inner(arguments(args)?, cancel).await),
+            core.bounded_mutation_text(
+                core.scoped_exec_inner(arguments(args)?, &binding, cancel)
+                    .await,
+            ),
         ),
-        "rollback_last" => ToolOutput::text(core.rollback_last(arguments(args)?).await),
-        "get_pending_task" => ToolOutput::json(core.get_pending_task(arguments(args)?)),
-        "report_task_done" => {
-            ToolOutput::json(core.report_task_done(arguments(args)?, cancel).await)
+        "rollback_last" => {
+            ToolOutput::text(core.rollback_last_bound(arguments(args)?, &binding).await)
         }
+        "get_pending_task" => ToolOutput::json(core.get_pending_task(arguments(args)?)),
+        "report_task_done" => ToolOutput::json(
+            core.report_task_done_bound(arguments(args)?, binding.exec_token.as_deref(), cancel)
+                .await,
+        ),
         _ => {
             return Err(McpError::new(
                 ErrorCode::METHOD_NOT_FOUND,
@@ -796,15 +910,28 @@ impl AgentTools {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    #[cfg(test)]
     fn check_mutation(&self) -> ToolResult<()> {
+        self.check_mutation_for_binding(&TaskBinding::default())
+    }
+
+    pub(super) fn check_mutation_for_binding(&self, binding: &TaskBinding) -> ToolResult<()> {
         if self.retired.load(std::sync::atomic::Ordering::Acquire) {
             return Err(helpers::problem(
                 "workspace changed before the tool started",
             ));
         }
         if let Some(bus) = &self.task_bus {
-            bus.check_mutation(self.isolation_branch.as_deref())
-                .map_err(helpers::problem)?;
+            bus.check_mutation_for_binding(
+                self.isolation_branch.as_deref(),
+                binding.task_id.as_deref(),
+                binding.exec_token.as_deref(),
+            )
+            .map_err(helpers::problem)?;
+        } else if binding.task_id.is_some() || binding.exec_token.is_some() {
+            return Err(helpers::problem(
+                "delegate task bus is not enabled for task binding",
+            ));
         }
         Ok(())
     }

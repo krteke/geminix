@@ -7,9 +7,10 @@ use serde_json::{Value, json};
 
 use crate::cdp::{CdpClient, CdpTarget, activate_tab, close_tab, list_targets};
 use crate::gemini_dom::{
-    DomError, DomSelectors, PageProbe, SentinelDone, attach_files, ensure_ui_mode,
-    ensure_web_model_candidates, extract_nonce_result, parse_sentinel, probe_unblocked_page,
-    read_last_reply, send_follow_up, send_prompt, ui_mode_matches, web_model_matches,
+    DomError, DomPhase, DomSelectors, PageProbe, SentinelDone, attach_files, click_continue_button,
+    ensure_ui_mode, ensure_web_model_candidates, extract_nonce_result, parse_sentinel,
+    probe_unblocked_page, read_last_reply, send_follow_up, send_prompt, stop_generation,
+    ui_mode_matches, web_model_matches,
 };
 use crate::local_http::{get_json, post_json};
 use crate::redact::{Redactor, TextKind};
@@ -30,6 +31,7 @@ use super::session::{
     cancel_remote, check_gateway_health, classify_dom_error, classify_http_error, finalize_remote,
     is_specific_gemini_chat_url, load_session, maybe_update_session_chat_url, preflight_workspace,
     refresh_final_chat_url, save_session, select_or_open_tab, switch_gateway_workspace,
+    transition_remote,
 };
 use super::{
     DelegateError, DelegateErrorKind, DelegateOptions, EXIT_NEEDS_HUMAN, EXIT_REVIEW_REJECTED,
@@ -37,6 +39,12 @@ use super::{
 };
 
 const DEFAULT_READY_TIMEOUT_SEC: u64 = 60;
+const STOP_GENERATION_TIMEOUT: Duration = Duration::from_millis(1500);
+const MAX_BUDGET_CONTINUES: u8 = 2;
+const MIN_CONTINUE_REMAINING: Duration = Duration::from_secs(5);
+const MIN_NUDGE_REMAINING: Duration = Duration::from_secs(6);
+const NUDGE_QUIET_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_TOTAL_NUDGES: u8 = 3;
 
 pub(super) fn parse_ready_timeout_secs(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
@@ -147,10 +155,14 @@ impl DelegatePage<'_> {
         }
     }
 
+    async fn stop_generation_best_effort(&self, timeout: Duration) {
+        let _ = tokio::time::timeout(timeout, stop_generation(&self.cdp, self.selectors)).await;
+    }
+
     async fn cdp_monitor_error(&self, err: DomError) -> DelegateError {
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
-            cancel_remote(self.opts.port, self.task_id, false),
+            cancel_remote(self.opts.port, self.task_id, true),
         )
         .await;
         classify_dom_error(err)
@@ -572,10 +584,12 @@ pub(super) async fn execute_prepared(
                 return Ok(report);
             }
             Err(StartError::Delegate(err)) => {
+                let _ = cancel_remote(opts.port, &task_id, true).await;
+                page.stop_generation_best_effort(STOP_GENERATION_TIMEOUT)
+                    .await;
                 if opened_new_tab {
                     let _ = close_tab(opts.cdp_port, &target.id, Duration::from_secs(2)).await;
                 }
-                let _ = cancel_remote(opts.port, &task_id, false).await;
                 return Err(err);
             }
         };
@@ -924,6 +938,108 @@ fn notify_approval_required() {
     }
 }
 
+fn is_probe_active_or_blocked(probe: &PageProbe) -> bool {
+    probe.generating
+        || probe.thinking
+        || probe.tool_running
+        || probe.continue_prompt.is_some()
+        || matches!(
+            probe.dom_phase,
+            DomPhase::Thinking
+                | DomPhase::ToolRunning
+                | DomPhase::ContinuePrompt
+                | DomPhase::AwaitingApproval
+                | DomPhase::Blocked
+        )
+}
+
+fn is_probe_idle_for_nudge(probe: &PageProbe) -> bool {
+    matches!(probe.dom_phase, DomPhase::Idle | DomPhase::Unknown)
+        && !is_probe_active_or_blocked(probe)
+}
+
+fn reply_requests_continue(reply_text: &str) -> bool {
+    let lower = reply_text.to_ascii_lowercase();
+    lower.contains("reply \"continue\"")
+        || lower.contains("reply 'continue'")
+        || lower.contains("reply `continue`")
+        || lower.contains("reply **\"continue\"**")
+        || lower.contains("reply **continue**")
+}
+
+fn build_nudge_message(task_id: &str, reply_text: &str) -> String {
+    if reply_requests_continue(reply_text) {
+        "continue".to_owned()
+    } else {
+        format!("Please call report_task_done for task_id=\"{task_id}\" now.")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NudgeWait {
+    quiet_since: Instant,
+    baseline_tool_calls: u64,
+    baseline_acceptance_attempts: u32,
+}
+
+#[derive(Default, Debug)]
+struct NudgeTracker {
+    pending: Option<NudgeWait>,
+    nudged_without_progress: bool,
+    total_nudges: u8,
+}
+
+impl NudgeTracker {
+    fn can_nudge(&self, enabled: bool) -> bool {
+        enabled
+            && self.pending.is_none()
+            && !self.nudged_without_progress
+            && self.total_nudges < MAX_TOTAL_NUDGES
+    }
+
+    fn record_sent(&mut self, now: Instant, total_tool_calls: u64, acceptance_attempts: u32) {
+        self.pending = Some(NudgeWait {
+            quiet_since: now,
+            baseline_tool_calls: total_tool_calls,
+            baseline_acceptance_attempts: acceptance_attempts,
+        });
+        self.nudged_without_progress = true;
+        self.total_nudges = self.total_nudges.saturating_add(1);
+    }
+
+    fn clear_wait(&mut self) {
+        self.pending = None;
+        self.nudged_without_progress = false;
+    }
+
+    fn observe_activity(
+        &mut self,
+        now: Instant,
+        dom_active: bool,
+        total_tool_calls: u64,
+        in_flight_calls: usize,
+        acceptance_attempts: u32,
+    ) {
+        let Some(wait) = self.pending.as_mut() else {
+            return;
+        };
+        let server_progressed = in_flight_calls > 0
+            || total_tool_calls > wait.baseline_tool_calls
+            || acceptance_attempts > wait.baseline_acceptance_attempts;
+        if server_progressed {
+            self.pending = None;
+            self.nudged_without_progress = false;
+        } else if dom_active {
+            wait.quiet_since = now;
+        }
+    }
+
+    fn is_quiet_timed_out(&self, now: Instant, timeout: Duration) -> bool {
+        self.pending
+            .is_some_and(|wait| now.saturating_duration_since(wait.quiet_since) >= timeout)
+    }
+}
+
 #[derive(Default)]
 struct ReplyStability {
     previous: Option<(usize, usize, u32, String)>,
@@ -948,7 +1064,7 @@ impl ReplyStability {
             probe.last_reply_fingerprint,
             probe.last_reply_preview.clone(),
         ));
-        if busy || probe.generating || !has_new_reply || !same {
+        if busy || is_probe_active_or_blocked(probe) || !has_new_reply || !same {
             self.reset_idle();
             return false;
         }
@@ -991,7 +1107,8 @@ async fn watchdog_loop(
     let read_only = page.opts.template.is_some_and(TaskTemplate::is_read_only);
     let mut stability = ReplyStability::default();
     let mut saved_partial_reply: Option<String> = None;
-    let mut nudge_deadline: Option<Instant> = None;
+    let mut nudge_tracker = NudgeTracker::default();
+    let mut budget_continues: u8 = 0;
     let mut last_envelope: Option<TaskEnvelope> = None;
 
     loop {
@@ -1002,18 +1119,19 @@ async fn watchdog_loop(
             let blockers = [reason.to_owned()];
             let fallback =
                 available_reply(stability.last_preview(), saved_partial_reply.as_deref());
-            let (_, reply) = tokio::join!(
-                finalize_remote(
-                    page.opts.port,
-                    page.task_id,
-                    FinalizeRemoteInput {
-                        blockers: &blockers,
-                        abort_inflight: true,
-                        ..FinalizeRemoteInput::new(TaskStatus::TimedOut, reason)
-                    }
-                ),
-                page.capture_reply(fallback),
-            );
+            let _ = finalize_remote(
+                page.opts.port,
+                page.task_id,
+                FinalizeRemoteInput {
+                    blockers: &blockers,
+                    abort_inflight: true,
+                    ..FinalizeRemoteInput::new(TaskStatus::TimedOut, reason)
+                },
+            )
+            .await;
+            page.stop_generation_best_effort(STOP_GENERATION_TIMEOUT)
+                .await;
+            let reply = page.capture_reply(fallback).await;
             return Ok(build_final_report(
                 &page.report_context(last_envelope.as_ref()),
                 TaskStatus::TimedOut,
@@ -1037,6 +1155,7 @@ async fn watchdog_loop(
         let round = tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 let _ = cancel_remote(page.opts.port, page.task_id, true).await;
+                page.stop_generation_best_effort(STOP_GENERATION_TIMEOUT).await;
                 return Ok(build_final_report(
                     &page.report_context(last_envelope.as_ref()),
                     TaskStatus::Cancelled,
@@ -1069,6 +1188,21 @@ async fn watchdog_loop(
         if env.task.status.is_terminal() {
             page.refresh_chat_url(session, last_saved_url).await;
             let status = env.task.status;
+            if matches!(
+                status,
+                TaskStatus::Cancelled
+                    | TaskStatus::TimedOut
+                    | TaskStatus::Failed
+                    | TaskStatus::RateLimited
+            ) && probe_res.as_ref().map_or(true, |p| {
+                p.value.generating
+                    || p.value.thinking
+                    || p.value.tool_running
+                    || p.value.dom_phase == DomPhase::Unknown
+            }) {
+                page.stop_generation_best_effort(STOP_GENERATION_TIMEOUT)
+                    .await;
+            }
             let reply = if has_partial_output(status) {
                 let preview = probe_res
                     .as_ref()
@@ -1105,6 +1239,102 @@ async fn watchdog_loop(
             return Ok(page.finish_human(envelope, block, fallback).await);
         }
 
+        if !probe.generating
+            && let Some(ref continue_prompt) = probe.continue_prompt
+        {
+            let prompt_reason = if continue_prompt.prompt_text.trim().is_empty() {
+                "Gemini Web paused on tool call budget (Continue prompt visible)."
+            } else {
+                continue_prompt.prompt_text.as_str()
+            };
+            let _ = transition_remote(
+                page.opts.port,
+                page.task_id,
+                TaskStatus::ToolBudgetPaused,
+                Some(prompt_reason),
+            )
+            .await;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if budget_continues < MAX_BUDGET_CONTINUES && remaining >= MIN_CONTINUE_REMAINING {
+                match click_continue_button(
+                    &page.cdp,
+                    page.selectors,
+                    Some(continue_prompt.fingerprint),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        budget_continues = budget_continues.saturating_add(1);
+                        let _ = transition_remote(
+                            page.opts.port,
+                            page.task_id,
+                            TaskStatus::Running,
+                            None,
+                        )
+                        .await;
+                        stability.reset_idle();
+                        baseline_replies = probe.reply_count;
+                        nudge_tracker.clear_wait();
+                        sleep_remainder(iter_started, Duration::from_millis(500)).await;
+                        continue;
+                    }
+                    Err(DomError::ApprovalRequired {
+                        url,
+                        last_reply_preview,
+                    }) => {
+                        page.observe_chat_url(&url, session, last_saved_url);
+                        let fallback =
+                            available_reply(&last_reply_preview, saved_partial_reply.as_deref());
+                        return Ok(page
+                            .finish_human(envelope, HumanBlock::ApprovalCard, fallback)
+                            .await);
+                    }
+                    Err(err) => {
+                        page.refresh_chat_url(session, last_saved_url).await;
+                        let detail = format!(
+                            "ToolBudgetPaused: failed to click Continue ({err}); {prompt_reason}"
+                        );
+                        return Ok(finish_with_fallback_reason(
+                            &page,
+                            envelope,
+                            fallback,
+                            Some(&detail),
+                        )
+                        .await);
+                    }
+                }
+            }
+            page.refresh_chat_url(session, last_saved_url).await;
+            let detail = if budget_continues >= MAX_BUDGET_CONTINUES {
+                format!(
+                    "ToolBudgetPaused: exhausted automatic continue attempts ({MAX_BUDGET_CONTINUES}); {prompt_reason}"
+                )
+            } else {
+                format!(
+                    "ToolBudgetPaused: insufficient remaining time to continue; {prompt_reason}"
+                )
+            };
+            return Ok(finish_with_fallback_reason(&page, envelope, fallback, Some(&detail)).await);
+        }
+
+        if !read_only {
+            let now = Instant::now();
+            let total_calls = envelope.map_or(0, |e| e.mcp_heartbeat.total_calls_for_task);
+            let in_flight = envelope.map_or(0, |e| e.mcp_heartbeat.in_flight_calls);
+            let acceptance_attempts = envelope.map_or(0, |e| e.task.acceptance_attempts);
+            nudge_tracker.observe_activity(
+                now,
+                is_probe_active_or_blocked(&probe),
+                total_calls,
+                in_flight,
+                acceptance_attempts,
+            );
+            if nudge_tracker.is_quiet_timed_out(now, NUDGE_QUIET_TIMEOUT) {
+                page.refresh_chat_url(session, last_saved_url).await;
+                return Ok(finish_with_fallback(&page, envelope, fallback).await);
+            }
+        }
+
         let heartbeat_active = envelope.is_some_and(|env| {
             env.mcp_heartbeat.in_flight_calls > 0
                 || (!read_only && recent_activity(&env.mcp_heartbeat, Duration::from_secs(15)))
@@ -1137,7 +1367,10 @@ async fn watchdog_loop(
                 let fallback = available_reply(&reply, saved_partial_reply.as_deref());
                 return Ok(page.finish_human(envelope, block, fallback).await);
             }
-            if !stability.observe(&latest, latest.reply_count > baseline_replies, false) {
+            let tool_busy = latest.thinking
+                || latest.tool_running
+                || envelope.is_some_and(|e| e.mcp_heartbeat.in_flight_calls > 0);
+            if !stability.observe(&latest, latest.reply_count > baseline_replies, tool_busy) {
                 sleep_remainder(iter_started, Duration::from_millis(500)).await;
                 continue;
             }
@@ -1215,31 +1448,46 @@ async fn watchdog_loop(
             continue;
         }
 
-        if page.opts.nudge_once && nudge_deadline.is_none() {
-            stability.reset_idle();
-            nudge_deadline = Some(Instant::now() + Duration::from_secs(30));
-            let nudge = format!(
-                "Please call report_task_done for task_id=\"{}\" now.",
-                page.task_id
-            );
-            if let Err(DomError::ApprovalRequired {
-                url,
-                last_reply_preview,
-            }) = send_prompt(&page.cdp, page.selectors, None, &nudge).await
-            {
-                page.observe_chat_url(&url, session, last_saved_url);
-                return Ok(page
-                    .finish_human(envelope, HumanBlock::ApprovalCard, &last_reply_preview)
-                    .await);
-            }
+        if !is_probe_idle_for_nudge(&probe) {
+            sleep_remainder(iter_started, Duration::from_millis(500)).await;
             continue;
         }
 
-        if nudge_deadline.is_none_or(|d| Instant::now() >= d) {
-            page.refresh_chat_url(session, last_saved_url).await;
-            return Ok(finish_with_fallback(&page, envelope, fallback).await);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if nudge_tracker.can_nudge(page.opts.nudge_once) && remaining >= MIN_NUDGE_REMAINING {
+            let reply_text = page.capture_reply(fallback).await;
+            let nudge = build_nudge_message(page.task_id, &reply_text);
+            match send_follow_up(&page.cdp, page.selectors, &nudge).await {
+                Ok(()) => {
+                    let total_calls = envelope.map_or(0, |e| e.mcp_heartbeat.total_calls_for_task);
+                    let acceptance_attempts = envelope.map_or(0, |e| e.task.acceptance_attempts);
+                    baseline_replies = probe.reply_count;
+                    stability.reset_idle();
+                    nudge_tracker.record_sent(Instant::now(), total_calls, acceptance_attempts);
+                    continue;
+                }
+                Err(DomError::ApprovalRequired {
+                    url,
+                    last_reply_preview,
+                }) => {
+                    page.observe_chat_url(&url, session, last_saved_url);
+                    let fallback = available_reply(&last_reply_preview, Some(reply_text.as_str()));
+                    return Ok(page
+                        .finish_human(envelope, HumanBlock::ApprovalCard, fallback)
+                        .await);
+                }
+                Err(err) if matches!(err, DomError::Cdp(_)) => {
+                    return Err(page.cdp_monitor_error(err).await);
+                }
+                Err(_) => {
+                    page.refresh_chat_url(session, last_saved_url).await;
+                    return Ok(finish_with_fallback(&page, envelope, fallback).await);
+                }
+            }
         }
-        sleep_remainder(iter_started, Duration::from_millis(500)).await;
+
+        page.refresh_chat_url(session, last_saved_url).await;
+        return Ok(finish_with_fallback(&page, envelope, fallback).await);
     }
 }
 
@@ -1392,11 +1640,46 @@ async fn finish_with_fallback(
     envelope: Option<&TaskEnvelope>,
     reply_preview: &str,
 ) -> DelegateReport {
+    finish_with_fallback_reason(page, envelope, reply_preview, None).await
+}
+
+async fn finish_with_fallback_reason(
+    page: &DelegatePage<'_>,
+    envelope: Option<&TaskEnvelope>,
+    reply_preview: &str,
+    reason_override: Option<&str>,
+) -> DelegateReport {
     let reply = read_last_reply(&page.cdp, page.selectors).await.ok();
     let git_stat = page
         .workspace_root
         .map(compute_git_diff_stat)
         .unwrap_or_default();
+    if let Some(reason) = reason_override {
+        let blockers = vec![reason.to_owned()];
+        let _ = finalize_remote(
+            page.opts.port,
+            page.task_id,
+            FinalizeRemoteInput {
+                blockers: &blockers,
+                ..FinalizeRemoteInput::new(TaskStatus::CompletedUnreported, reason)
+            },
+        )
+        .await;
+        return assemble_and_persist_reports(
+            &page.report_context(envelope),
+            TaskStatus::CompletedUnreported,
+            ReportAssemblyInput {
+                summary: reason.to_owned(),
+                git_stat,
+                blockers,
+                web_reply_excerpt: Some(reply.unwrap_or_else(|| reply_preview.to_owned())),
+                action_required: Some(reason.to_owned()),
+                allow_compact_excerpt: true,
+                ..Default::default()
+            },
+        )
+        .report;
+    }
     if let Some(sentinel) = matching_sentinel(page, reply.as_deref()) {
         return finish_with_sentinel(page, envelope, sentinel, reply.as_deref(), Some(&git_stat))
             .await;
@@ -1433,8 +1716,10 @@ async fn finish_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::{
-        Duration, HumanBlock, Instant, PageProbe, ReplyStability, desktop_notify_disabled,
+        DomPhase, Duration, HumanBlock, Instant, NUDGE_QUIET_TIMEOUT, NudgeTracker, PageProbe,
+        ReplyStability, build_nudge_message, desktop_notify_disabled,
     };
+    use crate::gemini_dom::ContinuePromptInfo;
 
     #[test]
     fn approval_card_takes_precedence_over_other_page_states() {
@@ -1494,6 +1779,116 @@ mod tests {
         probe.last_reply_fingerprint = 2;
         assert!(!stability.observe(&probe, true, false));
         assert_eq!(stability.idle_samples, 0);
+    }
+
+    #[test]
+    fn reply_stability_resets_for_active_and_suspended_dom_phases() {
+        let base_idle = || PageProbe {
+            reply_count: 1,
+            last_reply_len: 12,
+            last_reply_fingerprint: 7,
+            last_reply_preview: "partial work".into(),
+            dom_phase: DomPhase::Idle,
+            ..Default::default()
+        };
+
+        type ProbeMutator = fn(&mut PageProbe);
+        let cases: Vec<(&str, ProbeMutator)> = vec![
+            ("thinking flag", |p| p.thinking = true),
+            ("tool_running flag", |p| p.tool_running = true),
+            ("continue_prompt", |p| {
+                p.continue_prompt = Some(ContinuePromptInfo {
+                    label: "Continue".into(),
+                    prompt_text: "Click continue to keep working".into(),
+                    fingerprint: 42,
+                    point: None,
+                });
+            }),
+            ("DomPhase::Thinking", |p| p.dom_phase = DomPhase::Thinking),
+            ("DomPhase::ToolRunning", |p| {
+                p.dom_phase = DomPhase::ToolRunning
+            }),
+            ("DomPhase::ContinuePrompt", |p| {
+                p.dom_phase = DomPhase::ContinuePrompt
+            }),
+            ("DomPhase::AwaitingApproval", |p| {
+                p.dom_phase = DomPhase::AwaitingApproval
+            }),
+            ("DomPhase::Blocked", |p| p.dom_phase = DomPhase::Blocked),
+        ];
+
+        for (label, mutate) in cases {
+            let mut stability = ReplyStability::default();
+            let idle = base_idle();
+            assert!(!stability.observe(&idle, true, false), "{label} seed");
+            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
+            assert!(!stability.observe(&idle, true, false), "{label} sample 1");
+            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
+            assert!(!stability.observe(&idle, true, false), "{label} sample 2");
+            assert_eq!(
+                stability.idle_samples, 2,
+                "{label} should have 2 idle samples"
+            );
+
+            let mut busy_probe = base_idle();
+            busy_probe.generating = false;
+            mutate(&mut busy_probe);
+            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
+            assert!(
+                !stability.observe(&busy_probe, true, false),
+                "{label} must block stability even when generating == false"
+            );
+            assert_eq!(stability.idle_samples, 0, "{label} must reset idle_samples");
+        }
+    }
+
+    #[test]
+    fn nudge_tracker_clears_quiet_timeout_on_tool_or_acceptance_retry() {
+        let t0 = Instant::now();
+        let mut tracker = NudgeTracker::default();
+        assert!(tracker.can_nudge(true));
+        assert!(!tracker.can_nudge(false));
+
+        // 1. Quiet for 30s with no activity triggers timeout.
+        tracker.record_sent(t0, 5, 0);
+        assert!(!tracker.can_nudge(true));
+        tracker.observe_activity(t0 + Duration::from_secs(29), false, 5, 0, 0);
+        assert!(!tracker.is_quiet_timed_out(t0 + Duration::from_secs(29), NUDGE_QUIET_TIMEOUT));
+        assert!(tracker.is_quiet_timed_out(t0 + Duration::from_secs(30), NUDGE_QUIET_TIMEOUT));
+
+        // 2. DOM activity refreshes the quiet window without killing an active turn.
+        tracker.observe_activity(t0 + Duration::from_secs(20), true, 5, 0, 0);
+        assert!(!tracker.is_quiet_timed_out(t0 + Duration::from_secs(49), NUDGE_QUIET_TIMEOUT));
+        assert!(tracker.is_quiet_timed_out(t0 + Duration::from_secs(50), NUDGE_QUIET_TIMEOUT));
+
+        // 3. Acceptance failure retry clears the old 30s window and allows subsequent rounds.
+        tracker.observe_activity(t0 + Duration::from_secs(25), false, 5, 0, 1);
+        assert!(tracker.pending.is_none());
+        assert!(!tracker.is_quiet_timed_out(t0 + Duration::from_secs(120), NUDGE_QUIET_TIMEOUT));
+        assert!(tracker.can_nudge(true));
+
+        // 4. New MCP tool call clears the old 30s window so multi-tool repair is never killed.
+        let t1 = t0 + Duration::from_secs(40);
+        tracker.record_sent(t1, 5, 1);
+        tracker.observe_activity(t1 + Duration::from_secs(28), false, 6, 0, 1);
+        assert!(tracker.pending.is_none());
+        assert!(!tracker.is_quiet_timed_out(t1 + Duration::from_secs(120), NUDGE_QUIET_TIMEOUT));
+        assert!(tracker.can_nudge(true));
+    }
+
+    #[test]
+    fn build_nudge_message_prefers_continue_when_reply_requests_it() {
+        assert_eq!(
+            build_nudge_message(
+                "task_1",
+                "Tool call budget exhausted.\nReply \"continue\" so I can keep applying patches."
+            ),
+            "continue"
+        );
+        assert_eq!(
+            build_nudge_message("task_1", "All edits applied and verified."),
+            "Please call report_task_done for task_id=\"task_1\" now."
+        );
     }
 
     #[test]

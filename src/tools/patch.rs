@@ -9,7 +9,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::args::{PatchEdit, RollbackLastArgs, SafePatchArgs};
 use super::helpers::{bounded, poisoned, problem, read_text, reject_reserved_with_mode};
-use super::{AgentTools, MAX_FILE_BYTES, MUTATION_RESPONSE_BYTES, ToolError, ToolResult, ToolText};
+use super::{
+    AgentTools, MAX_FILE_BYTES, MUTATION_RESPONSE_BYTES, TaskBinding, ToolError, ToolResult,
+    ToolText,
+};
 use crate::guard::truncate_utf8;
 use crate::read_output::sha256_hex;
 use crate::redact::{TextKind, introduces_placeholder};
@@ -18,17 +21,21 @@ use crate::write_fence::{WriteFence, normalize_relative};
 
 impl AgentTools {
     pub async fn safe_patch(&self, args: SafePatchArgs, cancel: CancellationToken) -> String {
-        self.bounded_mutation_text(self.safe_patch_inner(args, cancel).await)
-            .text
+        self.bounded_mutation_text(
+            self.safe_patch_inner(args, &TaskBinding::default(), cancel)
+                .await,
+        )
+        .text
     }
 
     pub(super) async fn safe_patch_inner(
         &self,
         args: SafePatchArgs,
+        binding: &TaskBinding,
         cancel: CancellationToken,
     ) -> ToolResult<ToolText> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation()?;
+        self.check_mutation_for_binding(binding)?;
         if cancel.is_cancelled() {
             return Err(problem("patch cancelled; no files changed"));
         }
@@ -40,7 +47,7 @@ impl AgentTools {
         let task_fence = self
             .task_bus
             .as_ref()
-            .map(|bus| bus.active_write_fence())
+            .map(|bus| bus.write_fence_for_binding(binding.task_id.as_deref()))
             .transpose()?;
         let mut fences = vec![&self.fence];
         if let Some(fence) = &task_fence {
@@ -381,12 +388,25 @@ impl AgentTools {
     }
 
     pub async fn rollback_last(&self, args: RollbackLastArgs) -> String {
-        bounded(self.rollback_last_inner(args).await)
+        self.rollback_last_bound(args, &TaskBinding::default())
+            .await
     }
 
-    pub(super) async fn rollback_last_inner(&self, args: RollbackLastArgs) -> ToolResult<String> {
+    pub(super) async fn rollback_last_bound(
+        &self,
+        args: RollbackLastArgs,
+        binding: &TaskBinding,
+    ) -> String {
+        bounded(self.rollback_last_inner(args, binding).await)
+    }
+
+    pub(super) async fn rollback_last_inner(
+        &self,
+        args: RollbackLastArgs,
+        binding: &TaskBinding,
+    ) -> ToolResult<String> {
         let _operation = self.mutation.lock().await;
-        self.check_mutation()?;
+        self.check_mutation_for_binding(binding)?;
         let id = match args.snapshot_id {
             Some(id) => id,
             None => self.snapshots.most_recent_id()?,
