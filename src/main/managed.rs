@@ -217,9 +217,15 @@ impl WorkspaceManager {
         } else {
             None
         };
-        let (approval_card, can_resume, tab_state) = supervisor
+        let (approval_card, _, tab_state) = supervisor
             .map(|sup| sup.task_wait_extras(&snapshot.task.task_id))
             .unwrap_or((None, false, None));
+        let factual = geminix::delegate::compute_factual_state(
+            snapshot.task.status,
+            tab_state,
+            snapshot.task.isolation_branch.is_some(),
+            report.as_ref().and_then(|r| r.chat_url.as_deref()),
+        );
         Ok(json!({
             "task": snapshot.task,
             "mcp_heartbeat": snapshot.mcp_heartbeat,
@@ -227,7 +233,10 @@ impl WorkspaceManager {
             "ledger_summary": ledger_summary,
             "delegate_report": report,
             "approval_card": approval_card,
-            "can_resume": can_resume,
+            "can_resume": factual.can_resume,
+            "can_continue": factual.can_continue,
+            "web_state": factual.web_state,
+            "recommended_action": factual.recommended_action,
             "tab_state": tab_state,
         }))
     }
@@ -369,6 +378,7 @@ impl WorkspaceManager {
         report.isolation = worktree::collect(lease, runtime, success, current.redactor())
             .await
             .map_err(internal)?;
+        report.apply_factual_state(None, lease.isolation.is_some());
         if !snapshot.task.status.is_terminal() {
             bus.finalize_task(
                 &lease.task_id,

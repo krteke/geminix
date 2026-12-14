@@ -920,8 +920,7 @@ impl TaskBus {
         let mut next_data = guard.data.clone();
         let can_claim = |task: &TaskRecord| {
             task.status.is_claimable()
-                || (task.claimed_at.is_none()
-                    && matches!(task.status, TaskStatus::AwaitingHuman | TaskStatus::Running))
+                || (task.claimed_at.is_none() && task.status == TaskStatus::AwaitingHuman)
         };
         let index = match task_id {
             Some(id) => next_data
@@ -935,8 +934,7 @@ impl TaskBus {
         };
         let task = &mut next_data.tasks[index];
         let pending = task.status == TaskStatus::Pending
-            || (task.claimed_at.is_none()
-                && matches!(task.status, TaskStatus::AwaitingHuman | TaskStatus::Running));
+            || (task.claimed_at.is_none() && task.status == TaskStatus::AwaitingHuman);
         let needs_nonce =
             task.nonce.is_none() && task.template.is_some_and(TaskTemplate::is_read_only);
         let needs_exec_token = task.exec_token.is_none();
@@ -1010,6 +1008,44 @@ impl TaskBus {
         } else {
             task.pause_reason = None;
         }
+        let record = task.clone();
+        self.persist(&next_data)?;
+        guard.data = next_data;
+        guard.seq = next_seq;
+        let _ = self.notify_tx.send(next_seq);
+        Ok(record)
+    }
+
+    /// Resume a suspended task (`AwaitingHuman` / `ToolBudgetPaused`) cleanly:
+    /// - If it has never been claimed (`claimed_at.is_none()`), restore `Pending`
+    ///   so `get_pending_task` can claim it normally.
+    /// - Otherwise restore `Running`.
+    pub fn resume_task(&self, task_id: &str) -> Result<TaskRecord, TaskBusError> {
+        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut next_data = guard.data.clone();
+        let index = next_data
+            .tasks
+            .iter()
+            .rposition(|task| task.task_id == task_id)
+            .ok_or_else(|| TaskBusError::NotFound(task_id.to_owned()))?;
+        let current = next_data.tasks[index].status;
+        if current.is_terminal() {
+            return Err(TaskBusError::Conflict(format!(
+                "cannot resume terminal task {task_id} ({current:?})"
+            )));
+        }
+        let timestamp = now();
+        let next_seq = guard.seq.saturating_add(1);
+        let task = &mut next_data.tasks[index];
+        task.status = if task.claimed_at.is_none() {
+            TaskStatus::Pending
+        } else {
+            TaskStatus::Running
+        };
+        task.updated_at = timestamp;
+        task.seq = next_seq;
+        task.pause_reason = None;
+        task.paused_at = None;
         let record = task.clone();
         self.persist(&next_data)?;
         guard.data = next_data;
@@ -2007,6 +2043,36 @@ mod tests {
             bus.transition_task(&task.task_id, TaskStatus::Running, None),
             Err(TaskBusError::Conflict(_))
         ));
+    }
+
+    #[test]
+    fn resume_task_restores_pending_before_claim_and_running_after_claim() {
+        let temp = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let bus = TaskBus::load_at(temp.path(), state.path().join("tasks.json")).unwrap();
+
+        let pre = bus.submit_task(sample_req("pre-claim", false)).unwrap();
+        bus.transition_task(&pre.task_id, TaskStatus::AwaitingHuman, Some("card".into()))
+            .unwrap();
+        let resumed_pre = bus.resume_task(&pre.task_id).unwrap();
+        assert_eq!(resumed_pre.status, TaskStatus::Pending);
+        assert!(resumed_pre.paused_at.is_none());
+        let claimed = bus.claim_pending_task(Some(&pre.task_id)).unwrap();
+        assert!(claimed.is_some());
+
+        bus.transition_task(
+            &pre.task_id,
+            TaskStatus::AwaitingHuman,
+            Some("card2".into()),
+        )
+        .unwrap();
+        let resumed_post = bus.resume_task(&pre.task_id).unwrap();
+        assert_eq!(resumed_post.status, TaskStatus::Running);
+        assert!(
+            bus.claim_pending_task(Some(&pre.task_id))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

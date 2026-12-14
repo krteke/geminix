@@ -8,17 +8,14 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 use crate::gemini_dom::{
-    DomError, DomPhase, PageProbe, SentinelDone, click_approval_decision, click_continue_button,
-    probe_unblocked_page, read_last_reply, send_follow_up, stop_generation,
+    DomError, DomPhase, PageProbe, click_continue_button, read_last_reply, send_follow_up,
+    stop_generation,
 };
-use crate::redact::TextKind;
-use crate::task_bus::{FinalizeTaskRequest, TaskBus, TaskStatus, TaskTemplate};
+use crate::task_bus::{FinalizeTaskRequest, TaskBus, TaskSnapshot, TaskStatus, TaskTemplate};
 
 use super::super::monitor::{Observation, observe_page, observe_reply};
 use super::super::report::{
-    DelegateReport, ReportAssemblyInput, ReportContext, assemble_and_persist_reports,
-    build_final_report, build_human_report, compute_git_diff_stat, has_partial_output,
-    update_persisted_full_report,
+    DelegateReport, build_final_report, has_partial_output, update_persisted_full_report,
 };
 use super::super::session::{TaskEnvelope, classify_dom_error, is_specific_gemini_chat_url};
 use super::super::tab_lease::TabLeaseState;
@@ -26,67 +23,12 @@ use super::super::watchdog::{
     HumanBlock, MAX_BUDGET_CONTINUES, MIN_CONTINUE_REMAINING, MIN_NUDGE_REMAINING,
     NUDGE_QUIET_TIMEOUT, NudgeTracker, ReplyStability, STOP_GENERATION_TIMEOUT, available_reply,
     build_nonce_report, build_nudge_message, is_probe_active_or_blocked, is_probe_idle_for_nudge,
-    matching_sentinel_for, notify_approval_required_with, recent_activity, sleep_remainder,
+    matching_sentinel_for, recent_activity, sleep_remainder,
 };
-use super::super::{
-    DelegateError, DelegateErrorKind, exit_code_for_status, exit_reason_for_status,
-};
+use super::super::{DelegateError, DelegateErrorKind};
 use super::launch::{SpawnContext, copy_report_file};
+use super::phase2_report::LocalFinalize;
 use super::{ApprovalPolicy, DelegateSupervisor, SupervisorCommand};
-
-macro_rules! capture_reply {
-    ($ctx:expr, $fallback:expr) => {{
-        let fb = $fallback;
-        match read_last_reply(&$ctx.cdp, &$ctx.selectors).await {
-            Ok(reply) if !reply.is_empty() => reply,
-            _ => fb,
-        }
-    }};
-}
-
-macro_rules! stop_best_effort {
-    ($ctx:expr) => {
-        timeout(
-            STOP_GENERATION_TIMEOUT,
-            stop_generation(&$ctx.cdp, &$ctx.selectors),
-        )
-        .await
-        .is_ok_and(|r| r.is_ok())
-    };
-}
-
-macro_rules! read_reply_opt {
-    ($ctx:expr) => {
-        read_last_reply(&$ctx.cdp, &$ctx.selectors).await.ok()
-    };
-}
-
-macro_rules! refresh_chat_url {
-    ($sup:expr, $ctx:expr) => {{
-        if !is_specific_gemini_chat_url(&$ctx.current_url) {
-            if let Ok(Ok(val)) = tokio::time::timeout(
-                Duration::from_millis(800),
-                $ctx.cdp.eval_json("location.href || ''"),
-            )
-            .await
-                && let Some(fresh_url) = val.as_str()
-                && !fresh_url.is_empty()
-                && is_specific_gemini_chat_url(fresh_url)
-            {
-                $ctx.current_url = fresh_url.to_owned();
-            }
-        }
-        $sup.tab_leases.observe_url(
-            &$ctx.target.id,
-            &$ctx.task_id,
-            &$ctx.current_url,
-            $ctx.web_meta.ui_mode.as_deref(),
-            $ctx.web_meta.web_model.as_deref(),
-            $ctx.persist_legacy_session && !$ctx.managed,
-            $ctx.paths.as_ref(),
-        );
-    }};
-}
 
 struct FinalizeReportMeta {
     task_id: String,
@@ -116,6 +58,40 @@ struct LoopOutcome {
     meta: FinalizeReportMeta,
     report: DelegateReport,
     pending_cancel_reply: Option<oneshot::Sender<Result<serde_json::Value, DelegateError>>>,
+}
+
+pub(super) struct InnerOutcome {
+    pub(super) report: DelegateReport,
+    pub(super) dirty_tab: bool,
+    pub(super) pending_cancel_reply:
+        Option<oneshot::Sender<Result<serde_json::Value, DelegateError>>>,
+}
+
+type RoundOutput = Result<
+    (TaskSnapshot, Result<Observation<PageProbe>, DomError>),
+    Result<crate::task_bus::TaskBusError, PageProbe>,
+>;
+
+pub(super) struct Phase2Runner {
+    pub(super) sup: Arc<DelegateSupervisor>,
+    pub(super) bus: Arc<TaskBus>,
+    pub(super) ctx: SpawnContext,
+    pub(super) deadline: Instant,
+    pub(super) read_only: bool,
+    pub(super) stability: ReplyStability,
+    pub(super) saved_partial_reply: Option<String>,
+    pub(super) nudge_tracker: NudgeTracker,
+    pub(super) budget_continues: u8,
+    pub(super) last_envelope: Option<TaskEnvelope>,
+    pub(super) approval_suspended_since: Option<Instant>,
+    pub(super) notified_approval_fingerprint: Option<u32>,
+    pub(super) notification_dismiss: Option<CancellationToken>,
+}
+
+impl Drop for Phase2Runner {
+    fn drop(&mut self) {
+        self.dismiss_approval_notification();
+    }
 }
 
 pub(super) fn spawn_phase2_primary(sup: Arc<DelegateSupervisor>, ctx: Box<SpawnContext>) {
@@ -220,1386 +196,952 @@ async fn finalize_supervised_report(
 
 async fn run_phase2_loop(
     sup: Arc<DelegateSupervisor>,
-    mut ctx: Box<SpawnContext>,
+    ctx: Box<SpawnContext>,
     mut cmd_rx: mpsc::Receiver<SupervisorCommand>,
     cancel_tok: CancellationToken,
 ) -> LoopOutcome {
-    let outcome = run_phase2_loop_inner(Arc::clone(&sup), &mut ctx, &mut cmd_rx, cancel_tok).await;
-    let tab_state = if outcome.dirty_tab {
-        TabLeaseState::Dirty
-    } else {
-        TabLeaseState::Idle
-    };
-    let paths = sup.host.paths();
-    sup.tab_leases.finish_task(
-        &ctx.target.id,
-        &ctx.task_id,
-        tab_state,
-        Some(&ctx.current_url),
-        ctx.web_meta.ui_mode.as_deref(),
-        ctx.web_meta.web_model.as_deref(),
-        ctx.persist_legacy_session && !ctx.managed && is_specific_gemini_chat_url(&ctx.current_url),
-        paths.as_ref(),
-    );
-    LoopOutcome {
-        meta: FinalizeReportMeta::from_ctx(&ctx),
-        opts: ctx.opts.clone(),
-        workspace_root: ctx.workspace_root.clone(),
-        selectors: ctx.selectors.clone(),
-        no_notify: ctx.no_notify,
-        report: outcome.report,
-        pending_cancel_reply: outcome.pending_cancel_reply,
-    }
-}
-
-struct InnerOutcome {
-    report: DelegateReport,
-    dirty_tab: bool,
-    pending_cancel_reply: Option<oneshot::Sender<Result<serde_json::Value, DelegateError>>>,
-}
-
-async fn run_phase2_loop_inner(
-    sup: Arc<DelegateSupervisor>,
-    ctx: &mut SpawnContext,
-    cmd_rx: &mut mpsc::Receiver<SupervisorCommand>,
-    cancel_tok: CancellationToken,
-) -> InnerOutcome {
-    let sup = &sup;
     let Some(bus) = sup.host.active_tools().task_bus() else {
-        let rep = build_error_report(
-            sup,
-            ctx,
-            None,
-            DelegateError::new(
-                DelegateErrorKind::GatewayUnreachable,
-                "task bus unavailable",
-            ),
+        let meta = FinalizeReportMeta::from_ctx(&ctx);
+        let err = DelegateError::new(
+            DelegateErrorKind::GatewayUnreachable,
+            "task bus unavailable",
         );
-        return InnerOutcome {
-            report: rep,
-            dirty_tab: true,
-            pending_cancel_reply: None,
-        };
-    };
-
-    let deadline = Instant::now() + Duration::from_secs(ctx.opts.timeout_sec.max(5));
-    let read_only = ctx.opts.template.is_some_and(TaskTemplate::is_read_only);
-    let mut stability = ReplyStability::default();
-    let mut saved_partial_reply: Option<String> = None;
-    let mut nudge_tracker = NudgeTracker::default();
-    let mut budget_continues: u8 = 0;
-    let mut last_envelope: Option<TaskEnvelope> = None;
-    let mut approval_suspended_since = ctx.initial_approval_pending.then(Instant::now);
-
-    loop {
-        let iter_started = Instant::now();
-        if let Some(since) = approval_suspended_since
-            && since.elapsed() >= Duration::from_secs(ctx.opts.approval_timeout_sec.max(5))
-        {
-            refresh_chat_url!(sup, ctx);
-            let fallback =
-                available_reply(stability.last_preview(), saved_partial_reply.as_deref());
-            let rep = finish_human(
-                Arc::clone(sup),
-                Arc::clone(&bus),
-                ctx,
-                last_envelope.clone(),
-                HumanBlock::ApprovalCard,
-                capture_reply!(ctx, fallback.to_owned()),
-            );
-            return InnerOutcome {
-                report: rep,
-                dirty_tab: false,
-                pending_cancel_reply: None,
-            };
-        }
-
-        if iter_started >= deadline {
-            refresh_chat_url!(sup, ctx);
-            let reason = "Delegation exceeded --timeout-sec";
-            let blockers = vec![reason.to_owned()];
-            let fallback =
-                available_reply(stability.last_preview(), saved_partial_reply.as_deref());
-            finalize_local_bus(
-                &bus,
-                sup,
-                ctx,
-                TaskStatus::TimedOut,
-                reason,
-                blockers,
-                true,
-                false,
-            );
-            let stop_clean = stop_best_effort!(ctx);
-            let reply = capture_reply!(ctx, fallback.to_owned());
-            let rep = build_final_report(
-                &report_context(sup, ctx, last_envelope.as_ref()),
-                TaskStatus::TimedOut,
-                Some(reply),
-                Some(reason.into()),
-            );
-            return InnerOutcome {
-                report: rep,
-                dirty_tab: !stop_clean,
-                pending_cancel_reply: None,
-            };
-        }
-
-        let wait_timeout_ms = if approval_suspended_since.is_some() {
-            500
-        } else {
-            2000
-        };
-        let wait_bus = Arc::clone(&bus);
-        let wait_task_id = ctx.task_id.clone();
-        let wait_last_seq = ctx.last_seq;
-        let wait_fut = async move {
-            wait_bus
-                .wait_for_change(
-                    &wait_task_id,
-                    wait_last_seq,
-                    Duration::from_millis(wait_timeout_ms),
-                )
-                .await
-        };
-        let probe_selectors = ctx.selectors.clone();
-        let probe_fut = async {
-            match observe_page(&mut ctx.cdp, &probe_selectors).await {
-                Ok(obs) if obs.value.approval_card_visible => Err(obs.value),
-                other => Ok(other),
-            }
-        };
-
-        type RoundOutput = Result<
-            (
-                crate::task_bus::TaskSnapshot,
-                Result<Observation<PageProbe>, DomError>,
-            ),
-            Result<crate::task_bus::TaskBusError, PageProbe>,
-        >;
-
-        enum SelectBranch {
-            Cancelled,
-            Command(Option<SupervisorCommand>),
-            Round(Box<RoundOutput>),
-        }
-
-        let branch = tokio::select! {
-            _ = cancel_tok.cancelled() => SelectBranch::Cancelled,
-            cmd = cmd_rx.recv() => SelectBranch::Command(cmd),
-            round = async {
-                let (w, p) = tokio::join!(wait_fut, probe_fut);
-                match (w, p) {
-                    (Ok(snap), Ok(probe)) => Ok((snap, probe)),
-                    (Err(bus_err), _) => Err(Ok(bus_err)),
-                    (_, Err(approval_probe)) => Err(Err(approval_probe)),
-                }
-            } => SelectBranch::Round(Box::new(round)),
-        };
-
-        match branch {
-            SelectBranch::Cancelled => {
-                return handle_cancel(
-                    Arc::clone(sup),
-                    Arc::clone(&bus),
-                    ctx,
-                    true,
-                    None,
-                    last_envelope.clone(),
-                )
-                .await;
-            }
-            SelectBranch::Command(None) => {
-                // Channel closed unexpectedly; treat as cancel.
-                return handle_cancel(
-                    Arc::clone(sup),
-                    Arc::clone(&bus),
-                    ctx,
-                    true,
-                    None,
-                    last_envelope.clone(),
-                )
-                .await;
-            }
-            SelectBranch::Command(Some(SupervisorCommand::Cancel {
-                abort_inflight,
-                reply,
-            })) => {
-                return handle_cancel(
-                    Arc::clone(sup),
-                    Arc::clone(&bus),
-                    ctx,
-                    abort_inflight,
-                    Some(reply),
-                    last_envelope.clone(),
-                )
-                .await;
-            }
-            SelectBranch::Command(Some(SupervisorCommand::Approve {
-                decision,
-                expected_fingerprint,
-                reply,
-            })) => {
-                match Box::pin(click_approval_decision(
-                    &ctx.cdp,
-                    &ctx.selectors,
-                    decision,
-                    expected_fingerprint,
-                ))
-                .await
-                {
-                    Ok(card) => {
-                        approval_suspended_since = None;
-                        sup.set_approval_card(&ctx.task_id, None);
-                        let _ = bus.transition_task(&ctx.task_id, TaskStatus::Running, None);
-                        sup.tab_leases.mark_resumed(&ctx.target.id, &ctx.task_id);
-                        stability.reset_idle();
-                        nudge_tracker.clear_wait();
-                        let _ = reply.send(Ok(card));
-                    }
-                    Err(err) => {
-                        let _ = reply.send(Err(classify_dom_error(err)));
-                    }
-                }
-                continue;
-            }
-            SelectBranch::Command(Some(SupervisorCommand::Nudge { message, reply })) => {
-                let probe = match Box::pin(probe_unblocked_page(&ctx.cdp, &ctx.selectors)).await {
-                    Ok(p) => p,
-                    Err(err) => {
-                        let _ = reply.send(Err(classify_dom_error(err)));
-                        continue;
-                    }
-                };
-                let nudge_msg = match message.filter(|m| !m.trim().is_empty()) {
-                    Some(custom) => custom,
-                    None => {
-                        let rep_text = capture_reply!(ctx, stability.last_preview().to_owned());
-                        build_nudge_message(&ctx.task_id, &rep_text)
-                    }
-                };
-                match Box::pin(send_follow_up(&ctx.cdp, &ctx.selectors, &nudge_msg)).await {
-                    Ok(()) => {
-                        ctx.baseline_replies = probe.reply_count;
-                        stability.reset_idle();
-                        let total_calls = last_envelope
-                            .as_ref()
-                            .map_or(0, |e| e.mcp_heartbeat.total_calls_for_task);
-                        let acc_attempts = last_envelope
-                            .as_ref()
-                            .map_or(0, |e| e.task.acceptance_attempts);
-                        nudge_tracker.record_sent(Instant::now(), total_calls, acc_attempts);
-                        let _ = reply.send(Ok(json!({
-                            "nudged": true,
-                            "task_id": ctx.task_id,
-                            "message": nudge_msg,
-                        })));
-                    }
-                    Err(err) => {
-                        let _ = reply.send(Err(classify_dom_error(err)));
-                    }
-                }
-                continue;
-            }
-            SelectBranch::Round(round) => match *round {
-                Err(Ok(bus_err)) => {
-                    let stop_clean = stop_best_effort!(ctx);
-                    let rep = build_error_report(
-                        sup,
-                        ctx,
-                        last_envelope.as_ref(),
-                        DelegateError::new(DelegateErrorKind::LocalError, bus_err.to_string()),
-                    );
-                    return InnerOutcome {
-                        report: rep,
-                        dirty_tab: !stop_clean,
-                        pending_cancel_reply: None,
-                    };
-                }
-                Err(Err(approval_probe)) => {
-                    observe_chat_url(sup, ctx, &approval_probe.url);
-                    if ctx.approval_policy == ApprovalPolicy::Suspend {
-                        if approval_suspended_since.is_none() {
-                            approval_suspended_since = Some(Instant::now());
-                            notify_approval_required_with(ctx.no_notify);
-                            let _ = bus.transition_task(
-                                &ctx.task_id,
-                                TaskStatus::AwaitingHuman,
-                                Some(HumanBlock::ApprovalCard.reason().to_owned()),
-                            );
-                            sup.tab_leases.mark_suspended(&ctx.target.id, &ctx.task_id);
-                        }
-                        sup.set_approval_card(&ctx.task_id, approval_probe.approval_card);
-                        stability.reset_idle();
-                        sleep_remainder(iter_started, Duration::from_millis(400)).await;
-                        continue;
-                    }
-                    let fallback = available_reply(
-                        &approval_probe.last_reply_preview,
-                        saved_partial_reply.as_deref(),
-                    );
-                    let rep = finish_human(
-                        Arc::clone(sup),
-                        Arc::clone(&bus),
-                        ctx,
-                        last_envelope.clone(),
-                        HumanBlock::ApprovalCard,
-                        capture_reply!(ctx, fallback.to_owned()),
-                    );
-                    return InnerOutcome {
-                        report: rep,
-                        dirty_tab: false,
-                        pending_cancel_reply: None,
-                    };
-                }
-                Ok((snapshot, probe_res)) => {
-                    if let Ok(obs) = &probe_res {
-                        observe_chat_url(sup, ctx, &obs.value.url);
-                    }
-
-                    let env = TaskEnvelope {
-                        task: snapshot.task,
-                        mcp_heartbeat: snapshot.mcp_heartbeat,
-                        seq: snapshot.seq,
-                        delegate_report: None,
-                        ledger_summary: Some(sup.host.ledger_summary()),
-                        approval_card: None,
-                        can_resume: false,
-                        tab_state: sup.tab_leases.tab_state_for_task(&ctx.task_id),
-                    };
-                    ctx.last_seq = env.seq;
-
-                    if env.task.status.is_terminal() {
-                        refresh_chat_url!(sup, ctx);
-                        let status = env.task.status;
-                        let mut stop_clean = true;
-                        if matches!(
-                            status,
-                            TaskStatus::Cancelled
-                                | TaskStatus::TimedOut
-                                | TaskStatus::Failed
-                                | TaskStatus::RateLimited
-                        ) && probe_res.as_ref().map_or(true, |p| {
-                            p.value.generating
-                                || p.value.thinking
-                                || p.value.tool_running
-                                || p.value.dom_phase == DomPhase::Unknown
-                        }) {
-                            stop_clean = stop_best_effort!(ctx);
-                        }
-                        let reply = if has_partial_output(status) {
-                            let preview = probe_res
-                                .as_ref()
-                                .map_or(stability.last_preview(), |p| &p.value.last_reply_preview);
-                            Some(capture_reply!(
-                                ctx,
-                                available_reply(preview, saved_partial_reply.as_deref()).to_owned()
-                            ))
-                        } else {
-                            None
-                        };
-                        let rep = build_final_report(
-                            &report_context(sup, ctx, Some(&env)),
-                            status,
-                            reply,
-                            None,
-                        );
-                        return InnerOutcome {
-                            report: rep,
-                            dirty_tab: !stop_clean,
-                            pending_cancel_reply: None,
-                        };
-                    }
-
-                    last_envelope = Some(env);
-                    let obs = match probe_res {
-                        Ok(obs) => obs,
-                        Err(err) => {
-                            finalize_local_bus(
-                                &bus,
-                                sup,
-                                ctx,
-                                TaskStatus::Failed,
-                                &err.to_string(),
-                                vec![err.to_string()],
-                                true,
-                                false,
-                            );
-                            let rep = build_error_report(
-                                sup,
-                                ctx,
-                                last_envelope.as_ref(),
-                                classify_dom_error(err),
-                            );
-                            return InnerOutcome {
-                                report: rep,
-                                dirty_tab: true,
-                                pending_cancel_reply: None,
-                            };
-                        }
-                    };
-                    if obs.recovered {
-                        stability.reset_idle();
-                    }
-                    let probe = obs.value;
-                    let envelope = last_envelope.as_ref();
-                    let fallback =
-                        available_reply(&probe.last_reply_preview, saved_partial_reply.as_deref());
-
-                    if approval_suspended_since.is_some()
-                        && !probe.approval_card_visible
-                        && !probe.login_redirect
-                        && !probe.captcha_required
-                        && !probe.rate_limited
-                    {
-                        approval_suspended_since = None;
-                        sup.set_approval_card(&ctx.task_id, None);
-                        let _ = bus.transition_task(&ctx.task_id, TaskStatus::Running, None);
-                        sup.tab_leases.mark_resumed(&ctx.target.id, &ctx.task_id);
-                        stability.reset_idle();
-                        nudge_tracker.clear_wait();
-                    }
-
-                    if let Some(block) = HumanBlock::from_probe(&probe) {
-                        if probe.web_model.is_some() {
-                            ctx.web_meta.web_model = probe.web_model.clone();
-                        }
-                        if matches!(block, HumanBlock::ApprovalCard)
-                            && ctx.approval_policy == ApprovalPolicy::Suspend
-                        {
-                            if approval_suspended_since.is_none() {
-                                approval_suspended_since = Some(Instant::now());
-                                notify_approval_required_with(ctx.no_notify);
-                                let _ = bus.transition_task(
-                                    &ctx.task_id,
-                                    TaskStatus::AwaitingHuman,
-                                    Some(block.reason().to_owned()),
-                                );
-                                sup.tab_leases.mark_suspended(&ctx.target.id, &ctx.task_id);
-                            }
-                            sup.set_approval_card(&ctx.task_id, probe.approval_card);
-                            stability.reset_idle();
-                            sleep_remainder(iter_started, Duration::from_millis(400)).await;
-                            continue;
-                        }
-                        let rep = finish_human(
-                            Arc::clone(sup),
-                            Arc::clone(&bus),
-                            ctx,
-                            envelope.cloned(),
-                            block,
-                            capture_reply!(ctx, fallback.to_owned()),
-                        );
-                        let dirty = matches!(block, HumanBlock::Login | HumanBlock::Captcha);
-                        return InnerOutcome {
-                            report: rep,
-                            dirty_tab: dirty,
-                            pending_cancel_reply: None,
-                        };
-                    }
-
-                    if !probe.generating
-                        && let Some(ref continue_prompt) = probe.continue_prompt
-                    {
-                        let prompt_reason = if continue_prompt.prompt_text.trim().is_empty() {
-                            "Gemini Web paused on tool call budget (Continue prompt visible)."
-                        } else {
-                            continue_prompt.prompt_text.as_str()
-                        };
-                        let _ = bus.transition_task(
-                            &ctx.task_id,
-                            TaskStatus::ToolBudgetPaused,
-                            Some(prompt_reason.to_owned()),
-                        );
-                        let remaining = deadline.saturating_duration_since(Instant::now());
-                        if budget_continues < MAX_BUDGET_CONTINUES
-                            && remaining >= MIN_CONTINUE_REMAINING
-                        {
-                            match Box::pin(click_continue_button(
-                                &ctx.cdp,
-                                &ctx.selectors,
-                                Some(continue_prompt.fingerprint),
-                            ))
-                            .await
-                            {
-                                Ok(_) => {
-                                    budget_continues = budget_continues.saturating_add(1);
-                                    let _ = bus.transition_task(
-                                        &ctx.task_id,
-                                        TaskStatus::Running,
-                                        None,
-                                    );
-                                    stability.reset_idle();
-                                    ctx.baseline_replies = probe.reply_count;
-                                    nudge_tracker.clear_wait();
-                                    sleep_remainder(iter_started, Duration::from_millis(500)).await;
-                                    continue;
-                                }
-                                Err(DomError::ApprovalRequired {
-                                    url,
-                                    last_reply_preview,
-                                }) => {
-                                    observe_chat_url(sup, ctx, &url);
-                                    let fallback = available_reply(
-                                        &last_reply_preview,
-                                        saved_partial_reply.as_deref(),
-                                    );
-                                    if ctx.approval_policy == ApprovalPolicy::Suspend {
-                                        approval_suspended_since = Some(Instant::now());
-                                        notify_approval_required_with(ctx.no_notify);
-                                        let _ = bus.transition_task(
-                                            &ctx.task_id,
-                                            TaskStatus::AwaitingHuman,
-                                            Some(HumanBlock::ApprovalCard.reason().to_owned()),
-                                        );
-                                        sup.tab_leases.mark_suspended(&ctx.target.id, &ctx.task_id);
-                                        sleep_remainder(iter_started, Duration::from_millis(400))
-                                            .await;
-                                        continue;
-                                    }
-                                    let rep = finish_human(
-                                        Arc::clone(sup),
-                                        Arc::clone(&bus),
-                                        ctx,
-                                        envelope.cloned(),
-                                        HumanBlock::ApprovalCard,
-                                        capture_reply!(ctx, fallback.to_owned()),
-                                    );
-                                    return InnerOutcome {
-                                        report: rep,
-                                        dirty_tab: false,
-                                        pending_cancel_reply: None,
-                                    };
-                                }
-                                Err(err) => {
-                                    refresh_chat_url!(sup, ctx);
-                                    let detail = format!(
-                                        "ToolBudgetPaused: failed to click Continue ({err}); {prompt_reason}"
-                                    );
-                                    let rep = finish_with_fallback_reason(
-                                        Arc::clone(sup),
-                                        Arc::clone(&bus),
-                                        ctx,
-                                        envelope.cloned(),
-                                        read_reply_opt!(ctx),
-                                        fallback.to_owned(),
-                                        Some(detail),
-                                    );
-                                    return InnerOutcome {
-                                        report: rep,
-                                        dirty_tab: false,
-                                        pending_cancel_reply: None,
-                                    };
-                                }
-                            }
-                        }
-                        refresh_chat_url!(sup, ctx);
-                        let detail = if budget_continues >= MAX_BUDGET_CONTINUES {
-                            format!(
-                                "ToolBudgetPaused: exhausted automatic continue attempts ({MAX_BUDGET_CONTINUES}); {prompt_reason}"
-                            )
-                        } else {
-                            format!(
-                                "ToolBudgetPaused: insufficient remaining time to continue; {prompt_reason}"
-                            )
-                        };
-                        let rep = finish_with_fallback_reason(
-                            Arc::clone(sup),
-                            Arc::clone(&bus),
-                            ctx,
-                            envelope.cloned(),
-                            read_reply_opt!(ctx),
-                            fallback.to_owned(),
-                            Some(detail),
-                        );
-                        return InnerOutcome {
-                            report: rep,
-                            dirty_tab: false,
-                            pending_cancel_reply: None,
-                        };
-                    }
-
-                    if !read_only {
-                        let now = Instant::now();
-                        let total_calls =
-                            envelope.map_or(0, |e| e.mcp_heartbeat.total_calls_for_task);
-                        let in_flight = envelope.map_or(0, |e| e.mcp_heartbeat.in_flight_calls);
-                        let acceptance_attempts =
-                            envelope.map_or(0, |e| e.task.acceptance_attempts);
-                        nudge_tracker.observe_activity(
-                            now,
-                            is_probe_active_or_blocked(&probe),
-                            total_calls,
-                            in_flight,
-                            acceptance_attempts,
-                        );
-                        if nudge_tracker.is_quiet_timed_out(now, NUDGE_QUIET_TIMEOUT) {
-                            refresh_chat_url!(sup, ctx);
-                            let rep = finish_with_fallback_reason(
-                                Arc::clone(sup),
-                                Arc::clone(&bus),
-                                ctx,
-                                envelope.cloned(),
-                                read_reply_opt!(ctx),
-                                fallback.to_owned(),
-                                None,
-                            );
-                            return InnerOutcome {
-                                report: rep,
-                                dirty_tab: false,
-                                pending_cancel_reply: None,
-                            };
-                        }
-                    }
-
-                    let heartbeat_active = envelope.is_some_and(|env| {
-                        env.mcp_heartbeat.in_flight_calls > 0
-                            || (!read_only
-                                && recent_activity(&env.mcp_heartbeat, Duration::from_secs(15)))
-                    });
-                    let has_new_reply = probe.reply_count > ctx.baseline_replies
-                        && (read_only || probe.last_reply_len > 0);
-                    if !stability.observe(&probe, has_new_reply, heartbeat_active) {
-                        sleep_remainder(iter_started, Duration::from_millis(500)).await;
-                        continue;
-                    }
-
-                    if read_only {
-                        let nonce = envelope.and_then(|env| env.task.nonce.as_deref());
-                        let Some(nonce) = nonce else {
-                            sleep_remainder(iter_started, Duration::from_millis(500)).await;
-                            continue;
-                        };
-                        let Observation {
-                            value: (latest, reply),
-                            recovered,
-                        } = match observe_reply(&mut ctx.cdp, &ctx.selectors).await {
-                            Ok(observation) => observation,
-                            Err(err) => {
-                                finalize_local_bus(
-                                    &bus,
-                                    sup,
-                                    ctx,
-                                    TaskStatus::Failed,
-                                    &err.to_string(),
-                                    vec![err.to_string()],
-                                    true,
-                                    false,
-                                );
-                                let rep = build_error_report(
-                                    sup,
-                                    ctx,
-                                    last_envelope.as_ref(),
-                                    classify_dom_error(err),
-                                );
-                                return InnerOutcome {
-                                    report: rep,
-                                    dirty_tab: true,
-                                    pending_cancel_reply: None,
-                                };
-                            }
-                        };
-                        if recovered {
-                            stability.reset_idle();
-                        }
-                        observe_chat_url(sup, ctx, &latest.url);
-                        if let Some(block) = HumanBlock::from_probe(&latest) {
-                            let fallback = available_reply(&reply, saved_partial_reply.as_deref());
-                            let rep = finish_human(
-                                Arc::clone(sup),
-                                Arc::clone(&bus),
-                                ctx,
-                                envelope.cloned(),
-                                block,
-                                capture_reply!(ctx, fallback.to_owned()),
-                            );
-                            return InnerOutcome {
-                                report: rep,
-                                dirty_tab: matches!(block, HumanBlock::Login | HumanBlock::Captcha),
-                                pending_cancel_reply: None,
-                            };
-                        }
-                        let tool_busy = latest.thinking
-                            || latest.tool_running
-                            || envelope.is_some_and(|e| e.mcp_heartbeat.in_flight_calls > 0);
-                        if !stability.observe(
-                            &latest,
-                            latest.reply_count > ctx.baseline_replies,
-                            tool_busy,
-                        ) {
-                            sleep_remainder(iter_started, Duration::from_millis(500)).await;
-                            continue;
-                        }
-                        if let Some(result) = crate::gemini_dom::extract_nonce_result(&reply, nonce)
-                        {
-                            refresh_chat_url!(sup, ctx);
-                            let rep = finish_nonce_report(
-                                Arc::clone(sup),
-                                Arc::clone(&bus),
-                                ctx,
-                                envelope.cloned(),
-                                TaskStatus::Completed,
-                                result.to_owned(),
-                                None,
-                            )
-                            .await;
-                            return InnerOutcome {
-                                report: rep,
-                                dirty_tab: false,
-                                pending_cancel_reply: None,
-                            };
-                        }
-                        if let Some(sentinel) = matching_sentinel_for(
-                            &ctx.task_id,
-                            ctx.opts.allow_text_sentinel,
-                            Some(&reply),
-                        ) {
-                            refresh_chat_url!(sup, ctx);
-                            let rep = finish_with_sentinel(
-                                Arc::clone(sup),
-                                Arc::clone(&bus),
-                                ctx,
-                                envelope.cloned(),
-                                sentinel,
-                                Some(reply.clone()),
-                                None,
-                            );
-                            return InnerOutcome {
-                                report: rep,
-                                dirty_tab: false,
-                                pending_cancel_reply: None,
-                            };
-                        }
-                        if saved_partial_reply.is_some() {
-                            let warning = "Gemini Web reply still lacks a valid nonce-delimited result after one follow-up.";
-                            refresh_chat_url!(sup, ctx);
-                            let rep = finish_nonce_report(
-                                Arc::clone(sup),
-                                Arc::clone(&bus),
-                                ctx,
-                                envelope.cloned(),
-                                TaskStatus::CompletedUnreported,
-                                warning.to_owned(),
-                                Some(reply),
-                            )
-                            .await;
-                            return InnerOutcome {
-                                report: rep,
-                                dirty_tab: false,
-                                pending_cancel_reply: None,
-                            };
-                        }
-
-                        let checkpoint = build_nonce_report(
-                            &report_context(sup, ctx, envelope),
-                            TaskStatus::CompletedUnreported,
-                            "Gemini Web reply lacks a valid nonce-delimited result.",
-                            Some(reply.clone()),
-                        );
-                        if !checkpoint.saved_to_requested_path {
-                            let _ = bus.finalize_task(
-                                &ctx.task_id,
-                                FinalizeTaskRequest {
-                                    status: checkpoint.report.status,
-                                    summary: Some(checkpoint.report.summary.clone()),
-                                    changed_files: Vec::new(),
-                                    verification: None,
-                                    blockers: checkpoint.report.blockers.clone(),
-                                    questions: Vec::new(),
-                                    risk_points: checkpoint.report.risk_points.clone(),
-                                    abort_inflight: false,
-                                    approval_card: false,
-                                },
-                            );
-                            return InnerOutcome {
-                                report: checkpoint.report,
-                                dirty_tab: false,
-                                pending_cancel_reply: None,
-                            };
-                        }
-                        let (open, close) = crate::task_bus::result_delimiters(nonce);
-                        let nudge = format!(
-                            "Please resend the same result wrapped with {open} and {close}."
-                        );
-                        match Box::pin(send_follow_up(&ctx.cdp, &ctx.selectors, &nudge)).await {
-                            Ok(()) => {
-                                saved_partial_reply = Some(reply);
-                                ctx.baseline_replies = latest.reply_count;
-                                stability.reset_idle();
-                            }
-                            Err(DomError::ApprovalRequired {
-                                url,
-                                last_reply_preview,
-                            }) => {
-                                observe_chat_url(sup, ctx, &url);
-                                let fallback =
-                                    available_reply(&last_reply_preview, Some(reply.as_str()));
-                                let rep = finish_human(
-                                    Arc::clone(sup),
-                                    Arc::clone(&bus),
-                                    ctx,
-                                    envelope.cloned(),
-                                    HumanBlock::ApprovalCard,
-                                    capture_reply!(ctx, fallback.to_owned()),
-                                );
-                                return InnerOutcome {
-                                    report: rep,
-                                    dirty_tab: false,
-                                    pending_cancel_reply: None,
-                                };
-                            }
-                            Err(_) => {
-                                let warning = "Gemini Web reply lacks a valid nonce-delimited result and the follow-up could not be confirmed.";
-                                let latest_reply = capture_reply!(ctx, reply.clone());
-                                let rep = finish_nonce_report(
-                                    Arc::clone(sup),
-                                    Arc::clone(&bus),
-                                    ctx,
-                                    envelope.cloned(),
-                                    TaskStatus::CompletedUnreported,
-                                    warning.to_owned(),
-                                    Some(latest_reply),
-                                )
-                                .await;
-                                return InnerOutcome {
-                                    report: rep,
-                                    dirty_tab: false,
-                                    pending_cancel_reply: None,
-                                };
-                            }
-                        }
-                        continue;
-                    }
-
-                    if !is_probe_idle_for_nudge(&probe) {
-                        sleep_remainder(iter_started, Duration::from_millis(500)).await;
-                        continue;
-                    }
-
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if nudge_tracker.can_nudge(ctx.opts.nudge_once)
-                        && remaining >= MIN_NUDGE_REMAINING
-                    {
-                        let reply_text = capture_reply!(ctx, fallback.to_owned());
-                        let nudge = build_nudge_message(&ctx.task_id, &reply_text);
-                        match Box::pin(send_follow_up(&ctx.cdp, &ctx.selectors, &nudge)).await {
-                            Ok(()) => {
-                                let total_calls =
-                                    envelope.map_or(0, |e| e.mcp_heartbeat.total_calls_for_task);
-                                let acceptance_attempts =
-                                    envelope.map_or(0, |e| e.task.acceptance_attempts);
-                                ctx.baseline_replies = probe.reply_count;
-                                stability.reset_idle();
-                                nudge_tracker.record_sent(
-                                    Instant::now(),
-                                    total_calls,
-                                    acceptance_attempts,
-                                );
-                                continue;
-                            }
-                            Err(DomError::ApprovalRequired {
-                                url,
-                                last_reply_preview,
-                            }) => {
-                                observe_chat_url(sup, ctx, &url);
-                                let fallback =
-                                    available_reply(&last_reply_preview, Some(reply_text.as_str()));
-                                if ctx.approval_policy == ApprovalPolicy::Suspend {
-                                    approval_suspended_since = Some(Instant::now());
-                                    notify_approval_required_with(ctx.no_notify);
-                                    let _ = bus.transition_task(
-                                        &ctx.task_id,
-                                        TaskStatus::AwaitingHuman,
-                                        Some(HumanBlock::ApprovalCard.reason().to_owned()),
-                                    );
-                                    sup.tab_leases.mark_suspended(&ctx.target.id, &ctx.task_id);
-                                    sleep_remainder(iter_started, Duration::from_millis(400)).await;
-                                    continue;
-                                }
-                                let rep = finish_human(
-                                    Arc::clone(sup),
-                                    Arc::clone(&bus),
-                                    ctx,
-                                    envelope.cloned(),
-                                    HumanBlock::ApprovalCard,
-                                    capture_reply!(ctx, fallback.to_owned()),
-                                );
-                                return InnerOutcome {
-                                    report: rep,
-                                    dirty_tab: false,
-                                    pending_cancel_reply: None,
-                                };
-                            }
-                            Err(err) if matches!(err, DomError::Cdp(_)) => {
-                                finalize_local_bus(
-                                    &bus,
-                                    sup,
-                                    ctx,
-                                    TaskStatus::Failed,
-                                    &err.to_string(),
-                                    vec![err.to_string()],
-                                    true,
-                                    false,
-                                );
-                                let rep = build_error_report(
-                                    sup,
-                                    ctx,
-                                    last_envelope.as_ref(),
-                                    classify_dom_error(err),
-                                );
-                                return InnerOutcome {
-                                    report: rep,
-                                    dirty_tab: true,
-                                    pending_cancel_reply: None,
-                                };
-                            }
-                            Err(_) => {
-                                refresh_chat_url!(sup, ctx);
-                                let rep = finish_with_fallback_reason(
-                                    Arc::clone(sup),
-                                    Arc::clone(&bus),
-                                    ctx,
-                                    envelope.cloned(),
-                                    read_reply_opt!(ctx),
-                                    fallback.to_owned(),
-                                    None,
-                                );
-                                return InnerOutcome {
-                                    report: rep,
-                                    dirty_tab: false,
-                                    pending_cancel_reply: None,
-                                };
-                            }
-                        }
-                    }
-
-                    refresh_chat_url!(sup, ctx);
-                    let rep = finish_with_fallback_reason(
-                        Arc::clone(sup),
-                        Arc::clone(&bus),
-                        ctx,
-                        envelope.cloned(),
-                        read_reply_opt!(ctx),
-                        fallback.to_owned(),
-                        None,
-                    );
-                    return InnerOutcome {
-                        report: rep,
-                        dirty_tab: false,
-                        pending_cancel_reply: None,
-                    };
-                }
+        let report = super::super::report::assemble_and_persist_reports(
+            &super::super::report::ReportContext {
+                task_id: &ctx.task_id,
+                started: ctx.started,
+                chat_url: Some(ctx.current_url.clone()),
+                web_meta: &ctx.web_meta,
+                requested_models: &ctx.opts.web_model_candidates,
+                envelope: None,
+                workspace_root: ctx.workspace_root.as_deref(),
+                report_path_override: ctx.user_report_path.as_deref(),
+                paths: ctx.paths.as_ref(),
+                redactor: &ctx.redactor,
             },
-        }
-    }
-}
-
-async fn handle_cancel(
-    sup: Arc<DelegateSupervisor>,
-    bus: Arc<TaskBus>,
-    ctx: &mut SpawnContext,
-    abort_inflight: bool,
-    pending_cancel_reply: Option<oneshot::Sender<Result<serde_json::Value, DelegateError>>>,
-    last_envelope: Option<TaskEnvelope>,
-) -> InnerOutcome {
-    if let Ok(rec) = bus.cancel_task(&ctx.task_id)
-        && rec.status == TaskStatus::Cancelled
-    {
-        bus.arm_revocation_barrier(&ctx.task_id, TaskStatus::Cancelled);
-    }
-    if abort_inflight {
-        sup.host.execution_guard().cancel_all();
-    }
-    let stop_clean = stop_best_effort!(ctx);
-    refresh_chat_url!(&sup, ctx);
-    let rep = build_final_report(
-        &report_context(&sup, ctx, last_envelope.as_ref()),
-        TaskStatus::Cancelled,
-        None,
-        Some("Cancelled".into()),
-    );
-    InnerOutcome {
-        report: rep,
-        dirty_tab: !stop_clean,
-        pending_cancel_reply,
-    }
-}
-
-fn report_context<'a>(
-    sup: &Arc<DelegateSupervisor>,
-    ctx: &'a SpawnContext,
-    envelope: Option<&'a TaskEnvelope>,
-) -> ReportContext<'a> {
-    let report_override = if ctx.is_cross_review_child {
-        ctx.runtime_report_path.as_deref()
-    } else if ctx.managed {
-        ctx.runtime_report_path
-            .as_deref()
-            .or(ctx.user_report_path.as_deref())
-    } else {
-        ctx.user_report_path.as_deref()
-    };
-    let _ = sup;
-    ReportContext {
-        task_id: &ctx.task_id,
-        started: ctx.started,
-        chat_url: Some(ctx.current_url.clone()),
-        web_meta: &ctx.web_meta,
-        requested_models: &ctx.opts.web_model_candidates,
-        envelope,
-        workspace_root: ctx.workspace_root.as_deref(),
-        report_path_override: report_override,
-        paths: ctx.paths.as_ref(),
-        redactor: &ctx.redactor,
-    }
-}
-
-fn report_context_with_paths<'a>(
-    ctx: &'a SpawnContext,
-    envelope: Option<&'a TaskEnvelope>,
-) -> ReportContext<'a> {
-    let report_override = if ctx.is_cross_review_child {
-        ctx.runtime_report_path.as_deref()
-    } else if ctx.managed {
-        ctx.runtime_report_path
-            .as_deref()
-            .or(ctx.user_report_path.as_deref())
-    } else {
-        ctx.user_report_path.as_deref()
-    };
-    ReportContext {
-        task_id: &ctx.task_id,
-        started: ctx.started,
-        chat_url: Some(ctx.current_url.clone()),
-        web_meta: &ctx.web_meta,
-        requested_models: &ctx.opts.web_model_candidates,
-        envelope,
-        workspace_root: ctx.workspace_root.as_deref(),
-        report_path_override: report_override,
-        paths: ctx.paths.as_ref(),
-        redactor: &ctx.redactor,
-    }
-}
-
-fn observe_chat_url(sup: &Arc<DelegateSupervisor>, ctx: &mut SpawnContext, candidate: &str) {
-    if !candidate.is_empty()
-        && (is_specific_gemini_chat_url(candidate)
-            || !is_specific_gemini_chat_url(&ctx.current_url))
-    {
-        ctx.current_url = candidate.to_owned();
-    }
-    sup.tab_leases.observe_url(
-        &ctx.target.id,
-        &ctx.task_id,
-        candidate,
-        ctx.web_meta.ui_mode.as_deref(),
-        ctx.web_meta.web_model.as_deref(),
-        ctx.persist_legacy_session && !ctx.managed,
-        ctx.paths.as_ref(),
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn finalize_local_bus(
-    bus: &TaskBus,
-    sup: &Arc<DelegateSupervisor>,
-    ctx: &SpawnContext,
-    status: TaskStatus,
-    summary: &str,
-    blockers: Vec<String>,
-    abort_inflight: bool,
-    approval_card: bool,
-) {
-    let _ = bus.finalize_task(
-        &ctx.task_id,
-        FinalizeTaskRequest {
-            status,
-            summary: Some(summary.to_owned()),
-            changed_files: Vec::new(),
-            verification: None,
-            blockers,
-            questions: Vec::new(),
-            risk_points: Vec::new(),
-            abort_inflight: false,
-            approval_card,
-        },
-    );
-    if abort_inflight {
-        sup.host.execution_guard().cancel_all();
-    }
-}
-
-fn finish_human(
-    sup: Arc<DelegateSupervisor>,
-    bus: Arc<TaskBus>,
-    ctx: &SpawnContext,
-    envelope: Option<TaskEnvelope>,
-    block: HumanBlock,
-    reply: String,
-) -> DelegateReport {
-    if let HumanBlock::RateLimited(retry) = block {
-        let model = ctx
-            .web_meta
-            .web_model
-            .as_deref()
-            .or_else(|| ctx.opts.web_model_candidates.first().map(String::as_str))
-            .unwrap_or("*");
-        let redacted_model = ctx.redactor.redact(TextKind::Source, model);
-        let _ = sup.host.record_model_cooldown(redacted_model, retry);
-        let reason = block.reason();
-        finalize_local_bus(
-            &bus,
-            &sup,
-            ctx,
-            TaskStatus::RateLimited,
-            reason,
-            Vec::new(),
-            false,
-            false,
-        );
-        let mut rep = build_final_report(
-            &report_context_with_paths(ctx, envelope.as_ref()),
-            TaskStatus::RateLimited,
-            Some(reply),
-            Some(reason.into()),
-        );
-        rep.retry_after_sec = Some(retry);
-        update_persisted_full_report(&mut rep);
-        return rep;
-    }
-
-    let approval_card = matches!(block, HumanBlock::ApprovalCard);
-    if approval_card {
-        notify_approval_required_with(ctx.no_notify);
-    }
-    let reason = block.reason();
-    finalize_local_bus(
-        &bus,
-        &sup,
-        ctx,
-        TaskStatus::NeedsHuman,
-        reason,
-        vec![reason.to_owned()],
-        false,
-        approval_card,
-    );
-    build_human_report(
-        &report_context_with_paths(ctx, envelope.as_ref()),
-        reason,
-        reply,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn finish_nonce_report(
-    sup: Arc<DelegateSupervisor>,
-    bus: Arc<TaskBus>,
-    ctx: &SpawnContext,
-    envelope: Option<TaskEnvelope>,
-    status: TaskStatus,
-    summary: String,
-    partial_reply: Option<String>,
-) -> DelegateReport {
-    let report = build_nonce_report(
-        &report_context_with_paths(ctx, envelope.as_ref()),
-        status,
-        &summary,
-        partial_reply,
-    )
-    .report;
-    let _ = bus.finalize_task(
-        &ctx.task_id,
-        FinalizeTaskRequest {
-            status: report.status,
-            summary: Some(report.summary.clone()),
-            changed_files: Vec::new(),
-            verification: None,
-            blockers: report.blockers.clone(),
-            questions: Vec::new(),
-            risk_points: report.risk_points.clone(),
-            abort_inflight: false,
-            approval_card: false,
-        },
-    );
-    let _ = sup;
-    report
-}
-
-fn finish_with_sentinel(
-    sup: Arc<DelegateSupervisor>,
-    bus: Arc<TaskBus>,
-    ctx: &SpawnContext,
-    envelope: Option<TaskEnvelope>,
-    sentinel: SentinelDone,
-    reply: Option<String>,
-    git_stat: Option<String>,
-) -> DelegateReport {
-    let has_acceptance = !ctx.opts.acceptance_commands.is_empty()
-        || envelope
-            .as_ref()
-            .is_some_and(|e| !e.task.acceptance_commands.is_empty());
-    let mut risk_points = sentinel.risk_points;
-    let mut blockers = sentinel.blockers;
-    let status = if has_acceptance && sentinel.status == crate::task_bus::ReportStatus::Completed {
-        let reason = "跳过 report_task_done，服务端验收门未执行".to_owned();
-        if !risk_points.iter().any(|r| r == &reason) {
-            risk_points.push(reason.clone());
-        }
-        if !blockers.iter().any(|b| b == &reason) {
-            blockers.push(reason);
-        }
-        TaskStatus::CompletedUnreported
-    } else {
-        sentinel.status.into()
-    };
-    let git_stat = git_stat.unwrap_or_else(|| {
-        ctx.workspace_root
-            .as_deref()
-            .map(compute_git_diff_stat)
-            .unwrap_or_default()
-    });
-    let _ = bus.finalize_task(
-        &ctx.task_id,
-        FinalizeTaskRequest {
-            status,
-            summary: Some(sentinel.summary.clone()),
-            changed_files: sentinel.changed_files.clone(),
-            verification: sentinel.verification.clone(),
-            blockers: blockers.clone(),
-            questions: sentinel.questions.clone(),
-            risk_points: Vec::new(),
-            abort_inflight: false,
-            approval_card: false,
-        },
-    );
-    let _ = sup;
-    assemble_and_persist_reports(
-        &report_context_with_paths(ctx, envelope.as_ref()),
-        status,
-        ReportAssemblyInput {
-            summary: sentinel.summary,
-            changed_files: sentinel.changed_files,
-            verification: sentinel.verification,
-            git_stat,
-            risk_points,
-            questions: sentinel.questions,
-            blockers,
-            web_reply_excerpt: reply,
-            action_required: None,
-            allow_compact_excerpt: false,
-        },
-    )
-    .report
-}
-
-fn finish_with_fallback_reason(
-    sup: Arc<DelegateSupervisor>,
-    bus: Arc<TaskBus>,
-    ctx: &SpawnContext,
-    envelope: Option<TaskEnvelope>,
-    reply: Option<String>,
-    reply_preview: String,
-    reason_override: Option<String>,
-) -> DelegateReport {
-    let git_stat = ctx
-        .workspace_root
-        .as_deref()
-        .map(compute_git_diff_stat)
-        .unwrap_or_default();
-    if let Some(reason) = reason_override {
-        let blockers = vec![reason.clone()];
-        finalize_local_bus(
-            &bus,
-            &sup,
-            ctx,
-            TaskStatus::CompletedUnreported,
-            &reason,
-            blockers.clone(),
-            false,
-            false,
-        );
-        return assemble_and_persist_reports(
-            &report_context_with_paths(ctx, envelope.as_ref()),
-            TaskStatus::CompletedUnreported,
-            ReportAssemblyInput {
-                summary: reason.clone(),
-                git_stat,
-                blockers,
-                web_reply_excerpt: Some(reply.unwrap_or(reply_preview)),
-                action_required: Some(reason),
+            TaskStatus::Failed,
+            super::super::report::ReportAssemblyInput {
+                summary: err.message.clone(),
+                blockers: vec![err.message],
                 allow_compact_excerpt: true,
                 ..Default::default()
             },
         )
         .report;
-    }
-    if let Some(sentinel) =
-        matching_sentinel_for(&ctx.task_id, ctx.opts.allow_text_sentinel, reply.as_deref())
-    {
-        return finish_with_sentinel(sup, bus, ctx, envelope, sentinel, reply, Some(git_stat));
-    }
-    let looks_like_question = git_stat.trim().is_empty()
-        && reply
-            .as_deref()
-            .is_some_and(|text| text.trim_end().ends_with(['?', '？']));
-    let status = if looks_like_question {
-        TaskStatus::NeedsInput
-    } else {
-        TaskStatus::CompletedUnreported
+        let paths = sup.host.paths();
+        sup.tab_leases.finish_task(
+            &ctx.target.id,
+            &ctx.task_id,
+            TabLeaseState::Dirty,
+            Some(&ctx.current_url),
+            ctx.web_meta.ui_mode.as_deref(),
+            ctx.web_meta.web_model.as_deref(),
+            false,
+            paths.as_ref(),
+        );
+        return LoopOutcome {
+            meta,
+            opts: ctx.opts,
+            workspace_root: ctx.workspace_root,
+            selectors: ctx.selectors,
+            no_notify: ctx.no_notify,
+            report,
+            pending_cancel_reply: None,
+        };
     };
-    let fallback_summary = if looks_like_question {
-        "Gemini Web asked a clarifying question; see web_reply_excerpt."
+
+    let mut runner = Phase2Runner::new(Arc::clone(&sup), bus, *ctx);
+    let mut outcome = runner.run(&mut cmd_rx, cancel_tok).await;
+    let tab_state = if outcome.dirty_tab {
+        TabLeaseState::Dirty
     } else {
-        "Gemini Web finished without calling report_task_done; see web_reply_excerpt and git_diff_stat."
+        TabLeaseState::Idle
     };
-    finalize_local_bus(
-        &bus,
-        &sup,
-        ctx,
-        status,
-        fallback_summary,
-        Vec::new(),
-        false,
-        false,
+    let is_isolated = runner
+        .last_envelope
+        .as_ref()
+        .is_some_and(|e| e.task.isolation_branch.is_some());
+    outcome
+        .report
+        .apply_factual_state(Some(tab_state), is_isolated);
+    super::super::report::update_persisted_full_report(&mut outcome.report);
+    let paths = sup.host.paths();
+    sup.tab_leases.finish_task(
+        &runner.ctx.target.id,
+        &runner.ctx.task_id,
+        tab_state,
+        Some(&runner.ctx.current_url),
+        runner.ctx.web_meta.ui_mode.as_deref(),
+        runner.ctx.web_meta.web_model.as_deref(),
+        runner.ctx.persist_legacy_session
+            && !runner.ctx.managed
+            && is_specific_gemini_chat_url(&runner.ctx.current_url),
+        paths.as_ref(),
     );
-    build_final_report(
-        &report_context_with_paths(ctx, envelope.as_ref()),
-        status,
-        Some(reply.unwrap_or(reply_preview)),
-        None,
-    )
+    LoopOutcome {
+        meta: FinalizeReportMeta::from_ctx(&runner.ctx),
+        opts: runner.ctx.opts.clone(),
+        workspace_root: runner.ctx.workspace_root.clone(),
+        selectors: runner.ctx.selectors.clone(),
+        no_notify: runner.ctx.no_notify,
+        report: outcome.report,
+        pending_cancel_reply: outcome.pending_cancel_reply,
+    }
 }
 
-fn build_error_report(
-    sup: &Arc<DelegateSupervisor>,
-    ctx: &SpawnContext,
-    envelope: Option<&TaskEnvelope>,
-    err: DelegateError,
-) -> DelegateReport {
-    let status = if err.kind == DelegateErrorKind::RateLimited {
-        TaskStatus::RateLimited
-    } else {
-        TaskStatus::Failed
-    };
-    let mut rep = assemble_and_persist_reports(
-        &report_context(sup, ctx, envelope),
-        status,
-        ReportAssemblyInput {
-            summary: err.message.clone(),
-            blockers: vec![err.message],
-            git_stat: ctx
-                .workspace_root
-                .as_deref()
-                .map(compute_git_diff_stat)
-                .unwrap_or_default(),
-            allow_compact_excerpt: true,
-            ..Default::default()
-        },
-    )
-    .report;
-    rep.exit_code = err.kind.exit_code();
-    rep.exit_reason = err.kind.reason().to_owned();
-    let _ = exit_code_for_status;
-    let _ = exit_reason_for_status;
-    rep
+impl Phase2Runner {
+    fn new(sup: Arc<DelegateSupervisor>, bus: Arc<TaskBus>, ctx: SpawnContext) -> Self {
+        let deadline = Instant::now() + Duration::from_secs(ctx.opts.timeout_sec.max(5));
+        let read_only = ctx.opts.template.is_some_and(TaskTemplate::is_read_only);
+        let approval_suspended_since = ctx.initial_approval_pending.then(Instant::now);
+        Self {
+            sup,
+            bus,
+            ctx,
+            deadline,
+            read_only,
+            stability: ReplyStability::default(),
+            saved_partial_reply: None,
+            nudge_tracker: NudgeTracker::default(),
+            budget_continues: 0,
+            last_envelope: None,
+            approval_suspended_since,
+            notified_approval_fingerprint: None,
+            notification_dismiss: None,
+        }
+    }
+
+    pub(super) async fn capture_reply(&self, fallback: String) -> String {
+        match read_last_reply(&self.ctx.cdp, &self.ctx.selectors).await {
+            Ok(reply) if !reply.is_empty() => reply,
+            _ => fallback,
+        }
+    }
+
+    pub(super) async fn stop_best_effort(&self) -> bool {
+        timeout(
+            STOP_GENERATION_TIMEOUT,
+            stop_generation(&self.ctx.cdp, &self.ctx.selectors),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok())
+    }
+
+    pub(super) async fn read_reply_opt(&self) -> Option<String> {
+        read_last_reply(&self.ctx.cdp, &self.ctx.selectors)
+            .await
+            .ok()
+    }
+
+    pub(super) fn observe_chat_url(&mut self, candidate: &str) {
+        if !candidate.is_empty()
+            && (is_specific_gemini_chat_url(candidate)
+                || !is_specific_gemini_chat_url(&self.ctx.current_url))
+        {
+            self.ctx.current_url = candidate.to_owned();
+        }
+        self.sup.tab_leases.observe_url(
+            &self.ctx.target.id,
+            &self.ctx.task_id,
+            candidate,
+            self.ctx.web_meta.ui_mode.as_deref(),
+            self.ctx.web_meta.web_model.as_deref(),
+            self.ctx.persist_legacy_session && !self.ctx.managed,
+            self.ctx.paths.as_ref(),
+        );
+    }
+
+    pub(super) async fn refresh_chat_url(&mut self) {
+        if !is_specific_gemini_chat_url(&self.ctx.current_url)
+            && let Ok(Ok(val)) = tokio::time::timeout(
+                Duration::from_millis(800),
+                self.ctx.cdp.eval_json("location.href || ''"),
+            )
+            .await
+            && let Some(fresh_url) = val.as_str()
+            && !fresh_url.is_empty()
+            && is_specific_gemini_chat_url(fresh_url)
+        {
+            self.ctx.current_url = fresh_url.to_owned();
+        }
+        self.sup.tab_leases.observe_url(
+            &self.ctx.target.id,
+            &self.ctx.task_id,
+            &self.ctx.current_url,
+            self.ctx.web_meta.ui_mode.as_deref(),
+            self.ctx.web_meta.web_model.as_deref(),
+            self.ctx.persist_legacy_session && !self.ctx.managed,
+            self.ctx.paths.as_ref(),
+        );
+    }
+
+    async fn run(
+        &mut self,
+        cmd_rx: &mut mpsc::Receiver<SupervisorCommand>,
+        cancel_tok: CancellationToken,
+    ) -> InnerOutcome {
+        if self.approval_suspended_since.is_some() {
+            let initial_card = self.ctx.initial_approval_card.take();
+            self.maybe_notify_approval(initial_card);
+        }
+        loop {
+            let iter_started = Instant::now();
+            if let Some(outcome) = self.check_deadlines(iter_started).await {
+                return outcome;
+            }
+
+            let wait_timeout_ms = if self.approval_suspended_since.is_some() {
+                500
+            } else {
+                2000
+            };
+            let wait_bus = Arc::clone(&self.bus);
+            let wait_task_id = self.ctx.task_id.clone();
+            let wait_last_seq = self.ctx.last_seq;
+            let wait_fut = async move {
+                wait_bus
+                    .wait_for_change(
+                        &wait_task_id,
+                        wait_last_seq,
+                        Duration::from_millis(wait_timeout_ms),
+                    )
+                    .await
+            };
+            let probe_selectors = self.ctx.selectors.clone();
+            let probe_fut = async {
+                match observe_page(&mut self.ctx.cdp, &probe_selectors).await {
+                    Ok(obs) if obs.value.approval_card_visible => Err(obs.value),
+                    other => Ok(other),
+                }
+            };
+
+            enum SelectBranch {
+                Cancelled,
+                Command(Option<SupervisorCommand>),
+                Round(Box<RoundOutput>),
+            }
+
+            let branch = tokio::select! {
+                _ = cancel_tok.cancelled() => SelectBranch::Cancelled,
+                cmd = cmd_rx.recv() => SelectBranch::Command(cmd),
+                round = async {
+                    let (w, p) = tokio::join!(wait_fut, probe_fut);
+                    match (w, p) {
+                        (Ok(snap), Ok(probe)) => Ok((snap, probe)),
+                        (Err(bus_err), _) => Err(Ok(bus_err)),
+                        (_, Err(approval_probe)) => Err(Err(approval_probe)),
+                    }
+                } => SelectBranch::Round(Box::new(round)),
+            };
+
+            let outcome = match branch {
+                SelectBranch::Cancelled => Some(self.handle_cancel(true, None).await),
+                SelectBranch::Command(cmd) => self.handle_command(cmd).await,
+                SelectBranch::Round(round) => self.handle_round(iter_started, *round).await,
+            };
+            if let Some(done) = outcome {
+                return done;
+            }
+        }
+    }
+
+    async fn check_deadlines(&mut self, iter_started: Instant) -> Option<InnerOutcome> {
+        if let Some(since) = self.approval_suspended_since
+            && since.elapsed() >= Duration::from_secs(self.ctx.opts.approval_timeout_sec.max(5))
+        {
+            self.refresh_chat_url().await;
+            let fallback = available_reply(
+                self.stability.last_preview(),
+                self.saved_partial_reply.as_deref(),
+            )
+            .to_owned();
+            let reply = self.capture_reply(fallback).await;
+            let rep =
+                self.finish_human(self.last_envelope.as_ref(), HumanBlock::ApprovalCard, reply);
+            return Some(InnerOutcome {
+                report: rep,
+                dirty_tab: false,
+                pending_cancel_reply: None,
+            });
+        }
+
+        if iter_started >= self.deadline {
+            self.refresh_chat_url().await;
+            let reason = "Delegation exceeded --timeout-sec";
+            let fallback = available_reply(
+                self.stability.last_preview(),
+                self.saved_partial_reply.as_deref(),
+            )
+            .to_owned();
+            self.finalize_local_bus(LocalFinalize {
+                status: TaskStatus::TimedOut,
+                summary: reason,
+                blockers: vec![reason.to_owned()],
+                abort_inflight: true,
+                approval_card: false,
+            });
+            let stop_clean = self.stop_best_effort().await;
+            let reply = self.capture_reply(fallback).await;
+            let rep = build_final_report(
+                &self.report_context(self.last_envelope.as_ref()),
+                TaskStatus::TimedOut,
+                Some(reply),
+                Some(reason.into()),
+            );
+            return Some(InnerOutcome {
+                report: rep,
+                dirty_tab: !stop_clean,
+                pending_cancel_reply: None,
+            });
+        }
+
+        None
+    }
+
+    async fn handle_round(
+        &mut self,
+        iter_started: Instant,
+        round: RoundOutput,
+    ) -> Option<InnerOutcome> {
+        let (snapshot, probe_res) = match round {
+            Err(Ok(bus_err)) => {
+                let stop_clean = self.stop_best_effort().await;
+                let rep = self.build_error_report(
+                    self.last_envelope.as_ref(),
+                    DelegateError::new(DelegateErrorKind::LocalError, bus_err.to_string()),
+                );
+                return Some(InnerOutcome {
+                    report: rep,
+                    dirty_tab: !stop_clean,
+                    pending_cancel_reply: None,
+                });
+            }
+            Err(Err(approval_probe)) => {
+                return self
+                    .handle_approval_probe(iter_started, approval_probe)
+                    .await;
+            }
+            Ok(pair) => pair,
+        };
+
+        if let Ok(obs) = &probe_res {
+            self.observe_chat_url(&obs.value.url);
+        }
+
+        let env = TaskEnvelope {
+            task: snapshot.task,
+            mcp_heartbeat: snapshot.mcp_heartbeat,
+            seq: snapshot.seq,
+            delegate_report: None,
+            ledger_summary: Some(self.sup.host.ledger_summary()),
+            approval_card: None,
+            can_resume: false,
+            tab_state: self.sup.tab_leases.tab_state_for_task(&self.ctx.task_id),
+        };
+        self.ctx.last_seq = env.seq;
+
+        if env.task.status.is_terminal() {
+            return Some(self.handle_terminal_bus_status(env, probe_res).await);
+        }
+
+        self.last_envelope = Some(env);
+        let obs = match probe_res {
+            Ok(obs) => obs,
+            Err(err) => {
+                self.finalize_local_bus(LocalFinalize {
+                    status: TaskStatus::Failed,
+                    summary: &err.to_string(),
+                    blockers: vec![err.to_string()],
+                    abort_inflight: true,
+                    approval_card: false,
+                });
+                let rep =
+                    self.build_error_report(self.last_envelope.as_ref(), classify_dom_error(err));
+                return Some(InnerOutcome {
+                    report: rep,
+                    dirty_tab: true,
+                    pending_cancel_reply: None,
+                });
+            }
+        };
+        if obs.recovered {
+            self.stability.reset_idle();
+        }
+        let probe = obs.value;
+
+        if self.approval_suspended_since.is_some()
+            && !probe.approval_card_visible
+            && !probe.login_redirect
+            && !probe.captcha_required
+            && !probe.rate_limited
+        {
+            self.resume_from_approval();
+        }
+
+        if let Some(block) = HumanBlock::from_probe(&probe) {
+            return self.handle_human_block(iter_started, probe, block).await;
+        }
+
+        if !probe.generating && probe.continue_prompt.is_some() {
+            return self.handle_continue_prompt(iter_started, &probe).await;
+        }
+
+        let fallback = available_reply(
+            &probe.last_reply_preview,
+            self.saved_partial_reply.as_deref(),
+        )
+        .to_owned();
+
+        if !self.read_only
+            && let Some(outcome) = self.check_writable_nudge_quiet(&probe, &fallback).await
+        {
+            return Some(outcome);
+        }
+
+        let heartbeat_active = self.last_envelope.as_ref().is_some_and(|env| {
+            env.mcp_heartbeat.in_flight_calls > 0
+                || (!self.read_only && recent_activity(&env.mcp_heartbeat, Duration::from_secs(15)))
+        });
+        let has_new_reply = probe.reply_count > self.ctx.baseline_replies
+            && (self.read_only || probe.last_reply_len > 0);
+        if !self
+            .stability
+            .observe(&probe, has_new_reply, heartbeat_active)
+        {
+            sleep_remainder(iter_started, Duration::from_millis(500)).await;
+            return None;
+        }
+
+        if self.read_only {
+            return self.handle_read_only_stable(iter_started).await;
+        }
+
+        self.handle_writable_idle(iter_started, &probe, fallback)
+            .await
+    }
+
+    async fn handle_approval_probe(
+        &mut self,
+        iter_started: Instant,
+        approval_probe: PageProbe,
+    ) -> Option<InnerOutcome> {
+        self.observe_chat_url(&approval_probe.url);
+        if self.ctx.approval_policy == ApprovalPolicy::Suspend {
+            self.suspend_for_approval(approval_probe.approval_card);
+            sleep_remainder(iter_started, Duration::from_millis(400)).await;
+            return None;
+        }
+        let fallback = available_reply(
+            &approval_probe.last_reply_preview,
+            self.saved_partial_reply.as_deref(),
+        )
+        .to_owned();
+        let reply = self.capture_reply(fallback).await;
+        let rep = self.finish_human(self.last_envelope.as_ref(), HumanBlock::ApprovalCard, reply);
+        Some(InnerOutcome {
+            report: rep,
+            dirty_tab: false,
+            pending_cancel_reply: None,
+        })
+    }
+
+    async fn handle_terminal_bus_status(
+        &mut self,
+        env: TaskEnvelope,
+        probe_res: Result<Observation<PageProbe>, DomError>,
+    ) -> InnerOutcome {
+        self.refresh_chat_url().await;
+        let status = env.task.status;
+        let mut stop_clean = true;
+        if matches!(
+            status,
+            TaskStatus::Cancelled
+                | TaskStatus::TimedOut
+                | TaskStatus::Failed
+                | TaskStatus::RateLimited
+        ) && probe_res.as_ref().map_or(true, |p| {
+            p.value.generating
+                || p.value.thinking
+                || p.value.tool_running
+                || p.value.dom_phase == DomPhase::Unknown
+        }) {
+            stop_clean = self.stop_best_effort().await;
+        }
+        let reply = if has_partial_output(status) {
+            let preview = probe_res
+                .as_ref()
+                .map_or(self.stability.last_preview(), |p| {
+                    &p.value.last_reply_preview
+                });
+            let fb = available_reply(preview, self.saved_partial_reply.as_deref()).to_owned();
+            Some(self.capture_reply(fb).await)
+        } else {
+            None
+        };
+        let rep = build_final_report(&self.report_context(Some(&env)), status, reply, None);
+        InnerOutcome {
+            report: rep,
+            dirty_tab: !stop_clean,
+            pending_cancel_reply: None,
+        }
+    }
+
+    async fn handle_human_block(
+        &mut self,
+        iter_started: Instant,
+        probe: PageProbe,
+        block: HumanBlock,
+    ) -> Option<InnerOutcome> {
+        if probe.web_model.is_some() {
+            self.ctx.web_meta.web_model = probe.web_model.clone();
+        }
+        if matches!(block, HumanBlock::ApprovalCard)
+            && self.ctx.approval_policy == ApprovalPolicy::Suspend
+        {
+            self.suspend_for_approval(probe.approval_card);
+            sleep_remainder(iter_started, Duration::from_millis(400)).await;
+            return None;
+        }
+        let fallback = available_reply(
+            &probe.last_reply_preview,
+            self.saved_partial_reply.as_deref(),
+        )
+        .to_owned();
+        let reply = self.capture_reply(fallback).await;
+        let rep = self.finish_human(self.last_envelope.as_ref(), block, reply);
+        Some(InnerOutcome {
+            report: rep,
+            dirty_tab: matches!(block, HumanBlock::Login | HumanBlock::Captcha),
+            pending_cancel_reply: None,
+        })
+    }
+
+    async fn handle_continue_prompt(
+        &mut self,
+        iter_started: Instant,
+        probe: &PageProbe,
+    ) -> Option<InnerOutcome> {
+        let continue_prompt = probe.continue_prompt.as_ref()?;
+        let prompt_reason = if continue_prompt.prompt_text.trim().is_empty() {
+            "Gemini Web paused on tool call budget (Continue prompt visible)."
+        } else {
+            continue_prompt.prompt_text.as_str()
+        };
+        let _ = self.bus.transition_task(
+            &self.ctx.task_id,
+            TaskStatus::ToolBudgetPaused,
+            Some(prompt_reason.to_owned()),
+        );
+        let fallback = available_reply(
+            &probe.last_reply_preview,
+            self.saved_partial_reply.as_deref(),
+        )
+        .to_owned();
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if self.budget_continues < MAX_BUDGET_CONTINUES && remaining >= MIN_CONTINUE_REMAINING {
+            match Box::pin(click_continue_button(
+                &self.ctx.cdp,
+                &self.ctx.selectors,
+                Some(continue_prompt.fingerprint),
+            ))
+            .await
+            {
+                Ok(_) => {
+                    self.budget_continues = self.budget_continues.saturating_add(1);
+                    let _ = self.bus.resume_task(&self.ctx.task_id);
+                    self.stability.reset_idle();
+                    self.ctx.baseline_replies = probe.reply_count;
+                    self.nudge_tracker.clear_wait();
+                    sleep_remainder(iter_started, Duration::from_millis(500)).await;
+                    return None;
+                }
+                Err(DomError::ApprovalRequired {
+                    url,
+                    last_reply_preview,
+                }) => {
+                    self.observe_chat_url(&url);
+                    if self.ctx.approval_policy == ApprovalPolicy::Suspend {
+                        self.suspend_for_approval(None);
+                        sleep_remainder(iter_started, Duration::from_millis(400)).await;
+                        return None;
+                    }
+                    let fb =
+                        available_reply(&last_reply_preview, self.saved_partial_reply.as_deref())
+                            .to_owned();
+                    let reply = self.capture_reply(fb).await;
+                    let rep = self.finish_human(
+                        self.last_envelope.as_ref(),
+                        HumanBlock::ApprovalCard,
+                        reply,
+                    );
+                    return Some(InnerOutcome {
+                        report: rep,
+                        dirty_tab: false,
+                        pending_cancel_reply: None,
+                    });
+                }
+                Err(err) => {
+                    self.refresh_chat_url().await;
+                    let detail = format!(
+                        "ToolBudgetPaused: failed to click Continue ({err}); {prompt_reason}"
+                    );
+                    let reply_opt = self.read_reply_opt().await;
+                    let rep = self.finish_with_fallback(
+                        self.last_envelope.as_ref(),
+                        reply_opt,
+                        fallback,
+                        Some(detail),
+                    );
+                    return Some(InnerOutcome {
+                        report: rep,
+                        dirty_tab: false,
+                        pending_cancel_reply: None,
+                    });
+                }
+            }
+        }
+
+        self.refresh_chat_url().await;
+        let detail = if self.budget_continues >= MAX_BUDGET_CONTINUES {
+            format!(
+                "ToolBudgetPaused: exhausted automatic continue attempts ({MAX_BUDGET_CONTINUES}); {prompt_reason}"
+            )
+        } else {
+            format!("ToolBudgetPaused: insufficient remaining time to continue; {prompt_reason}")
+        };
+        let reply_opt = self.read_reply_opt().await;
+        let rep = self.finish_with_fallback(
+            self.last_envelope.as_ref(),
+            reply_opt,
+            fallback,
+            Some(detail),
+        );
+        Some(InnerOutcome {
+            report: rep,
+            dirty_tab: false,
+            pending_cancel_reply: None,
+        })
+    }
+
+    async fn check_writable_nudge_quiet(
+        &mut self,
+        probe: &PageProbe,
+        fallback: &str,
+    ) -> Option<InnerOutcome> {
+        let now = Instant::now();
+        let (total_calls, in_flight, acceptance_attempts) =
+            self.last_envelope.as_ref().map_or((0, 0, 0), |e| {
+                (
+                    e.mcp_heartbeat.total_calls_for_task,
+                    e.mcp_heartbeat.in_flight_calls,
+                    e.task.acceptance_attempts,
+                )
+            });
+        self.nudge_tracker.observe_activity(
+            now,
+            is_probe_active_or_blocked(probe),
+            total_calls,
+            in_flight,
+            acceptance_attempts,
+        );
+        if self
+            .nudge_tracker
+            .is_quiet_timed_out(now, NUDGE_QUIET_TIMEOUT)
+        {
+            self.refresh_chat_url().await;
+            let reply_opt = self.read_reply_opt().await;
+            let rep = self.finish_with_fallback(
+                self.last_envelope.as_ref(),
+                reply_opt,
+                fallback.to_owned(),
+                None,
+            );
+            return Some(InnerOutcome {
+                report: rep,
+                dirty_tab: false,
+                pending_cancel_reply: None,
+            });
+        }
+        None
+    }
+
+    async fn handle_read_only_stable(&mut self, iter_started: Instant) -> Option<InnerOutcome> {
+        let nonce = self
+            .last_envelope
+            .as_ref()
+            .and_then(|env| env.task.nonce.clone());
+        let Some(nonce) = nonce else {
+            sleep_remainder(iter_started, Duration::from_millis(500)).await;
+            return None;
+        };
+        let Observation {
+            value: (latest, reply),
+            recovered,
+        } = match observe_reply(&mut self.ctx.cdp, &self.ctx.selectors).await {
+            Ok(observation) => observation,
+            Err(err) => {
+                self.finalize_local_bus(LocalFinalize {
+                    status: TaskStatus::Failed,
+                    summary: &err.to_string(),
+                    blockers: vec![err.to_string()],
+                    abort_inflight: true,
+                    approval_card: false,
+                });
+                let rep =
+                    self.build_error_report(self.last_envelope.as_ref(), classify_dom_error(err));
+                return Some(InnerOutcome {
+                    report: rep,
+                    dirty_tab: true,
+                    pending_cancel_reply: None,
+                });
+            }
+        };
+        if recovered {
+            self.stability.reset_idle();
+        }
+        self.observe_chat_url(&latest.url);
+        if let Some(block) = HumanBlock::from_probe(&latest) {
+            let fb = available_reply(&reply, self.saved_partial_reply.as_deref()).to_owned();
+            let captured = self.capture_reply(fb).await;
+            let rep = self.finish_human(self.last_envelope.as_ref(), block, captured);
+            return Some(InnerOutcome {
+                report: rep,
+                dirty_tab: matches!(block, HumanBlock::Login | HumanBlock::Captcha),
+                pending_cancel_reply: None,
+            });
+        }
+        let tool_busy = latest.thinking
+            || latest.tool_running
+            || self
+                .last_envelope
+                .as_ref()
+                .is_some_and(|e| e.mcp_heartbeat.in_flight_calls > 0);
+        if !self.stability.observe(
+            &latest,
+            latest.reply_count > self.ctx.baseline_replies,
+            tool_busy,
+        ) {
+            sleep_remainder(iter_started, Duration::from_millis(500)).await;
+            return None;
+        }
+        if let Some(result) = crate::gemini_dom::extract_nonce_result(&reply, &nonce) {
+            self.refresh_chat_url().await;
+            let rep = self.finish_nonce_report(
+                self.last_envelope.as_ref(),
+                TaskStatus::Completed,
+                result,
+                None,
+            );
+            return Some(InnerOutcome {
+                report: rep,
+                dirty_tab: false,
+                pending_cancel_reply: None,
+            });
+        }
+        if let Some(sentinel) = matching_sentinel_for(
+            &self.ctx.task_id,
+            self.ctx.opts.allow_text_sentinel,
+            Some(&reply),
+        ) {
+            self.refresh_chat_url().await;
+            let rep =
+                self.finish_with_sentinel(self.last_envelope.as_ref(), sentinel, Some(reply), None);
+            return Some(InnerOutcome {
+                report: rep,
+                dirty_tab: false,
+                pending_cancel_reply: None,
+            });
+        }
+        if self.saved_partial_reply.is_some() {
+            let warning =
+                "Gemini Web reply still lacks a valid nonce-delimited result after one follow-up.";
+            self.refresh_chat_url().await;
+            let rep = self.finish_nonce_report(
+                self.last_envelope.as_ref(),
+                TaskStatus::CompletedUnreported,
+                warning,
+                Some(reply),
+            );
+            return Some(InnerOutcome {
+                report: rep,
+                dirty_tab: false,
+                pending_cancel_reply: None,
+            });
+        }
+
+        let checkpoint = build_nonce_report(
+            &self.report_context(self.last_envelope.as_ref()),
+            TaskStatus::CompletedUnreported,
+            "Gemini Web reply lacks a valid nonce-delimited result.",
+            Some(reply.clone()),
+        );
+        if !checkpoint.saved_to_requested_path {
+            let _ = self.bus.finalize_task(
+                &self.ctx.task_id,
+                FinalizeTaskRequest {
+                    status: checkpoint.report.status,
+                    summary: Some(checkpoint.report.summary.clone()),
+                    changed_files: Vec::new(),
+                    verification: None,
+                    blockers: checkpoint.report.blockers.clone(),
+                    questions: Vec::new(),
+                    risk_points: checkpoint.report.risk_points.clone(),
+                    abort_inflight: false,
+                    approval_card: false,
+                },
+            );
+            return Some(InnerOutcome {
+                report: checkpoint.report,
+                dirty_tab: false,
+                pending_cancel_reply: None,
+            });
+        }
+
+        let (open, close) = crate::task_bus::result_delimiters(&nonce);
+        let nudge = format!("Please resend the same result wrapped with {open} and {close}.");
+        match Box::pin(send_follow_up(&self.ctx.cdp, &self.ctx.selectors, &nudge)).await {
+            Ok(()) => {
+                self.saved_partial_reply = Some(reply);
+                self.ctx.baseline_replies = latest.reply_count;
+                self.stability.reset_idle();
+                None
+            }
+            Err(DomError::ApprovalRequired {
+                url,
+                last_reply_preview,
+            }) => {
+                self.observe_chat_url(&url);
+                let fb = available_reply(&last_reply_preview, Some(reply.as_str())).to_owned();
+                let captured = self.capture_reply(fb).await;
+                let rep = self.finish_human(
+                    self.last_envelope.as_ref(),
+                    HumanBlock::ApprovalCard,
+                    captured,
+                );
+                Some(InnerOutcome {
+                    report: rep,
+                    dirty_tab: false,
+                    pending_cancel_reply: None,
+                })
+            }
+            Err(_) => {
+                let warning = "Gemini Web reply lacks a valid nonce-delimited result and the follow-up could not be confirmed.";
+                let latest_reply = self.capture_reply(reply).await;
+                let rep = self.finish_nonce_report(
+                    self.last_envelope.as_ref(),
+                    TaskStatus::CompletedUnreported,
+                    warning,
+                    Some(latest_reply),
+                );
+                Some(InnerOutcome {
+                    report: rep,
+                    dirty_tab: false,
+                    pending_cancel_reply: None,
+                })
+            }
+        }
+    }
+
+    async fn handle_writable_idle(
+        &mut self,
+        iter_started: Instant,
+        probe: &PageProbe,
+        fallback: String,
+    ) -> Option<InnerOutcome> {
+        if !is_probe_idle_for_nudge(probe) {
+            sleep_remainder(iter_started, Duration::from_millis(500)).await;
+            return None;
+        }
+
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if self.nudge_tracker.can_nudge(self.ctx.opts.nudge_once)
+            && remaining >= MIN_NUDGE_REMAINING
+        {
+            let reply_text = self.capture_reply(fallback.clone()).await;
+            let nudge = build_nudge_message(&self.ctx.task_id, &reply_text);
+            match Box::pin(send_follow_up(&self.ctx.cdp, &self.ctx.selectors, &nudge)).await {
+                Ok(()) => {
+                    let (total_calls, acceptance_attempts) =
+                        self.last_envelope.as_ref().map_or((0, 0), |e| {
+                            (
+                                e.mcp_heartbeat.total_calls_for_task,
+                                e.task.acceptance_attempts,
+                            )
+                        });
+                    self.ctx.baseline_replies = probe.reply_count;
+                    self.stability.reset_idle();
+                    self.nudge_tracker.record_sent(
+                        Instant::now(),
+                        total_calls,
+                        acceptance_attempts,
+                    );
+                    return None;
+                }
+                Err(DomError::ApprovalRequired {
+                    url,
+                    last_reply_preview,
+                }) => {
+                    self.observe_chat_url(&url);
+                    if self.ctx.approval_policy == ApprovalPolicy::Suspend {
+                        self.suspend_for_approval(None);
+                        sleep_remainder(iter_started, Duration::from_millis(400)).await;
+                        return None;
+                    }
+                    let fb =
+                        available_reply(&last_reply_preview, Some(reply_text.as_str())).to_owned();
+                    let captured = self.capture_reply(fb).await;
+                    let rep = self.finish_human(
+                        self.last_envelope.as_ref(),
+                        HumanBlock::ApprovalCard,
+                        captured,
+                    );
+                    return Some(InnerOutcome {
+                        report: rep,
+                        dirty_tab: false,
+                        pending_cancel_reply: None,
+                    });
+                }
+                Err(err) if matches!(err, DomError::Cdp(_)) => {
+                    self.finalize_local_bus(LocalFinalize {
+                        status: TaskStatus::Failed,
+                        summary: &err.to_string(),
+                        blockers: vec![err.to_string()],
+                        abort_inflight: true,
+                        approval_card: false,
+                    });
+                    let rep = self
+                        .build_error_report(self.last_envelope.as_ref(), classify_dom_error(err));
+                    return Some(InnerOutcome {
+                        report: rep,
+                        dirty_tab: true,
+                        pending_cancel_reply: None,
+                    });
+                }
+                Err(_) => {
+                    self.refresh_chat_url().await;
+                    let reply_opt = self.read_reply_opt().await;
+                    let rep = self.finish_with_fallback(
+                        self.last_envelope.as_ref(),
+                        reply_opt,
+                        fallback,
+                        None,
+                    );
+                    return Some(InnerOutcome {
+                        report: rep,
+                        dirty_tab: false,
+                        pending_cancel_reply: None,
+                    });
+                }
+            }
+        }
+
+        self.refresh_chat_url().await;
+        let reply_opt = self.read_reply_opt().await;
+        let rep = self.finish_with_fallback(self.last_envelope.as_ref(), reply_opt, fallback, None);
+        Some(InnerOutcome {
+            report: rep,
+            dirty_tab: false,
+            pending_cancel_reply: None,
+        })
+    }
 }

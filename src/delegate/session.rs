@@ -238,24 +238,20 @@ pub(super) async fn switch_gateway_workspace(
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub(super) struct TaskEnvelope {
-    pub(super) task: TaskRecord,
-    #[allow(dead_code)]
-    pub(super) mcp_heartbeat: McpHeartbeat,
-    pub(super) seq: u64,
+pub struct TaskEnvelope {
+    pub task: TaskRecord,
+    pub mcp_heartbeat: McpHeartbeat,
+    pub seq: u64,
     #[serde(default)]
-    pub(super) delegate_report: Option<super::DelegateReport>,
-    #[allow(dead_code)]
-    pub(super) ledger_summary: Option<String>,
+    pub delegate_report: Option<super::DelegateReport>,
     #[serde(default)]
-    #[allow(dead_code)]
-    pub(super) approval_card: Option<crate::gemini_dom::ApprovalCardInfo>,
+    pub ledger_summary: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
-    pub(super) can_resume: bool,
+    pub approval_card: Option<crate::gemini_dom::ApprovalCardInfo>,
     #[serde(default)]
-    #[allow(dead_code)]
-    pub(super) tab_state: Option<super::TabLeaseState>,
+    pub can_resume: bool,
+    #[serde(default)]
+    pub tab_state: Option<super::TabLeaseState>,
 }
 
 pub(super) fn classify_http_error(err: &LocalHttpError, context: &str) -> DelegateError {

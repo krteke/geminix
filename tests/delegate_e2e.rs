@@ -1949,6 +1949,7 @@ async fn task_subcommands_and_bounded_json_work() {
         review: None,
         isolation: None,
         retry_after_sec: None,
+        ..Default::default()
     };
     let encoded = serialize_bounded_json(&huge, 3072);
     assert!(encoded.len() <= 3072, "len={}", encoded.len());
@@ -3651,4 +3652,225 @@ async fn supervisor_tab_lease_and_suspend_approve_flow() {
     .unwrap();
     assert_eq!(cancelled["status"], "cancelled");
     assert!(gateway.active_task_id().await.is_none());
+}
+
+#[tokio::test]
+async fn mcp_control_bidirectional_suspend_resume_flow() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let gateway = GatewayGuard::spawn(true).await;
+    let (cdp_port, _) = spawn_mock_chrome(
+        gateway.port,
+        gateway.key.clone(),
+        MockMode::ApprovalCardResumable,
+    )
+    .await;
+
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_geminix"))
+        .args(["mcp-control", "--port", &gateway.port.to_string()])
+        .env("GEMINIX_NO_NOTIFY", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn geminix mcp-control");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    async fn rpc_send(stdin: &mut tokio::process::ChildStdin, msg: &Value) {
+        let line = format!("{}\n", serde_json::to_string(msg).unwrap());
+        stdin.write_all(line.as_bytes()).await.unwrap();
+        stdin.flush().await.unwrap();
+    }
+    async fn rpc_recv(
+        lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+        expected_id: u64,
+    ) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            let line = tokio::time::timeout(rem, lines.next_line())
+                .await
+                .expect("timed out waiting for MCP response")
+                .unwrap()
+                .expect("MCP stdout closed unexpectedly");
+            let val: Value = serde_json::from_str(&line).unwrap();
+            if val.get("id").and_then(Value::as_u64) == Some(expected_id) {
+                return val;
+            }
+        }
+    }
+
+    // 1. Initialize MCP stdio session and verify isolated control-plane tool list.
+    rpc_send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "e2e-test", "version": "1.0" }
+            }
+        }),
+    )
+    .await;
+    let init = rpc_recv(&mut stdout, 1).await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "geminix-mcp-control");
+    rpc_send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    rpc_send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    )
+    .await;
+    let listed = rpc_recv(&mut stdout, 2).await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "delegate_start",
+            "delegate_wait",
+            "delegate_status",
+            "delegate_nudge",
+            "delegate_cancel",
+        ]
+    );
+
+    // 2. Start task via delegate_start (suspend-on-approval by default).
+    rpc_send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "delegate_start",
+                "arguments": {
+                    "prompt": "Bidirectional MCP suspend-resume test",
+                    "cdp_port": cdp_port,
+                    "timeout_sec": 30,
+                    "approval_timeout_sec": 30
+                }
+            }
+        }),
+    )
+    .await;
+    let start_resp = rpc_recv(&mut stdout, 3).await;
+    let start_json: Value =
+        serde_json::from_str(start_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(start_json["ok"], true, "start failed: {start_json}");
+    let task_id = start_json["task_id"].as_str().unwrap().to_owned();
+
+    // 3. First delegate_wait catches AwaitingHuman without terminating the task.
+    rpc_send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "delegate_wait",
+                "arguments": {
+                    "task_id": task_id,
+                    "after_seq": 0,
+                    "timeout_sec": 15
+                }
+            }
+        }),
+    )
+    .await;
+    let wait1_resp = rpc_recv(&mut stdout, 4).await;
+    let wait1: Value =
+        serde_json::from_str(wait1_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(wait1["status"], "awaiting_human", "wait1: {wait1}");
+    assert_eq!(wait1["web_state"], "awaiting_approval");
+    assert_eq!(wait1["can_resume"], true);
+    assert_eq!(wait1["can_continue"], false);
+    assert_eq!(wait1["recommended_action"], "wait_after_human_approval");
+    assert_eq!(wait1["approval_card"]["title"], "Allow tool call");
+    let paused_seq = wait1["seq"].as_u64().unwrap();
+
+    // 4. User approves (simulated via gateway /approve), then host seamlessly re-attaches via delegate_wait.
+    let _: Value = geminix::local_http::post_json(
+        gateway.port,
+        &format!("/local/tasks/{task_id}/approve"),
+        &json!({ "decision": "allow_once", "fingerprint": 12345 }),
+        Duration::from_secs(10),
+    )
+    .await
+    .unwrap();
+
+    rpc_send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "delegate_wait",
+                "arguments": {
+                    "task_id": task_id,
+                    "after_seq": paused_seq,
+                    "timeout_sec": 15
+                }
+            }
+        }),
+    )
+    .await;
+    let wait2_resp = rpc_recv(&mut stdout, 5).await;
+    let wait2: Value =
+        serde_json::from_str(wait2_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(wait2["status"], "completed", "wait2: {wait2}");
+    assert_eq!(wait2["web_state"], "idle");
+    assert_eq!(wait2["can_resume"], false);
+    assert_eq!(wait2["can_continue"], true);
+    assert_eq!(wait2["recommended_action"], "inspect_and_accept");
+    assert_eq!(wait2["delegate_report"]["web_state"], "idle");
+    assert_eq!(wait2["delegate_report"]["can_resume"], false);
+    assert_eq!(wait2["delegate_report"]["can_continue"], true);
+    assert_eq!(
+        wait2["delegate_report"]["recommended_action"],
+        "inspect_and_accept"
+    );
+
+    // 5. delegate_status with include_tabs=true returns factual state + tabs.
+    rpc_send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {
+                "name": "delegate_status",
+                "arguments": { "include_tabs": true }
+            }
+        }),
+    )
+    .await;
+    let status_resp = rpc_recv(&mut stdout, 6).await;
+    let status: Value = serde_json::from_str(
+        status_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status["task_id"], task_id);
+    assert_eq!(status["status"], "completed");
+    assert!(status["tabs"].is_array());
+
+    drop(stdin);
+    let _ = child.wait().await;
 }

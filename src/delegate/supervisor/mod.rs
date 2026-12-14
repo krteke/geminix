@@ -1,6 +1,8 @@
 mod cross_review;
 mod launch;
 mod phase2;
+mod phase2_control;
+mod phase2_report;
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -448,16 +450,19 @@ impl DelegateSupervisor {
         self.tab_leases.snapshot()
     }
 
+    pub(super) fn approval_card(&self, task_id: &str) -> Option<ApprovalCardInfo> {
+        self.approval_cards
+            .lock()
+            .expect("approval_cards mutex poisoned")
+            .get(task_id)
+            .cloned()
+    }
+
     pub fn task_wait_extras(
         &self,
         task_id: &str,
     ) -> (Option<ApprovalCardInfo>, bool, Option<TabLeaseState>) {
-        let card = self
-            .approval_cards
-            .lock()
-            .expect("approval_cards mutex poisoned")
-            .get(task_id)
-            .cloned();
+        let card = self.approval_card(task_id);
         let tab_state = self.tab_leases.tab_state_for_task(task_id);
         let can_resume = tab_state == Some(TabLeaseState::Suspended);
         (card, can_resume, tab_state)
@@ -578,7 +583,12 @@ impl DelegateSupervisor {
                     .await;
                 return Ok(true);
             }
-            let _ = tokio::time::timeout(Duration::from_secs(8), reply_rx).await;
+            if tokio::time::timeout(Duration::from_secs(8), reply_rx)
+                .await
+                .is_err()
+            {
+                cancel_tok.cancel();
+            }
             self.wait_for_report_ready(&task_id, Duration::from_secs(5))
                 .await;
             Ok(true)

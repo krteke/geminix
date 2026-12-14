@@ -3,6 +3,7 @@ pub mod attach;
 mod batch;
 mod doctor;
 mod monitor;
+mod notify;
 mod report;
 mod review;
 mod session;
@@ -21,9 +22,12 @@ pub use batch::{
 };
 pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
 pub use report::update_managed_full_report;
-pub use report::{DelegateReport, FullDelegateReport, serialize_bounded_json};
+pub use report::{
+    DelegateReport, FactualTaskState, FullDelegateReport, compute_factual_state,
+    serialize_bounded_json,
+};
 pub use review::{CrossReviewSummary, parse_review_findings};
-pub use session::{HealthResponse, WorkspacePreflight, is_specific_gemini_chat_url};
+pub use session::{HealthResponse, TaskEnvelope, WorkspacePreflight, is_specific_gemini_chat_url};
 pub use supervisor::{
     ApprovalPolicy, ApproveRequest, BoxFuture, DelegateStartRequest, DelegateStartResponse,
     DelegateSupervisor, GatewayHost, HostSubmitRequest, HostSubmittedTask, NudgeRequest,
@@ -45,7 +49,7 @@ use crate::sandbox::strip_verbatim_prefix;
 use crate::task_bus::{TaskStatus, TaskTemplate};
 
 use report::emit_report;
-use session::{TaskEnvelope, classify_http_error};
+use session::classify_http_error;
 
 pub(crate) const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
 pub const MAX_COMPACT_REPORT_BYTES: usize = 3 * 1024;

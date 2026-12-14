@@ -357,56 +357,6 @@ pub(super) async fn attach_and_send_prompt(
     Ok(())
 }
 
-#[cfg(any(test, target_os = "macos", target_os = "linux"))]
-fn desktop_notify_disabled(value: Option<&str>) -> bool {
-    value.is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-}
-
-pub(super) fn notify_approval_required_with(no_notify: bool) {
-    if no_notify {
-        return;
-    }
-    notify_approval_required();
-}
-
-pub(super) fn notify_approval_required() {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        use std::process::{Command, Stdio};
-
-        if cfg!(test) || desktop_notify_disabled(std::env::var("GEMINIX_NO_NOTIFY").ok().as_deref())
-        {
-            return;
-        }
-
-        #[cfg(target_os = "macos")]
-        let mut command = {
-            let mut command = Command::new("osascript");
-            command.args([
-                "-e",
-                r#"display notification "Gemini Web is waiting for your Allow / Deny decision in Chrome." with title "GemiNix - Approval Required""#,
-            ]);
-            command
-        };
-
-        #[cfg(target_os = "linux")]
-        let mut command = {
-            let mut command = Command::new("notify-send");
-            command.args([
-                "GemiNix - Approval Required",
-                "Gemini Web is waiting for your Allow / Deny decision in Chrome.",
-            ]);
-            command
-        };
-
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let _ = tokio::process::Command::from(command).spawn();
-    }
-}
-
 pub(super) fn is_probe_active_or_blocked(probe: &PageProbe) -> bool {
     probe.generating
         || probe.thinking
@@ -632,7 +582,7 @@ pub(super) fn matching_sentinel_for(
 mod tests {
     use super::{
         DomPhase, Duration, HumanBlock, Instant, NUDGE_QUIET_TIMEOUT, NudgeTracker, PageProbe,
-        ReplyStability, build_nudge_message, desktop_notify_disabled,
+        ReplyStability, build_nudge_message,
     };
     use crate::gemini_dom::ContinuePromptInfo;
 
@@ -800,14 +750,5 @@ mod tests {
             build_nudge_message("task_1", "All edits applied and verified."),
             "Please call report_task_done for task_id=\"task_1\" now."
         );
-    }
-
-    #[test]
-    fn desktop_notify_disabled_parses_env_values() {
-        for value in ["1", "true", "TRUE", "TrUe"] {
-            assert!(desktop_notify_disabled(Some(value)), "{value}");
-        }
-        assert!(!desktop_notify_disabled(Some("0")));
-        assert!(!desktop_notify_disabled(None));
     }
 }

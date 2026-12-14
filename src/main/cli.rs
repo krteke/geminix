@@ -127,6 +127,12 @@ pub(super) enum Commands {
     },
     /// Install a GemiNix delegation rule for Antigravity, Claude Code, or Cursor.
     InstallRule(InstallRuleArgs),
+    /// Run the local bidirectional stdio MCP control plane for host coding agents.
+    McpControl {
+        /// Local GemiNix gateway port (default: 3006).
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+    },
 }
 
 #[derive(Args)]

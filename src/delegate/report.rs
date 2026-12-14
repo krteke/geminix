@@ -12,10 +12,116 @@ use crate::sandbox::strip_verbatim_prefix;
 use crate::task_bus::{AcceptanceAttempt, TaskStatus, TaskTemplate};
 
 use super::review::CrossReviewSummary;
-use super::session::{TaskEnvelope, WebSessionMeta};
+use super::session::{TaskEnvelope, WebSessionMeta, is_specific_gemini_chat_url};
+use super::tab_lease::TabLeaseState;
 use super::{OutputFormat, exit_code_for_status, exit_reason_for_status};
 
 const MAX_WEB_EXCERPT_BYTES: usize = 400;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactualTaskState {
+    pub web_state: String,
+    pub can_resume: bool,
+    pub can_continue: bool,
+    pub recommended_action: String,
+}
+
+pub fn compute_factual_state(
+    status: TaskStatus,
+    tab_state: Option<TabLeaseState>,
+    isolated: bool,
+    chat_url: Option<&str>,
+) -> FactualTaskState {
+    let has_specific_chat = chat_url.is_some_and(is_specific_gemini_chat_url);
+    let dirty = tab_state == Some(TabLeaseState::Dirty);
+
+    let web_state = if dirty {
+        "dirty"
+    } else if tab_state == Some(TabLeaseState::Suspended) || status == TaskStatus::AwaitingHuman {
+        "awaiting_approval"
+    } else if status == TaskStatus::ToolBudgetPaused {
+        "tool_budget_paused"
+    } else if tab_state == Some(TabLeaseState::Busy)
+        || matches!(
+            status,
+            TaskStatus::Pending | TaskStatus::Claimed | TaskStatus::Running
+        )
+    {
+        "running"
+    } else if status == TaskStatus::NeedsHuman {
+        "blocked_human"
+    } else if status == TaskStatus::RateLimited {
+        "rate_limited"
+    } else if status.is_terminal() {
+        "idle"
+    } else {
+        "unknown"
+    };
+
+    let can_resume = !status.is_terminal() && !dirty;
+    let can_continue = status.is_terminal()
+        && !isolated
+        && !dirty
+        && has_specific_chat
+        && matches!(
+            status,
+            TaskStatus::Completed
+                | TaskStatus::CompletedUnreported
+                | TaskStatus::NeedsInput
+                | TaskStatus::NeedsHuman
+                | TaskStatus::Failed
+        );
+
+    let recommended_action = match status {
+        TaskStatus::AwaitingHuman => "wait_after_human_approval",
+        TaskStatus::ToolBudgetPaused => "wait_or_nudge",
+        TaskStatus::Pending | TaskStatus::Claimed | TaskStatus::Running => "wait",
+        TaskStatus::Completed => "inspect_and_accept",
+        TaskStatus::NeedsInput => {
+            if can_continue {
+                "clarify_and_continue"
+            } else {
+                "clarify_and_start_new"
+            }
+        }
+        TaskStatus::NeedsHuman => {
+            if can_continue {
+                "resolve_human_gate_or_continue"
+            } else {
+                "resolve_human_gate_and_start_new"
+            }
+        }
+        TaskStatus::CompletedUnreported => {
+            if can_continue {
+                "inspect_report_or_continue"
+            } else {
+                "inspect_report_or_start_new"
+            }
+        }
+        TaskStatus::RateLimited => "wait_cooldown_or_switch_model",
+        TaskStatus::TimedOut | TaskStatus::Cancelled => {
+            if dirty {
+                "start_new_chat_dirty_tab"
+            } else {
+                "narrow_scope_and_start_new"
+            }
+        }
+        TaskStatus::Failed => {
+            if can_continue {
+                "inspect_blockers_or_continue"
+            } else {
+                "inspect_blockers_and_start_new"
+            }
+        }
+    };
+
+    FactualTaskState {
+        web_state: web_state.to_owned(),
+        can_resume,
+        can_continue,
+        recommended_action: recommended_action.to_owned(),
+    }
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FullDelegateReport {
@@ -63,6 +169,14 @@ pub struct FullDelegateReport {
     pub isolation: Option<crate::runtime_state::IsolationResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_resume: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_continue: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_action: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
@@ -107,6 +221,32 @@ pub struct DelegateReport {
     pub isolation: Option<crate::runtime_state::IsolationResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_after_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_resume: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_continue: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_action: Option<String>,
+}
+
+impl DelegateReport {
+    pub fn apply_factual_state(&mut self, tab_state: Option<TabLeaseState>, isolated: bool) {
+        let effective_tab = tab_state.or_else(|| {
+            (self.web_state.as_deref() == Some("dirty")).then_some(TabLeaseState::Dirty)
+        });
+        let factual = compute_factual_state(
+            self.status,
+            effective_tab,
+            isolated || self.isolation.is_some(),
+            self.chat_url.as_deref(),
+        );
+        self.web_state = Some(factual.web_state);
+        self.can_resume = Some(factual.can_resume);
+        self.can_continue = Some(factual.can_continue);
+        self.recommended_action = Some(factual.recommended_action);
+    }
 }
 
 pub(super) struct ReportContext<'a> {
@@ -289,6 +429,12 @@ pub(super) fn assemble_and_persist_reports(
         .map(|model| safe(model))
         .collect::<Vec<_>>();
 
+    let isolated = ctx
+        .envelope
+        .is_some_and(|e| e.task.isolation_branch.is_some());
+    let tab_state = ctx.envelope.and_then(|e| e.tab_state);
+    let factual = compute_factual_state(status, tab_state, isolated, chat_url.as_deref());
+
     let mut full_report = FullDelegateReport {
         task_id: ctx.task_id.to_owned(),
         status,
@@ -323,6 +469,10 @@ pub(super) fn assemble_and_persist_reports(
         review: None,
         isolation: None,
         retry_after_sec: None,
+        web_state: Some(factual.web_state.clone()),
+        can_resume: Some(factual.can_resume),
+        can_continue: Some(factual.can_continue),
+        recommended_action: Some(factual.recommended_action.clone()),
     };
     let saved_to_requested_path = persist_with_recovery(
         &mut full_report,
@@ -383,6 +533,10 @@ pub(super) fn assemble_and_persist_reports(
         review: None,
         isolation: None,
         retry_after_sec: None,
+        web_state: Some(factual.web_state),
+        can_resume: Some(factual.can_resume),
+        can_continue: Some(factual.can_continue),
+        recommended_action: Some(factual.recommended_action),
     };
     ReportPersistence {
         report,
@@ -434,6 +588,10 @@ pub fn update_managed_full_report(path: &Path, compact: &DelegateReport) -> io::
     full.review = compact.review.clone();
     full.isolation = compact.isolation.clone();
     full.retry_after_sec = compact.retry_after_sec;
+    full.web_state = compact.web_state.clone();
+    full.can_resume = compact.can_resume;
+    full.can_continue = compact.can_continue;
+    full.recommended_action = compact.recommended_action.clone();
     write_full_report(&mut full, path)
 }
 
@@ -793,4 +951,71 @@ pub(super) fn has_workspace_git_diff(root: &Path) -> bool {
     output.ok().is_some_and(|out| {
         out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
     })
+}
+
+#[cfg(test)]
+mod factual_tests {
+    use super::*;
+
+    const CHAT_URL: &str = "https://gemini.google.com/app/abc123def456";
+
+    #[test]
+    fn suspended_tasks_are_resumable_and_never_continuable() {
+        let awaiting = compute_factual_state(
+            TaskStatus::AwaitingHuman,
+            Some(TabLeaseState::Suspended),
+            false,
+            Some(CHAT_URL),
+        );
+        assert_eq!(awaiting.web_state, "awaiting_approval");
+        assert!(awaiting.can_resume);
+        assert!(!awaiting.can_continue);
+        assert_eq!(awaiting.recommended_action, "wait_after_human_approval");
+
+        let budget = compute_factual_state(
+            TaskStatus::ToolBudgetPaused,
+            Some(TabLeaseState::Busy),
+            false,
+            Some(CHAT_URL),
+        );
+        assert_eq!(budget.web_state, "tool_budget_paused");
+        assert!(budget.can_resume);
+        assert!(!budget.can_continue);
+        assert_eq!(budget.recommended_action, "wait_or_nudge");
+    }
+
+    #[test]
+    fn dirty_and_isolated_sessions_forbid_continue() {
+        let dirty = compute_factual_state(
+            TaskStatus::TimedOut,
+            Some(TabLeaseState::Dirty),
+            false,
+            Some(CHAT_URL),
+        );
+        assert_eq!(dirty.web_state, "dirty");
+        assert!(!dirty.can_resume);
+        assert!(!dirty.can_continue);
+        assert_eq!(dirty.recommended_action, "start_new_chat_dirty_tab");
+
+        let isolated = compute_factual_state(
+            TaskStatus::Completed,
+            Some(TabLeaseState::Idle),
+            true,
+            Some(CHAT_URL),
+        );
+        assert_eq!(isolated.web_state, "idle");
+        assert!(!isolated.can_resume);
+        assert!(!isolated.can_continue);
+
+        let normal = compute_factual_state(
+            TaskStatus::Completed,
+            Some(TabLeaseState::Idle),
+            false,
+            Some(CHAT_URL),
+        );
+        assert_eq!(normal.web_state, "idle");
+        assert!(!normal.can_resume);
+        assert!(normal.can_continue);
+        assert_eq!(normal.recommended_action, "inspect_and_accept");
+    }
 }

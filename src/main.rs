@@ -23,6 +23,8 @@ mod auth;
 mod cli;
 #[path = "main/managed.rs"]
 mod managed;
+#[path = "main/mcp_control.rs"]
+mod mcp_control;
 #[path = "main/server.rs"]
 mod server;
 #[cfg(test)]
@@ -453,6 +455,10 @@ async fn main() {
                 dry_run: args.dry_run,
                 force: args.force,
             });
+            std::process::exit(code);
+        }
+        Some(Commands::McpControl { port }) => {
+            let code = mcp_control::run_mcp_control(port).await;
             std::process::exit(code);
         }
         Some(Commands::Task { action }) => {

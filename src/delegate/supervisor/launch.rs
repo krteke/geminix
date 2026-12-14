@@ -6,12 +6,15 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
 use crate::cdp::{CdpClient, CdpTarget, activate_tab, close_tab, list_targets};
-use crate::gemini_dom::{DomSelectors, probe_page, read_last_reply, stop_generation};
+use crate::gemini_dom::{
+    ApprovalCardInfo, DomSelectors, probe_page, read_last_reply, stop_generation,
+};
 use crate::redact::{Redactor, TextKind};
 use crate::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use crate::task_bus::{FinalizeTaskRequest, SubmitTaskRequest, TaskStatus};
 
 use super::super::attach::{AttachmentPolicy, resolve_attachments_with_cwd};
+use super::super::notify::spawn_info_approval_notification;
 use super::super::report::{
     DelegateReport, ReportContext, build_final_report, build_human_report, has_partial_output,
     update_persisted_full_report,
@@ -23,7 +26,7 @@ use super::super::session::{
 use super::super::tab_lease::{TabAcquireParams, TabLeaseState};
 use super::super::watchdog::{
     HumanBlock, ReadyGateConfig, STOP_GENERATION_TIMEOUT, StartError, attach_and_send_prompt,
-    notify_approval_required_with, wait_ready_and_apply_gates,
+    wait_ready_and_apply_gates,
 };
 use super::super::{DelegateError, DelegateErrorKind, DelegateOptions, GEMINI_APP_URL};
 use super::{
@@ -54,6 +57,7 @@ pub(super) struct SpawnContext {
     pub(super) last_seq: u64,
     pub(super) started: Instant,
     pub(super) initial_approval_pending: bool,
+    pub(super) initial_approval_card: Option<ApprovalCardInfo>,
 }
 
 pub(super) enum LaunchOutcome {
@@ -345,6 +349,7 @@ async fn launch_phase1_once(
                 .as_ref()
                 .map(|p| strip_verbatim_prefix(p).display().to_string());
             let mut initial_approval_pending = false;
+            let mut initial_approval_card = None;
             if prompt_sent_with_approval {
                 initial_approval_pending = true;
                 if let Some(bus) = sup.host.active_tools().task_bus() {
@@ -356,9 +361,9 @@ async fn launch_phase1_once(
                 }
                 sup.tab_leases.mark_suspended(&target.id, &task_id);
                 if let Ok(probe) = probe_page(&cdp, &selectors).await {
+                    initial_approval_card = probe.approval_card.clone();
                     sup.set_approval_card(&task_id, probe.approval_card);
                 }
-                notify_approval_required_with(req.no_notify);
             }
             Ok(LaunchOutcome::Spawn {
                 response: DelegateStartResponse {
@@ -393,6 +398,7 @@ async fn launch_phase1_once(
                     last_seq: submitted.seq,
                     started,
                     initial_approval_pending,
+                    initial_approval_card,
                 }),
             })
         }
@@ -605,7 +611,8 @@ async fn finish_phase1_human(
     } else {
         let approval_card = matches!(input.block, HumanBlock::ApprovalCard);
         if approval_card {
-            notify_approval_required_with(input.no_notify);
+            let card = sup.approval_card(&input.task_id);
+            spawn_info_approval_notification(card, input.redactor.clone(), input.no_notify);
         }
         let reason = input.block.reason();
         finalize_bus_task(
