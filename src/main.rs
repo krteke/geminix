@@ -1,5 +1,7 @@
+#![forbid(unsafe_code)]
+
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use clap::Parser;
@@ -42,6 +44,39 @@ type AppResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const KEY_LENGTH: usize = 43;
 const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
+async fn bind_loopback_listener(host: &str, port: u16) -> io::Result<tokio::net::TcpListener> {
+    match host {
+        "127.0.0.1" => tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await,
+        "::1" | "[::1]" => tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, port)).await,
+        _ if host.eq_ignore_ascii_case("localhost") => {
+            let mut addrs: Vec<SocketAddr> =
+                match tokio::net::lookup_host(("localhost", port)).await {
+                    Ok(resolved) => resolved.filter(|addr| addr.ip().is_loopback()).collect(),
+                    Err(_) => Vec::new(),
+                };
+            for fallback in [
+                SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+            ] {
+                if !addrs.contains(&fallback) {
+                    addrs.push(fallback);
+                }
+            }
+            let mut last_err = None;
+            for addr in addrs {
+                match tokio::net::TcpListener::bind(addr).await {
+                    Ok(listener) => return Ok(listener),
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            Err(last_err.unwrap_or_else(|| io::Error::other("failed to bind loopback listener")))
+        }
+        _ => Err(io::Error::other(
+            "--host must be 127.0.0.1, ::1, or localhost",
+        )),
+    }
+}
+
 async fn run(cli: Cli) -> AppResult<()> {
     let workspace_specs: Vec<WorkspaceSpec> = if cli.roots.is_empty() {
         if cli.unrestricted_fs {
@@ -68,8 +103,8 @@ async fn run(cli: Cli) -> AppResult<()> {
         specs
     };
     let root = workspace_specs[0].path.clone();
-    if !matches!(cli.host.as_str(), "127.0.0.1" | "localhost") {
-        return Err(io::Error::other("--host must be exactly 127.0.0.1 or localhost").into());
+    if geminix::local_http::validate_loopback_host(&cli.host).is_err() {
+        return Err(io::Error::other("--host must be 127.0.0.1, ::1, or localhost").into());
     }
     let paths = AppPaths::resolve_with(&AppPathOverrides {
         state_dir: cli.state_dir,
@@ -126,7 +161,7 @@ async fn run(cli: Cli) -> AppResult<()> {
         enable_delegate,
         allow_read_image,
     };
-    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, cli.port)).await?;
+    let listener = bind_loopback_listener(&cli.host, cli.port).await?;
     let address = listener.local_addr()?;
     let key = load_key(&key_file, cli.rotate_key)?;
     let tools = tools.with_redaction(cli.no_redact, Some(key.as_str()))?;

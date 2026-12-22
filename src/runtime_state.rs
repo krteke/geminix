@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tempfile::NamedTempFile;
 
 use crate::delegate::DelegateReport;
+use crate::process::process_alive_with_starttime;
 
 const LEASE: &str = "isolation_lease.json";
 const TAB_LEASES: &str = "tab_leases.json";
@@ -55,6 +56,8 @@ pub struct Lease {
     pub original_root: PathBuf,
     pub active_root: PathBuf,
     pub worker_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_starttime: Option<u64>,
     #[serde(with = "datetime")]
     pub expires_at: DateTime<Utc>,
     #[serde(flatten)]
@@ -64,7 +67,7 @@ pub struct Lease {
 impl Lease {
     pub fn orphaned(&self) -> bool {
         match self.worker_pid {
-            Some(pid) => !process_alive(pid),
+            Some(pid) => !process_alive_with_starttime(pid, self.worker_starttime),
             None => self.expires_at <= Utc::now(),
         }
     }
@@ -345,20 +348,13 @@ fn read_json<T: DeserializeOwned>(path: &Path, limit: usize) -> io::Result<Optio
         .map_err(io::Error::from)
 }
 
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else {
-        return false;
-    };
-    pid > 0
-        && (unsafe { libc::kill(pid, 0) } == 0
-            || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::make_directory;
+    use super::{Lease, make_directory};
+    use crate::process::read_proc_starttime;
+    use chrono::{TimeDelta, Utc};
     use std::fs;
+    use std::path::PathBuf;
     use tempfile::tempdir;
 
     #[cfg(unix)]
@@ -370,5 +366,22 @@ mod tests {
         fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(make_directory(&link).is_err());
+    }
+
+    #[test]
+    fn lease_orphaned_checks_worker_starttime_against_pid_reuse() {
+        let pid = std::process::id();
+        let start = read_proc_starttime(pid).expect("self proc starttime");
+        let make_lease = |worker_starttime| Lease {
+            task_id: "task_test".into(),
+            original_root: PathBuf::from("/tmp"),
+            active_root: PathBuf::from("/tmp"),
+            worker_pid: Some(pid),
+            worker_starttime,
+            expires_at: Utc::now() + TimeDelta::seconds(60),
+            isolation: None,
+        };
+        assert!(!make_lease(Some(start)).orphaned());
+        assert!(make_lease(Some(start.wrapping_add(1))).orphaned());
     }
 }

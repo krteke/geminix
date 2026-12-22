@@ -7,6 +7,7 @@ use axum::http::uri::Authority;
 use serde::{Deserialize, Serialize};
 
 use crate::local_http::{LocalHttpError, get_json, request_raw, validate_loopback_host};
+use crate::process::process_alive;
 
 use super::session::HealthResponse;
 use super::{CdpProbeResult, probe_cdp_status};
@@ -144,6 +145,25 @@ pub(super) fn default_cloudflared_config_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".cloudflared"))
 }
 
+fn split_loopback_host_port(authority: &str) -> Option<(&str, u16)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (host_inner, after_bracket) = rest.split_once(']')?;
+        let port_str = after_bracket.strip_prefix(':')?;
+        let port = port_str.parse::<u16>().ok().filter(|&p| p != 0)?;
+        let bracketed = &authority[..host_inner.len() + 2];
+        validate_loopback_host(bracketed).ok()?;
+        Some((bracketed, port))
+    } else {
+        let (host, port_str) = authority.rsplit_once(':')?;
+        if host.contains(':') {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok().filter(|&p| p != 0)?;
+        validate_loopback_host(host).ok()?;
+        Some((host, port))
+    }
+}
+
 fn parse_loopback_metrics_port(raw: &str) -> Option<u16> {
     let trimmed = raw.trim();
     let host_port = if let Some((scheme, rest)) = trimmed.split_once("://") {
@@ -157,10 +177,7 @@ fn parse_loopback_metrics_port(raw: &str) -> Option<u16> {
     if host_port.contains(['/', '?', '#', '@']) {
         return None;
     }
-    let (host, port_str) = host_port.rsplit_once(':')?;
-    let port = port_str.parse::<u16>().ok().filter(|&p| p != 0)?;
-    validate_loopback_host(host).ok()?;
-    Some(port)
+    split_loopback_host_port(host_port).map(|(_, port)| port)
 }
 
 fn url_targets_port(raw: &str, target_port: u16) -> bool {
@@ -169,10 +186,7 @@ fn url_targets_port(raw: &str, target_port: u16) -> bool {
         .split_once("://")
         .map_or(trimmed, |(_, after)| after);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let Some((host, port_str)) = authority.rsplit_once(':') else {
-        return false;
-    };
-    port_str.parse::<u16>().ok() == Some(target_port) && validate_loopback_host(host).is_ok()
+    split_loopback_host_port(authority).is_some_and(|(_, port)| port == target_port)
 }
 
 fn parse_cloudflared_cmdline(raw: &[u8], target_port: u16) -> Option<CloudflaredProcess> {
@@ -706,19 +720,6 @@ async fn probe_ngrok(port: u16) -> Option<TunnelProbe> {
     })
 }
 
-#[cfg(unix)]
-fn process_alive(id: u32) -> bool {
-    if id == 0 {
-        return false;
-    }
-    let Ok(pid) = libc::pid_t::try_from(id) else {
-        return false;
-    };
-    // Signal zero queries the process without delivering a signal.
-    (unsafe { libc::kill(pid, 0) }) == 0
-        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
 async fn read_runtime_tunnel_file(path: &Path) -> Option<TunnelProbe> {
     if !tokio::fs::symlink_metadata(path).await.ok()?.is_file() {
         return None;
@@ -897,6 +898,11 @@ mod tests {
             Some("https://public.example")
         );
         assert_eq!(tunnel.source.as_deref(), Some("runtime_state"));
+
+        assert_eq!(parse_loopback_metrics_port("[::1]:20241"), Some(20241));
+        assert_eq!(parse_loopback_metrics_port("::1:20241"), None);
+        assert!(url_targets_port("http://[::1]:3006/mcp", 3006));
+        assert!(!url_targets_port("http://[::]:3006/mcp", 3006));
 
         for metadata in [
             serde_json::json!({"Tunnel": null}),

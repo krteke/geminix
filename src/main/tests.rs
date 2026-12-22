@@ -61,6 +61,11 @@ fn local_ops_reject_even_empty_forwarding_headers_and_public_host() {
     let mut headers = HeaderMap::new();
     headers.insert(HOST, "127.0.0.1:3007".parse().unwrap());
     assert!(local_headers(&headers));
+    headers.insert(HOST, "[::1]:3007".parse().unwrap());
+    assert!(local_headers(&headers));
+    headers.insert(HOST, "localhost:3007".parse().unwrap());
+    assert!(local_headers(&headers));
+    headers.insert(HOST, "127.0.0.1:3007".parse().unwrap());
     for name in [
         "CF-Connecting-IP",
         "X-Forwarded-For",
@@ -521,4 +526,21 @@ fn cli_parses_repeatable_roots_and_workspace_subcommands() {
             action: WorkspaceAction::Default { ref name, port: 3006 }
         }) if name == "lib"
     ));
+}
+
+#[tokio::test]
+async fn bind_loopback_listener_honors_host_and_rejects_non_loopback() {
+    let v4 = bind_loopback_listener("127.0.0.1", 0).await.unwrap();
+    assert!(v4.local_addr().unwrap().is_ipv4());
+
+    let local = bind_loopback_listener("localhost", 0).await.unwrap();
+    assert!(local.local_addr().unwrap().ip().is_loopback());
+
+    if let Ok(v6) = bind_loopback_listener("::1", 0).await {
+        assert!(v6.local_addr().unwrap().is_ipv6());
+        assert!(v6.local_addr().unwrap().ip().is_loopback());
+    }
+
+    assert!(bind_loopback_listener("0.0.0.0", 0).await.is_err());
+    assert!(bind_loopback_listener("::", 0).await.is_err());
 }

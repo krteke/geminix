@@ -183,7 +183,9 @@ pub(super) fn local_headers(headers: &HeaderMap) -> bool {
         .get(HOST)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<Authority>().ok())
-        .is_some_and(|authority| matches!(authority.host(), "127.0.0.1" | "localhost"))
+        .is_some_and(|authority| {
+            geminix::local_http::validate_loopback_host(authority.host()).is_ok()
+        })
 }
 
 pub(super) async fn local_only(request: Request, next: Next) -> Result<Response, StatusCode> {

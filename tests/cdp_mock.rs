@@ -101,12 +101,17 @@ async fn cdp_correlates_ids_ignores_events_and_handles_timeout_and_disconnect() 
 #[test]
 fn loopback_guards_reject_remote_hosts() {
     assert!(validate_loopback_host("127.0.0.1").is_ok());
+    assert!(validate_loopback_host("::1").is_ok());
+    assert!(validate_loopback_host("[::1]").is_ok());
     assert!(validate_loopback_host("localhost").is_ok());
     assert!(validate_loopback_host("example.com").is_err());
+    assert!(validate_loopback_host("::").is_err());
 
     assert!(validate_loopback_ws("ws://127.0.0.1:9222/devtools/page/1").is_ok());
+    assert!(validate_loopback_ws("ws://[::1]:9222/devtools/page/1").is_ok());
     assert!(validate_loopback_ws("ws://localhost:9222/devtools/page/1").is_ok());
     assert!(validate_loopback_ws("wss://127.0.0.1:9222/devtools/page/1").is_err());
+    assert!(validate_loopback_ws("ws://[::]:9222/devtools/page/1").is_err());
     assert!(validate_loopback_ws("ws://192.168.1.5:9222/devtools/page/1").is_err());
     assert!(validate_loopback_ws("ws://127.0.0.1:9222@evil.com/devtools/page/1").is_err());
     assert!(validate_loopback_ws("ws://127.0.0.1@evil.com/devtools/page/1").is_err());

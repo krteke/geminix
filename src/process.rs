@@ -12,7 +12,9 @@
 //! UTF-8 cut points move inward; malformed bytes elsewhere are decoded lossily.
 
 use std::collections::VecDeque;
+use std::fs;
 use std::io;
+use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -303,27 +305,124 @@ fn utf8_prefix_end(bytes: &[u8]) -> usize {
     }
 }
 
+/// Parse the single-character process state (field 3) from `/proc/<pid>/stat`.
+#[must_use]
+pub fn parse_proc_stat_state(stat: &str) -> Option<char> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    after_comm.trim_start().chars().next()
+}
+
+/// Parse the process start time in clock ticks since boot (field 22) from `/proc/<pid>/stat`.
+#[must_use]
+pub fn parse_proc_stat_starttime(stat: &str) -> Option<u64> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+/// Decode a NUL-separated `/proc/<pid>/cmdline` buffer into a display string.
+#[must_use]
+pub fn decode_proc_cmdline(raw: &[u8]) -> String {
+    raw.split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Read the start time (field 22) of `pid` from an injectable `proc_root`.
+#[must_use]
+pub fn read_proc_starttime_in(proc_root: &Path, pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    let stat = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    parse_proc_stat_starttime(&stat)
+}
+
+/// Read the start time (field 22) of `pid` from `/proc/<pid>/stat`.
+#[must_use]
+pub fn read_proc_starttime(pid: u32) -> Option<u64> {
+    read_proc_starttime_in(Path::new("/proc"), pid)
+}
+
+/// Check whether a `/proc/<pid>/stat` line represents a live (non-zombie/dead)
+/// process, optionally verifying its start time to guard against PID reuse.
+#[must_use]
+pub fn proc_stat_indicates_alive(stat: &str, expected_starttime: Option<u64>) -> bool {
+    let Some(state) = parse_proc_stat_state(stat) else {
+        return false;
+    };
+    if matches!(state, 'Z' | 'X' | 'x') {
+        return false;
+    }
+    match expected_starttime {
+        Some(expected) => parse_proc_stat_starttime(stat) == Some(expected),
+        None => true,
+    }
+}
+
+/// Pure `/proc`-based liveness probe against an injectable `proc_root` (ideal for tests).
+#[must_use]
+pub fn process_alive_in(proc_root: &Path, pid: u32, expected_starttime: Option<u64>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(stat) = fs::read_to_string(proc_root.join(pid.to_string()).join("stat")) else {
+        return false;
+    };
+    proc_stat_indicates_alive(&stat, expected_starttime)
+}
+
+/// Check whether a process owned by the current user is still alive (not dead,
+/// not zombie, and not another user's process returning `EPERM`).
+#[must_use]
+pub fn process_alive(pid: u32) -> bool {
+    process_alive_with_starttime(pid, None)
+}
+
+/// Check whether `pid` is alive and signalable by the current user, excluding
+/// zombie/dead states and optionally verifying `/proc/<pid>/stat` start time to
+/// prevent PID-reuse false positives.
+#[must_use]
+pub fn process_alive_with_starttime(pid: u32, expected_starttime: Option<u64>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    let Some(rpid) = rustix::process::Pid::from_raw(raw) else {
+        return false;
+    };
+    // Only treat `Ok(())` as alive: `ESRCH` means gone, and `EPERM` means the PID
+    // belongs to another user (not our own instance).
+    if rustix::process::test_kill_process(rpid).is_err() {
+        return false;
+    }
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => proc_stat_indicates_alive(&stat, expected_starttime),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => expected_starttime.is_none(),
+    }
+}
+
 #[cfg(unix)]
 mod platform {
     use super::*;
+    use rustix::io::Errno;
+    use rustix::process::{Pid, Signal, kill_process_group};
 
     pub(super) struct TreeGuard {
-        process_group: Option<libc::pid_t>,
+        process_group: Option<Pid>,
     }
 
     impl TreeGuard {
         pub(super) fn terminate(&mut self) -> io::Result<()> {
-            if let Some(group) = self.process_group.take() {
-                // SAFETY: a strictly positive child PID names its newly created
-                // group. A negative PID sends SIGKILL to the entire group.
-                if unsafe { libc::kill(-group, libc::SIGKILL) } == -1 {
-                    let error = io::Error::last_os_error();
-                    // A group that has exited (ESRCH) or cannot be signaled
-                    // (EPERM, possible with Chrome helpers on macOS) is non-fatal.
-                    if !is_ignorable_kill_errno(error.raw_os_error()) {
-                        return Err(error);
-                    }
-                }
+            if let Some(group) = self.process_group.take()
+                && let Err(errno) = kill_process_group(group, Signal::KILL)
+                && !is_ignorable_kill_errno(errno)
+            {
+                return Err(io::Error::from_raw_os_error(errno.raw_os_error()));
             }
             Ok(())
         }
@@ -335,8 +434,8 @@ mod platform {
         }
     }
 
-    fn is_ignorable_kill_errno(errno: Option<i32>) -> bool {
-        matches!(errno, Some(libc::ESRCH | libc::EPERM))
+    fn is_ignorable_kill_errno(errno: Errno) -> bool {
+        matches!(errno, Errno::SRCH | Errno::PERM)
     }
 
     pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, TreeGuard)> {
@@ -345,8 +444,9 @@ mod platform {
         let id = child
             .id()
             .ok_or_else(|| io::Error::other("missing process id"))?;
-        let process_group = libc::pid_t::try_from(id)
-            .map_err(|_| io::Error::other("process id does not fit pid_t"))?;
+        let raw = i32::try_from(id).map_err(|_| io::Error::other("process id does not fit i32"))?;
+        let process_group = Pid::from_raw(raw)
+            .ok_or_else(|| io::Error::other("process id must be strictly positive"))?;
         Ok((
             child,
             TreeGuard {
@@ -361,11 +461,10 @@ mod platform {
 
         #[test]
         fn kill_errno_classification() {
-            assert!(is_ignorable_kill_errno(Some(libc::ESRCH)));
-            assert!(is_ignorable_kill_errno(Some(libc::EPERM)));
-            assert!(!is_ignorable_kill_errno(Some(libc::EINVAL)));
-            assert!(!is_ignorable_kill_errno(Some(libc::EIO)));
-            assert!(!is_ignorable_kill_errno(None));
+            assert!(is_ignorable_kill_errno(Errno::SRCH));
+            assert!(is_ignorable_kill_errno(Errno::PERM));
+            assert!(!is_ignorable_kill_errno(Errno::INVAL));
+            assert!(!is_ignorable_kill_errno(Errno::IO));
         }
 
         #[tokio::test]
@@ -467,5 +566,56 @@ mod tests {
         assert!(result.cancelled && !result.timed_out);
         assert_eq!(result.exit_code, None);
         assert!(result.stdout.is_empty());
+    }
+
+    #[test]
+    fn proc_stat_parsing_and_liveness_handle_zombies_and_pid_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_stat = |pid: u32, comm: &str, state: char, starttime: u64| {
+            format!(
+                "{pid} ({comm}) {state} 1 {pid} {pid} 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 {starttime} 0 0"
+            )
+        };
+
+        let live_dir = dir.path().join("42");
+        fs::create_dir(&live_dir).unwrap();
+        fs::write(
+            live_dir.join("stat"),
+            make_stat(42, "my (weird) proc", 'S', 987654),
+        )
+        .unwrap();
+
+        let zombie_dir = dir.path().join("43");
+        fs::create_dir(&zombie_dir).unwrap();
+        fs::write(zombie_dir.join("stat"), make_stat(43, "defunct", 'Z', 111)).unwrap();
+
+        let dead_dir = dir.path().join("44");
+        fs::create_dir(&dead_dir).unwrap();
+        fs::write(dead_dir.join("stat"), make_stat(44, "dead", 'X', 222)).unwrap();
+
+        assert_eq!(read_proc_starttime_in(dir.path(), 42), Some(987654));
+        assert!(process_alive_in(dir.path(), 42, None));
+        assert!(process_alive_in(dir.path(), 42, Some(987654)));
+        assert!(
+            !process_alive_in(dir.path(), 42, Some(123456)),
+            "mismatched starttime must detect PID reuse"
+        );
+        assert!(!process_alive_in(dir.path(), 43, None));
+        assert!(!process_alive_in(dir.path(), 44, None));
+        assert!(!process_alive_in(dir.path(), 99, None));
+        assert!(!process_alive_in(dir.path(), 0, None));
+    }
+
+    #[test]
+    fn process_alive_recognizes_self_and_rejects_pid_zero_and_wrong_starttime() {
+        let self_pid = std::process::id();
+        let start = read_proc_starttime(self_pid).expect("self /proc stat starttime");
+        assert!(process_alive(self_pid));
+        assert!(process_alive_with_starttime(self_pid, Some(start)));
+        assert!(!process_alive_with_starttime(
+            self_pid,
+            Some(start.wrapping_add(1))
+        ));
+        assert!(!process_alive(0));
     }
 }

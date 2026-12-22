@@ -20,6 +20,7 @@ use thiserror::Error;
 
 use crate::local_http::get_json;
 use crate::paths::AppPaths;
+use crate::process::{decode_proc_cmdline, parse_proc_stat_state};
 
 pub const DEFAULT_CDP_PORT: u16 = 9222;
 pub const DEFAULT_BROWSER_URL: &str = "https://gemini.google.com/app";
@@ -498,18 +499,6 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 pub fn local_hostname() -> String {
-    #[cfg(unix)]
-    {
-        let mut buf = [0u8; 256];
-        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
-        if rc == 0 {
-            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-            let name = String::from_utf8_lossy(&buf[..end]).trim().to_owned();
-            if !name.is_empty() {
-                return name;
-            }
-        }
-    }
     fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -612,19 +601,6 @@ pub fn inspect_profile_lock_with(
             reason: format!("PID {pid} cmdline does not reference Chrome, Chromium, or Brave"),
         }
     }
-}
-
-fn parse_proc_stat_state(stat: &str) -> Option<char> {
-    let (_, after_comm) = stat.rsplit_once(')')?;
-    after_comm.trim_start().chars().next()
-}
-
-fn decode_proc_cmdline(raw: &[u8]) -> String {
-    raw.split(|&b| b == 0)
-        .filter(|part| !part.is_empty())
-        .map(|part| String::from_utf8_lossy(part).into_owned())
-        .collect::<Vec<_>>()
-        .join(" ")
 }
 
 fn cmdline_is_chromium_browser(cmdline: &str) -> bool {

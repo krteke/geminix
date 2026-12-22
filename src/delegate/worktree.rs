@@ -29,6 +29,9 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
         original_root: original_root.clone(),
         active_root: original_root.clone(),
         worker_pid: request.worker_pid,
+        worker_starttime: request
+            .worker_pid
+            .and_then(crate::process::read_proc_starttime),
         expires_at: Utc::now()
             + TimeDelta::seconds(request.timeout_sec.clamp(1, 86_400) as i64 + 15),
         isolation: None,

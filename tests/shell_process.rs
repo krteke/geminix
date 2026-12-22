@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use geminix::process;
 use geminix::shell;
 
@@ -137,20 +139,7 @@ async fn timeout_covers_inherited_pipes_after_immediate_parent_exits() {
 async fn assert_process_exited(pid: u32) {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            // An orphaned descendant can remain a zombie until the host's init
-            // reaps it; that is already terminated, not a surviving process.
-            if let Ok(stat) = tokio::fs::read_to_string(format!("/proc/{pid}/stat")).await
-                && stat
-                    .rsplit_once(')')
-                    .is_some_and(|(_, rest)| rest.starts_with(" Z"))
-            {
-                break;
-            }
-            if unsafe { libc::kill(pid as i32, 0) } == -1 {
-                assert_eq!(
-                    std::io::Error::last_os_error().raw_os_error(),
-                    Some(libc::ESRCH)
-                );
+            if !process::process_alive(pid) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

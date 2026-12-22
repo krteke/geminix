@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod browser;
 pub mod cdp;
 pub mod delegate;

@@ -275,7 +275,7 @@ def main():
             ("missing directory", ["--root", str(args.exe.parent / "b3-nonexistent-root")]),
             ("root is a file", ["--root", str(args.exe)]),
             ("non-loopback host", ["--root", str(args.root), "--host", "0.0.0.0"]),
-            ("IPv6 host outside CLI allowlist", ["--root", str(args.root), "--host", "::1"]),
+            ("non-loopback IPv6 host", ["--root", str(args.root), "--host", "::"]),
         ]:
             process = subprocess.run([str(args.exe), *flags], capture_output=True, text=True, timeout=10)
             assert process.returncode == 1, (label, process.returncode, process.stderr)
