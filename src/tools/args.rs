@@ -91,7 +91,7 @@ pub struct ShellExecArgs {
     pub command: String,
     /// Relative working directory, default workspace root.
     pub subpath: Option<String>,
-    /// Shell interpreter; only "sh" is supported (default).
+    /// Shell interpreter: "bash" (default) or "sh".
     pub shell: Option<Shell>,
     /// Default 60000; values above 300000 are capped; zero is rejected.
     pub timeout_ms: Option<u64>,

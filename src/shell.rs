@@ -19,10 +19,22 @@ pub const MAX_ACCEPTANCE_TIMEOUT_MS: u64 = 600_000;
 /// Each stream retains 64 KiB of raw output: 8 KiB head + 56 KiB tail.
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Shell {
+    #[default]
+    Bash,
     Sh,
+}
+
+impl Shell {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Sh => "sh",
+        }
+    }
 }
 
 /// Run a nonempty shell command in root or an existing, safe relative subpath.
@@ -150,13 +162,9 @@ pub(crate) fn resolve_cwd_with_sandbox(
 }
 
 fn validate_relative_subpath(subpath: &str) -> io::Result<()> {
-    // Apply Windows-like checks on every host, not only Windows. This rejects
-    // drive-relative paths, UNC/verbatim paths, ADS syntax and backslash '..'.
     if subpath.is_empty()
         || subpath.contains('\0')
-        || subpath.contains(':')
-        || subpath.starts_with(['/', '\\'])
-        || subpath.split(['/', '\\']).any(|part| part == "..")
+        || subpath.starts_with('/')
         || Path::new(subpath).components().any(|component| {
             matches!(
                 component,
@@ -172,13 +180,9 @@ fn validate_relative_subpath(subpath: &str) -> io::Result<()> {
 }
 
 fn build_command(command: &str, shell: Shell) -> Command {
-    match shell {
-        Shell::Sh => {
-            let mut invocation = Command::new("sh");
-            invocation.args(["-c", command]);
-            invocation
-        }
-    }
+    let mut invocation = Command::new(shell.as_str());
+    invocation.args(["-c", command]);
+    invocation
 }
 
 fn invalid(message: &str) -> io::Error {
@@ -214,27 +218,23 @@ mod tests {
     }
 
     #[test]
-    fn rejects_absolute_drive_unc_ads_and_both_traversal_styles() {
-        for path in [
-            "",
-            "/tmp",
-            "\\tmp",
-            "C:\\temp",
-            "C:temp",
-            "\\\\server\\share",
-            "\\\\?\\C:\\temp",
-            "..",
-            "a/../b",
-            "a\\..\\b",
-            "a:stream",
-            "a\0b",
-        ] {
+    fn rejects_absolute_and_parent_traversal_while_allowing_linux_filenames() {
+        for path in ["", "/tmp", "..", "a/../b", "a\0b"] {
             assert!(
                 validate_relative_subpath(path).is_err(),
                 "accepted {path:?}"
             );
         }
-        for path in [".", "a", "a/b", "资料/子目录", "a\\b", "./a"] {
+        for path in [
+            ".",
+            "a",
+            "a/b",
+            "资料/子目录",
+            "a\\b",
+            "logs/2026:12:22",
+            "a:b",
+            "./a",
+        ] {
             assert!(validate_relative_subpath(path).is_ok(), "rejected {path:?}");
         }
     }
@@ -269,14 +269,20 @@ mod tests {
 
     #[test]
     fn shell_deserialization_and_schema() {
+        assert_eq!(Shell::default(), Shell::Bash);
+        assert_eq!(
+            serde_json::from_str::<Shell>("\"bash\"").unwrap(),
+            Shell::Bash
+        );
         assert_eq!(serde_json::from_str::<Shell>("\"sh\"").unwrap(), Shell::Sh);
-        for rejected in ["\"bash\"", "\"powershell\"", "\"cmd\""] {
+        for rejected in ["\"powershell\"", "\"cmd\""] {
             assert!(
                 serde_json::from_str::<Shell>(rejected).is_err(),
                 "{rejected}"
             );
         }
         let schema = serde_json::to_string(&schemars::schema_for!(Shell)).unwrap();
+        assert!(schema.contains("bash"));
         assert!(schema.contains("sh"));
     }
 }

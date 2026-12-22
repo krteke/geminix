@@ -61,8 +61,6 @@ impl WriteFence {
             let regex = GlobBuilder::new(&raw)
                 // `*` must never cross a path separator.
                 .literal_separator(true)
-                // `.GITHUB/workflows/ci.yml` must not bypass `.github/**`.
-                .case_insensitive(cfg!(any(windows, target_os = "macos")))
                 .backslash_escape(true)
                 .build()
                 .map_err(|source| WriteFenceError {
@@ -130,9 +128,9 @@ impl WriteFence {
     }
 }
 
-/// Workspace-relative path with forward slashes, as the fence patterns see it.
+/// Workspace-relative path as the fence patterns see it.
 pub fn normalize_relative(path: &std::path::Path) -> String {
-    let mut text = path.to_string_lossy().replace('\\', "/");
+    let mut text = path.to_string_lossy().into_owned();
     while let Some(stripped) = text.strip_prefix("./") {
         text = stripped.to_owned();
     }
@@ -185,14 +183,6 @@ mod tests {
             Err(Violation::Forbidden { .. })
         ));
         assert!(WriteFence::check_layers("src/main.rs", &[&fence]).is_ok());
-        // Windows and macOS file systems are case-insensitive by default.
-        if cfg!(any(windows, target_os = "macos")) {
-            assert!(matches!(
-                WriteFence::check_layers(".GITHUB/workflows/ci.yml", &[&fence]),
-                Err(Violation::Forbidden { .. })
-            ));
-            assert!(WriteFence::check_layers("cargo.TOML", &[&fence]).is_err());
-        }
     }
 
     #[test]
@@ -230,8 +220,8 @@ mod tests {
             .is_ok()
         );
         assert_eq!(
-            normalize_relative(std::path::Path::new(".\\src\\a.rs")),
-            "src/a.rs"
+            normalize_relative(std::path::Path::new("src/a\\b.rs")),
+            "src/a\\b.rs"
         );
     }
 }

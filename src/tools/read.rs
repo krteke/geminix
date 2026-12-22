@@ -832,4 +832,62 @@ mod tests {
             "{output}"
         );
     }
+
+    #[test]
+    fn walk_allows_in_root_symlinks_and_colons_while_blocking_escapes_and_loops() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let allowlist = temp.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+
+        fs::create_dir(root.join("real_dir")).unwrap();
+        fs::write(root.join("real_dir/inside.rs"), "fn inside() {}\n").unwrap();
+        fs::write(root.join("2026:12:22.log"), "colon filename ok\n").unwrap();
+        fs::write(outside.join("secret.txt"), "outside\n").unwrap();
+
+        std::os::unix::fs::symlink(root.join("real_dir"), root.join("link_dir")).unwrap();
+        std::os::unix::fs::symlink(root.join("real_dir/inside.rs"), root.join("link_file.rs"))
+            .unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape_dir")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("escape_file")).unwrap();
+        std::os::unix::fs::symlink(root.join("missing_target"), root.join("dangling")).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("real_dir/self_loop")).unwrap();
+
+        let tools = AgentTools::new(&root, &allowlist).unwrap();
+        let rel_paths: Vec<String> = walk(tools.root(), tools.sandbox())
+            .build()
+            .filter_map(Result::ok)
+            .filter(|e| e.depth() > 0)
+            .map(|e| {
+                e.path()
+                    .strip_prefix(tools.root())
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+
+        assert!(
+            rel_paths.contains(&"2026:12:22.log".to_owned()),
+            "{rel_paths:?}"
+        );
+        assert!(
+            rel_paths.contains(&"link_file.rs".to_owned()),
+            "{rel_paths:?}"
+        );
+        assert!(
+            rel_paths.contains(&"link_dir/inside.rs".to_owned()),
+            "{rel_paths:?}"
+        );
+        assert!(
+            !rel_paths
+                .iter()
+                .any(|p| p.contains("escape") || p.contains("dangling") || p.contains("self_loop")),
+            "escaped/dangling/loop symlinks should be filtered out: {rel_paths:?}"
+        );
+        assert!(tools.resolve_read_path("2026:12:22.log").is_ok());
+    }
 }

@@ -197,7 +197,6 @@ pub(crate) fn reject_reserved_with_mode(path: &Path, unrestricted: bool) -> Tool
             if EXCLUDED
                 .iter()
                 .any(|reserved| name.eq_ignore_ascii_case(reserved))
-                || name.contains(':')
             {
                 return Err(problem(format!(
                     "reserved/generated workspace path: {}",
@@ -213,7 +212,7 @@ pub(super) fn reject_external_reserved(path: &Path) -> ToolResult<()> {
     for component in path.components() {
         if let Component::Normal(part) = component {
             let name = part.to_string_lossy();
-            if name.eq_ignore_ascii_case(".git") || name.contains(':') {
+            if name.eq_ignore_ascii_case(".git") {
                 return Err(problem(format!(
                     "reserved/generated workspace path: {}",
                     path.display()
@@ -225,26 +224,67 @@ pub(super) fn reject_external_reserved(path: &Path) -> ToolResult<()> {
 }
 
 pub(super) fn walk(path: &Path, sandbox: &SandboxPath) -> WalkBuilder {
+    let allowed_root = if sandbox.is_unrestricted() {
+        None
+    } else if let Some(read_root) = sandbox.read_root_for(path) {
+        Some(read_root.root.clone())
+    } else {
+        Some(sandbox.root().to_path_buf())
+    };
     let sandbox = sandbox.clone();
     let mut builder = WalkBuilder::new(path);
     builder
         .git_ignore(true)
         .git_exclude(true)
-        .git_global(false)
+        .git_global(true)
         .hidden(false)
         .require_git(false)
-        .follow_links(false)
+        .follow_links(true)
         .sort_by_file_name(|a, b| a.cmp(b))
         .filter_entry(move |entry| {
-            !entry.file_type().is_some_and(|kind| kind.is_symlink())
-                && !sandbox.is_protected(entry.path())
-                && (entry.depth() == 0
-                    || !EXCLUDED.iter().any(|name| {
-                        entry
-                            .file_name()
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case(name)
-                    }))
+            if sandbox.is_protected(entry.path()) {
+                return false;
+            }
+            if entry.depth() > 0
+                && EXCLUDED.iter().any(|name| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(name)
+                })
+            {
+                return false;
+            }
+            if entry.path_is_symlink() {
+                let Ok(target) = fs::canonicalize(entry.path()) else {
+                    return false;
+                };
+                if sandbox.is_protected(&target) {
+                    return false;
+                }
+                if let Some(root) = &allowed_root {
+                    let Ok(rel) = target.strip_prefix(root) else {
+                        return false;
+                    };
+                    if rel.components().any(|component| {
+                        matches!(component, Component::Normal(part) if EXCLUDED
+                            .iter()
+                            .any(|name| part.to_string_lossy().eq_ignore_ascii_case(name)))
+                    }) {
+                        return false;
+                    }
+                }
+                if target.is_dir()
+                    && entry
+                        .path()
+                        .parent()
+                        .and_then(|parent| fs::canonicalize(parent).ok())
+                        .is_some_and(|parent| parent.starts_with(&target))
+                {
+                    return false;
+                }
+            }
+            true
         });
     builder
 }

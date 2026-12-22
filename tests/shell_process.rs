@@ -182,3 +182,20 @@ async fn sh_executes_chinese_with_native_exit_codes() {
     assert!(result.stdout.contains("中文"), "{result:?}");
     assert!(result.stderr.contains("错误"), "{result:?}");
 }
+
+#[tokio::test]
+async fn bash_default_executes_bash_syntax() {
+    let root = tempfile::tempdir().unwrap();
+    let result = shell::execute(
+        root.path(),
+        "set -o pipefail; arr=(alpha beta); [[ \"${arr[1]}\" == \"beta\" ]] && printf '%s' \"${arr[1]}\"",
+        None,
+        shell::Shell::default(),
+        Some(5000),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.exit_code, Some(0), "{result:?}");
+    assert_eq!(result.stdout, "beta");
+}

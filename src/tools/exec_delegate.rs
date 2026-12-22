@@ -300,7 +300,7 @@ impl AgentTools {
                             &self.sandbox,
                             cmd,
                             task.acceptance_cwd.as_deref(),
-                            Shell::Sh,
+                            Shell::default(),
                             (Some(timeout_ms), crate::shell::MAX_ACCEPTANCE_TIMEOUT_MS),
                             cancel.clone(),
                             self.cargo_target_dir.as_deref(),
@@ -551,10 +551,8 @@ impl AgentTools {
             operation = self.mutation.lock() => operation,
         };
         self.check_mutation_for_binding(binding)?;
-        let shell = args.shell.unwrap_or(Shell::Sh);
-        let shell_name = match shell {
-            Shell::Sh => "sh",
-        };
+        let shell = args.shell.unwrap_or_default();
+        let shell_name = shell.as_str();
         let mut result = crate::shell::execute_configured(
             &self.sandbox,
             &args.command,

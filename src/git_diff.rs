@@ -146,6 +146,11 @@ pub async fn diff(
 
     let mut pathspecs = Vec::new();
     for input in raw_paths {
+        if input.starts_with(':') {
+            return Err(io::Error::other(
+                "git_diff paths must not use Git pathspec magic (leading ':')",
+            ));
+        }
         let path = Path::new(&input);
         if !unrestricted {
             if input.is_empty()

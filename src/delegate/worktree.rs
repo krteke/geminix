@@ -45,7 +45,7 @@ pub async fn prepare(root: &Path, id: &str, request: &ManagedTaskRequest) -> io:
         8 * 1024,
     )
     .await?;
-    let repo_root = fs::canonicalize(repo.trim_end())?;
+    let repo_root = fs::canonicalize(repo.trim_end_matches(['\r', '\n']))?;
     let scope = original_root
         .strip_prefix(&repo_root)
         .map_err(io::Error::other)?;
