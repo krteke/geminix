@@ -17,7 +17,8 @@ Download the matching archive from [GitHub Releases](https://github.com/krteke/g
 
 | Platform | Archive | How to start |
 |---|---|---|
-| Linux (x86_64) | `geminix-<version>-linux-x86_64.tar.gz` | `./geminix --root <project>` |
+| Linux x86_64 (glibc / gnu) | `geminix-<version>-linux-x86_64-gnu.tar.gz` | `./geminix --root <project>` |
+| Linux x86_64 (static / musl) | `geminix-<version>-linux-x86_64-musl.tar.gz` | `./geminix --root <project>` |
 
 XDG directory defaults on Linux (all overridable via `--allowlist`, `--key-file`, `--state-dir`, `--cache-dir`, `--runtime-dir` or `GEMINIX_*_DIR`):
 - **Config** (`$XDG_CONFIG_HOME/geminix/`, default `~/.config/geminix/`): `allowlist.toml` (auto-initialized from the safe read-only default template on first run if omitted).

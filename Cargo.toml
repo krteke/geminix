@@ -1,6 +1,6 @@
 [package]
 name = "geminix"
-version = "0.6.5"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.96"
 description = "Linux-first local coding agent and Streamable HTTP MCP gateway — turn Gemini Web into your local Coding Agent and a native Antigravity Subagent, with closed-loop delegation, workspace hot-switch, atomic patches, and rollback."

@@ -13,53 +13,56 @@ env:
 
 jobs:
   build:
-    name: build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: build (${{ matrix.target }})
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            artifact: geminix-linux-x86_64
+          - artifact: geminix-linux-x86_64-gnu
+            binary: target/x86_64-unknown-linux-gnu/release/geminix
+            target: x86_64-unknown-linux-gnu
+          - artifact: geminix-linux-x86_64-musl
             binary: target/x86_64-unknown-linux-musl/release/geminix
             target: x86_64-unknown-linux-musl
-          - os: macos-latest
-            artifact: geminix-macos-aarch64
-            binary: target/aarch64-apple-darwin/release/geminix
-            target: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
-      - name: Install musl toolchain (Linux only)
+      - name: Install musl toolchain
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
-          rustup target add x86_64-unknown-linux-musl
-
-      - name: Install the Apple Silicon target (macOS only)
-        if: matrix.target == 'aarch64-apple-darwin'
-        run: rustup target add aarch64-apple-darwin
 
       - name: Cache cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
       - name: Build release binary
         shell: bash
         run: cargo build --release --locked --target "${{ matrix.target }}"
 
-      - name: Verify the Linux binary is statically linked
+      - name: Verify Linux musl binary is statically linked
         if: matrix.target == 'x86_64-unknown-linux-musl'
         run: |
           file "${{ matrix.binary }}"
           if ldd "${{ matrix.binary }}" 2>&1 | grep -q "=>"; then
-            echo "::error::binary is dynamically linked"
+            echo "::error::musl binary is dynamically linked"
             exit 1
           fi
           echo "statically linked"
+
+      - name: Inspect Linux gnu binary linkage
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          file "${{ matrix.binary }}"
+          ldd "${{ matrix.binary }}"
 
       - name: Rename binary for release
         shell: bash
@@ -89,7 +92,7 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Assemble per-platform archives
+      - name: Assemble release archives
         shell: bash
         run: |
           set -euo pipefail
@@ -97,27 +100,17 @@ jobs:
           rm -rf build out
           mkdir -p build out
 
-          # ---- Linux (unpack-and-run) ----
-          LINUX_DIR="geminix-${TAG}-linux-x86_64"
-          mkdir -p "build/${LINUX_DIR}/examples" "build/${LINUX_DIR}/docs"
-          cp dist/geminix-linux-x86_64 "build/${LINUX_DIR}/geminix"
-          chmod +x "build/${LINUX_DIR}/geminix"
-          cp allowlist.toml "build/${LINUX_DIR}/allowlist.toml"
-          cp -r examples/. "build/${LINUX_DIR}/examples/"
-          cp docs/*.md "build/${LINUX_DIR}/docs/"
-          cp README.md README.zh-CN.md LICENSE NOTICE "build/${LINUX_DIR}/"
-          ( cd build && tar -czf "../out/${LINUX_DIR}.tar.gz" "${LINUX_DIR}" )
-
-          # ---- macOS (unpack-and-run) ----
-          MAC_DIR="geminix-${TAG}-macos-aarch64"
-          mkdir -p "build/${MAC_DIR}/examples" "build/${MAC_DIR}/docs"
-          cp dist/geminix-macos-aarch64 "build/${MAC_DIR}/geminix"
-          chmod +x "build/${MAC_DIR}/geminix"
-          cp allowlist.toml "build/${MAC_DIR}/allowlist.toml"
-          cp -r examples/. "build/${MAC_DIR}/examples/"
-          cp docs/*.md "build/${MAC_DIR}/docs/"
-          cp README.md README.zh-CN.md LICENSE NOTICE "build/${MAC_DIR}/"
-          ( cd build && tar -czf "../out/${MAC_DIR}.tar.gz" "${MAC_DIR}" )
+          for variant in gnu musl; do
+            PKG_DIR="geminix-${TAG}-linux-x86_64-${variant}"
+            mkdir -p "build/${PKG_DIR}/examples" "build/${PKG_DIR}/docs"
+            cp "dist/geminix-linux-x86_64-${variant}" "build/${PKG_DIR}/geminix"
+            chmod +x "build/${PKG_DIR}/geminix"
+            cp allowlist.toml "build/${PKG_DIR}/allowlist.toml"
+            cp -r examples/. "build/${PKG_DIR}/examples/"
+            cp docs/*.md "build/${PKG_DIR}/docs/"
+            cp README.md README.zh-CN.md LICENSE NOTICE "build/${PKG_DIR}/"
+            ( cd build && tar -czf "../out/${PKG_DIR}.tar.gz" "${PKG_DIR}" )
+          done
 
           # ---- Checksums for the archives ----
           ( cd out && sha256sum *.tar.gz > SHA256SUMS.txt )
