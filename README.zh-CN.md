@@ -77,7 +77,7 @@ GemiNix 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[
 | [docs/reference.md](docs/reference.md)                         | 双模式架构、8 个默认与 4 个选配工具、`allowlist.toml` 与 `extra_read_roots`、密钥脱敏、写入围栏、比较并交换（CAS）、符号摘要与预检                        |
 | [docs/delegate-guide.md](docs/delegate-guide.md)               | Chrome 136 CDP 配置、`--ui-mode` 与 `--web-model` 门禁、验收、交叉审查、批量队列、`--isolate`、`--detach` 与 `wait`、退出码（含 `15`）和 `selectors.toml` |
 | [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | 内部开发参考：Chrome CDP 协议契约与 Gemini Web DOM 选择器基线                                                                                             |
-| [examples/README.md](examples/README.md)                       | 多语言 `allowlist` 变体、宿主 Agent 委派规则与派单脚本模板说明                                                                                            |
+| [examples/README.md](examples/README.md)                       | 多语言 `allowlist` 变体与宿主 Agent 委派规则模板说明                                                                                                  |
 | [CHANGELOG.md](CHANGELOG.md)                                   | 版本发布历史与逐版变更记录                                                                                                                                |
 
 ## 配套项目

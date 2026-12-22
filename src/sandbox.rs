@@ -779,13 +779,13 @@ mod tests {
         fs::create_dir_all(root.join("sub")).unwrap();
         fs::create_dir_all(shots.join("sub")).unwrap();
         fs::create_dir_all(&target_parent).unwrap();
-        fs::create_dir_all(control.join(".runtime")).unwrap();
+        fs::create_dir_all(control.join("state")).unwrap();
         let allowlist = control.join("allowlist.toml");
         let secret = control.join("secret.key");
-        let url_file = control.join("current-mcp-url.txt");
+        let state_file = control.join("state").join("state.json");
         fs::write(&allowlist, "presets = {}\n").unwrap();
         fs::write(&secret, "key").unwrap();
-        fs::write(&url_file, "http://127.0.0.1:3006").unwrap();
+        fs::write(&state_file, "{}").unwrap();
         fs::write(shots.join("sub/img.png"), "png").unwrap();
         fs::write(target_parent.join("pic.png"), "png").unwrap();
 
@@ -794,8 +794,7 @@ mod tests {
             .with_protected_paths(vec![
                 allowlist.clone(),
                 secret.clone(),
-                url_file.clone(),
-                control.join(".runtime"),
+                control.join("state"),
             ])
             .with_read_roots(vec![
                 ReadRootSpec {
@@ -869,11 +868,11 @@ mod tests {
             Err(SandboxError::InvalidReadRoot(_))
         ));
 
-        // Startup fail-closed: covering control paths & residing inside .runtime
+        // Startup fail-closed: covering control paths & residing inside protected state dir
         assert!(matches!(
             SandboxPath::new(&root)
                 .unwrap()
-                .with_protected_paths(vec![allowlist, secret, url_file, control.join(".runtime")])
+                .with_protected_paths(vec![allowlist, secret, control.join("state")])
                 .with_read_roots(vec![ReadRootSpec {
                     alias: None,
                     path: control.clone(),
@@ -883,10 +882,10 @@ mod tests {
         assert!(matches!(
             SandboxPath::new(&root)
                 .unwrap()
-                .with_protected_paths(vec![control.join(".runtime")])
+                .with_protected_paths(vec![control.join("state")])
                 .with_read_roots(vec![ReadRootSpec {
                     alias: None,
-                    path: control.join(".runtime"),
+                    path: control.join("state"),
                 }]),
             Err(SandboxError::InvalidReadRoot(_))
         ));

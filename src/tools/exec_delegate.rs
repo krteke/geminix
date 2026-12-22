@@ -514,11 +514,14 @@ impl AgentTools {
                 (false, text, hits)
             }
         };
-        if args.preset == "cargo_check" {
-            self.ledger
-                .lock()
-                .map_err(poisoned)?
-                .record_check(passed, &text)?;
+        if args.args.as_deref().unwrap_or(&[]).is_empty()
+            && self.executor.validate_verify(&args.preset).is_ok()
+        {
+            self.ledger.lock().map_err(poisoned)?.record_verification(
+                &args.preset,
+                passed,
+                &text,
+            )?;
         }
         Ok(ToolText { text, redacted })
     }

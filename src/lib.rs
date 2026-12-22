@@ -9,6 +9,7 @@ pub mod git_diff;
 pub mod guard;
 pub mod install_rule;
 pub mod local_http;
+pub mod logging;
 pub mod paths;
 mod preflight;
 pub mod process;

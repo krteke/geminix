@@ -578,7 +578,7 @@ fn outline_integrates_ts_tsx_rust_with_precise_lines_and_skips_generated() {
 async fn shell_exec_is_safe_by_default_and_opt_in_exposes_it() {
     let (_workspace, tools) = Workspace::new(None);
     assert!(!tools.allow_shell_exec());
-    let safe = tool_definitions(false);
+    let safe = ToolOptions::with_shell_exec(false).definitions();
     assert_eq!(safe.len(), 8);
     assert!(safe.iter().all(|tool| tool.name != "shell_exec"));
     let output = tools
@@ -593,12 +593,9 @@ async fn shell_exec_is_safe_by_default_and_opt_in_exposes_it() {
         )
         .await;
     assert!(output.contains("disabled"), "{output}");
-    assert_eq!(tool_definitions(true).len(), 9);
-    assert!(
-        tool_definitions(true)
-            .iter()
-            .any(|tool| tool.name == "shell_exec")
-    );
+    let full = ToolOptions::with_shell_exec(true).definitions();
+    assert_eq!(full.len(), 9);
+    assert!(full.iter().any(|tool| tool.name == "shell_exec"));
 }
 
 #[tokio::test]

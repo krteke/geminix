@@ -441,11 +441,12 @@ fn allowlist_enable_delegate_true_exposes_ten_tools() {
     fs::write(&allowlist, src).unwrap();
     let tools = geminix::tools::AgentTools::new(&root, &allowlist).unwrap();
     assert!(tools.enable_delegate());
-    let defs = geminix::tools::tool_definitions_with_options(geminix::tools::ToolOptions {
+    let defs = geminix::tools::ToolOptions {
         allow_shell_exec: false,
         enable_delegate: tools.enable_delegate(),
         allow_read_image: false,
-    });
+    }
+    .definitions();
     assert_eq!(defs.len(), 10);
 }
 

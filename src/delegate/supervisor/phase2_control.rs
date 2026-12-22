@@ -5,15 +5,11 @@ use serde_json::json;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::gemini_dom::{
-    ApprovalCardInfo, ApprovalDecision, click_approval_decision, probe_unblocked_page,
-    send_follow_up,
-};
+use crate::gemini_dom::{ApprovalCardInfo, ApprovalDecision};
 use crate::task_bus::TaskStatus;
 
 use super::super::DelegateError;
 use super::super::notify::spawn_interactive_approval_notification;
-use super::super::report::build_final_report;
 use super::super::session::classify_dom_error;
 use super::super::watchdog::{HumanBlock, build_nudge_message};
 use super::SupervisorCommand;
@@ -62,13 +58,16 @@ impl Phase2Runner {
             self.sup.host.execution_guard().cancel_all();
         }
         let stop_clean = self.stop_best_effort().await;
-        self.refresh_chat_url().await;
-        let rep = build_final_report(
-            &self.report_context(self.last_envelope.as_ref()),
-            TaskStatus::Cancelled,
-            None,
-            Some("Cancelled".into()),
+        tracing::info!(
+            task_id = %self.ctx.task_id,
+            abort_inflight,
+            stop_clean,
+            "supervisor cancelled delegated task"
         );
+        self.refresh_chat_url().await;
+        let rep = self
+            .report_context(self.last_envelope.as_ref())
+            .build_final_report(TaskStatus::Cancelled, None, Some("Cancelled".into()));
         InnerOutcome {
             report: rep,
             dirty_tab: !stop_clean,
@@ -82,19 +81,30 @@ impl Phase2Runner {
         expected_fingerprint: Option<u32>,
         reply: oneshot::Sender<Result<ApprovalCardInfo, DelegateError>>,
     ) {
-        match Box::pin(click_approval_decision(
+        match Box::pin(self.ctx.selectors.click_approval_decision(
             &self.ctx.cdp,
-            &self.ctx.selectors,
             decision,
             expected_fingerprint,
         ))
         .await
         {
             Ok(card) => {
+                tracing::info!(
+                    task_id = %self.ctx.task_id,
+                    decision = ?decision,
+                    fingerprint = card.fingerprint,
+                    "applied approval decision on Gemini Web card"
+                );
                 self.resume_from_approval();
                 let _ = reply.send(Ok(card));
             }
             Err(err) => {
+                tracing::warn!(
+                    task_id = %self.ctx.task_id,
+                    decision = ?decision,
+                    error = %err,
+                    "failed to apply approval decision"
+                );
                 let _ = reply.send(Err(classify_dom_error(err)));
             }
         }
@@ -105,7 +115,7 @@ impl Phase2Runner {
         message: Option<String>,
         reply: oneshot::Sender<Result<serde_json::Value, DelegateError>>,
     ) {
-        let probe = match Box::pin(probe_unblocked_page(&self.ctx.cdp, &self.ctx.selectors)).await {
+        let probe = match Box::pin(self.ctx.selectors.probe_unblocked_page(&self.ctx.cdp)).await {
             Ok(p) => p,
             Err(err) => {
                 let _ = reply.send(Err(classify_dom_error(err)));
@@ -121,13 +131,7 @@ impl Phase2Runner {
                 build_nudge_message(&self.ctx.task_id, &rep_text)
             }
         };
-        match Box::pin(send_follow_up(
-            &self.ctx.cdp,
-            &self.ctx.selectors,
-            &nudge_msg,
-        ))
-        .await
-        {
+        match Box::pin(self.ctx.selectors.send_follow_up(&self.ctx.cdp, &nudge_msg)).await {
             Ok(()) => {
                 self.ctx.baseline_replies = probe.reply_count;
                 self.stability.reset_idle();
@@ -155,6 +159,11 @@ impl Phase2Runner {
 
     pub(super) fn suspend_for_approval(&mut self, card: Option<ApprovalCardInfo>) {
         if self.approval_suspended_since.is_none() {
+            tracing::info!(
+                task_id = %self.ctx.task_id,
+                target_id = %self.ctx.target.id,
+                "suspending delegated task in awaiting_human for approval card"
+            );
             self.approval_suspended_since = Some(Instant::now());
             let _ = self.bus.transition_task(
                 &self.ctx.task_id,
@@ -201,6 +210,11 @@ impl Phase2Runner {
     }
 
     pub(super) fn resume_from_approval(&mut self) {
+        tracing::info!(
+            task_id = %self.ctx.task_id,
+            target_id = %self.ctx.target.id,
+            "resuming delegated task from approval suspension"
+        );
         self.dismiss_approval_notification();
         self.approval_suspended_since = None;
         self.sup.set_approval_card(&self.ctx.task_id, None);

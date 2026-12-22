@@ -141,6 +141,14 @@ impl AppPaths {
         self.state_dir.join("ports").join(port.to_string())
     }
 
+    pub fn logs_dir(&self) -> PathBuf {
+        self.state_dir.join("logs")
+    }
+
+    pub fn gateway_log_file(&self, port: u16) -> PathBuf {
+        self.logs_dir().join(format!("gateway-{port}.log"))
+    }
+
     pub fn worktrees_dir(&self) -> io::Result<PathBuf> {
         self.worktrees_dir_with_env(|key| env::var_os(key))
     }
@@ -286,6 +294,11 @@ mod tests {
         assert_eq!(paths.allowlist_file(), cfg.join("allowlist.toml"));
         assert_eq!(paths.key_file(), data.join("secret.key"));
         assert_eq!(paths.port_state_dir(3006), state.join("ports").join("3006"));
+        assert_eq!(paths.logs_dir(), state.join("logs"));
+        assert_eq!(
+            paths.gateway_log_file(3006),
+            state.join("logs").join("gateway-3006.log")
+        );
         assert_eq!(
             paths.runtime_hooks_dir(3006),
             runtime.join("ports").join("3006").join("empty-hooks")

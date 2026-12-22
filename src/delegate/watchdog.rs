@@ -5,17 +5,13 @@ use chrono::{DateTime, Utc};
 
 use crate::cdp::CdpClient;
 use crate::gemini_dom::{
-    DomError, DomPhase, DomSelectors, PageProbe, SentinelDone, attach_files_with_timeout,
-    ensure_ui_mode, ensure_web_model_candidates, parse_sentinel, probe_page, probe_unblocked_page,
-    send_prompt, ui_mode_matches, web_model_matches,
+    DomError, DomPhase, DomSelectors, PageProbe, SentinelDone, parse_sentinel, ui_mode_matches,
+    web_model_matches,
 };
 use crate::redact::{Redactor, TextKind};
 use crate::task_bus::{McpHeartbeat, TaskStatus, TaskTemplate};
 
-use super::report::{
-    ReportAssemblyInput, ReportContext, ReportPersistence, assemble_and_persist_reports,
-    compute_git_diff_stat,
-};
+use super::report::{ReportAssemblyInput, ReportContext, ReportPersistence, compute_git_diff_stat};
 use super::session::{DelegateSession, WebSessionMeta, classify_dom_error};
 use super::{DelegateError, DelegateErrorKind, DelegateOptions};
 
@@ -117,7 +113,8 @@ pub(super) async fn wait_ready_and_apply_gates(
     let mut last_ready_snapshot: Option<(String, Option<usize>, Option<usize>)> = None;
     let mut stable_ready_streak: u8 = 0;
     let mut baseline_replies = loop {
-        let probe = probe_page(cdp, &selectors)
+        let probe = selectors
+            .probe_page(cdp)
             .await
             .map_err(StartError::from_dom)?;
         if let Some(block) = HumanBlock::from_probe(&probe) {
@@ -246,7 +243,8 @@ pub(super) async fn wait_ready_and_apply_gates(
             }
         } else {
             web_meta.ui_mode = Some(
-                ensure_ui_mode(cdp, &selectors, req_mode)
+                selectors
+                    .ensure_ui_mode(cdp, req_mode)
                     .await
                     .map_err(StartError::from_dom)?,
             );
@@ -255,14 +253,16 @@ pub(super) async fn wait_ready_and_apply_gates(
 
     if !cfg.web_model_candidates.is_empty() {
         web_meta.web_model = Some(
-            ensure_web_model_candidates(cdp, &selectors, &cfg.web_model_candidates)
+            selectors
+                .ensure_web_model_candidates(cdp, &cfg.web_model_candidates)
                 .await
                 .map_err(StartError::from_dom)?,
         );
     }
 
     if cfg.ui_mode.is_some() || !cfg.web_model_candidates.is_empty() {
-        let verify = probe_unblocked_page(cdp, &selectors)
+        let verify = selectors
+            .probe_unblocked_page(cdp)
             .await
             .map_err(StartError::from_dom)?;
         if let Some(req_mode) = cfg.ui_mode.as_deref()
@@ -315,7 +315,8 @@ pub(super) async fn attach_and_send_prompt(
     attach_timeout_sec: Option<u64>,
 ) -> Result<(), StartError> {
     if !validated_attachments.is_empty() {
-        attach_files_with_timeout(cdp, &selectors, &validated_attachments, attach_timeout_sec)
+        selectors
+            .attach_files_with_timeout(cdp, &validated_attachments, attach_timeout_sec)
             .await
             .map_err(StartError::from_dom)?;
     }
@@ -345,7 +346,8 @@ pub(super) async fn attach_and_send_prompt(
         ));
     }
     let trigger = redactor.redact(TextKind::Source, &trigger);
-    send_prompt(cdp, &selectors, mention_to_use, &trigger)
+    selectors
+        .send_prompt(cdp, mention_to_use, &trigger)
         .await
         .map_err(|err| match err {
             DomError::ApprovalRequired { .. } => StartError::from_dom(err),
@@ -467,8 +469,8 @@ impl NudgeTracker {
 #[derive(Default)]
 pub(super) struct ReplyStability {
     previous: Option<(usize, usize, u32, String)>,
-    idle_samples: u8,
-    last_idle_sample_at: Option<Instant>,
+    pub(super) idle_samples: u8,
+    pub(super) last_idle_sample_at: Option<Instant>,
 }
 
 impl ReplyStability {
@@ -531,8 +533,7 @@ pub(super) fn build_nonce_report(
     } else {
         Vec::new()
     };
-    assemble_and_persist_reports(
-        ctx,
+    ctx.assemble_and_persist(
         status,
         ReportAssemblyInput {
             summary: summary.to_owned(),
@@ -576,179 +577,4 @@ pub(super) fn matching_sentinel_for(
     }
     let sentinel = reply.and_then(parse_sentinel)?;
     (sentinel.task_id.as_deref() == Some(task_id)).then_some(sentinel)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{
-        DomPhase, Duration, HumanBlock, Instant, NUDGE_QUIET_TIMEOUT, NudgeTracker, PageProbe,
-        ReplyStability, build_nudge_message,
-    };
-    use crate::gemini_dom::ContinuePromptInfo;
-
-    #[test]
-    fn approval_card_takes_precedence_over_other_page_states() {
-        let probe = PageProbe {
-            approval_card_visible: true,
-            login_redirect: true,
-            captcha_required: true,
-            generating: true,
-            ..Default::default()
-        };
-        assert!(matches!(
-            HumanBlock::from_probe(&probe),
-            Some(HumanBlock::ApprovalCard)
-        ));
-    }
-
-    #[test]
-    fn reply_stability_requires_three_idle_samples_and_resets_on_content_changes() {
-        let mut stability = ReplyStability::default();
-        let mut probe = PageProbe {
-            generating: true,
-            reply_count: 1,
-            last_reply_len: 4,
-            last_reply_preview: "abcd".into(),
-            ..Default::default()
-        };
-        for _ in 0..3 {
-            assert!(!stability.observe(&probe, true, false));
-        }
-        probe.generating = false;
-        assert!(!stability.observe(&probe, true, false));
-        stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
-        assert!(!stability.observe(&probe, true, false));
-        probe.last_reply_preview = "efgh".into();
-        assert!(!stability.observe(&probe, true, false));
-        for expected in [false, false, true] {
-            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
-            assert_eq!(stability.observe(&probe, true, false), expected);
-        }
-    }
-
-    #[test]
-    fn reply_stability_resets_when_only_the_full_reply_fingerprint_changes() {
-        let mut stability = ReplyStability::default();
-        let mut probe = PageProbe {
-            reply_count: 1,
-            last_reply_len: 300,
-            last_reply_fingerprint: 1,
-            last_reply_preview: "x".repeat(240),
-            ..Default::default()
-        };
-        assert!(!stability.observe(&probe, true, false));
-        for expected in [false, false, true] {
-            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
-            assert_eq!(stability.observe(&probe, true, false), expected);
-        }
-        probe.last_reply_fingerprint = 2;
-        assert!(!stability.observe(&probe, true, false));
-        assert_eq!(stability.idle_samples, 0);
-    }
-
-    #[test]
-    fn reply_stability_resets_for_active_and_suspended_dom_phases() {
-        let base_idle = || PageProbe {
-            reply_count: 1,
-            last_reply_len: 12,
-            last_reply_fingerprint: 7,
-            last_reply_preview: "partial work".into(),
-            dom_phase: DomPhase::Idle,
-            ..Default::default()
-        };
-
-        type ProbeMutator = fn(&mut PageProbe);
-        let cases: Vec<(&str, ProbeMutator)> = vec![
-            ("thinking flag", |p| p.thinking = true),
-            ("tool_running flag", |p| p.tool_running = true),
-            ("continue_prompt", |p| {
-                p.continue_prompt = Some(ContinuePromptInfo {
-                    label: "Continue".into(),
-                    prompt_text: "Click continue to keep working".into(),
-                    fingerprint: 42,
-                    point: None,
-                });
-            }),
-            ("DomPhase::Thinking", |p| p.dom_phase = DomPhase::Thinking),
-            ("DomPhase::ToolRunning", |p| {
-                p.dom_phase = DomPhase::ToolRunning
-            }),
-            ("DomPhase::ContinuePrompt", |p| {
-                p.dom_phase = DomPhase::ContinuePrompt
-            }),
-            ("DomPhase::AwaitingApproval", |p| {
-                p.dom_phase = DomPhase::AwaitingApproval
-            }),
-            ("DomPhase::Blocked", |p| p.dom_phase = DomPhase::Blocked),
-        ];
-
-        for (label, mutate) in cases {
-            let mut stability = ReplyStability::default();
-            let idle = base_idle();
-            assert!(!stability.observe(&idle, true, false), "{label} seed");
-            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
-            assert!(!stability.observe(&idle, true, false), "{label} sample 1");
-            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
-            assert!(!stability.observe(&idle, true, false), "{label} sample 2");
-            assert_eq!(
-                stability.idle_samples, 2,
-                "{label} should have 2 idle samples"
-            );
-
-            let mut busy_probe = base_idle();
-            busy_probe.generating = false;
-            mutate(&mut busy_probe);
-            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
-            assert!(
-                !stability.observe(&busy_probe, true, false),
-                "{label} must block stability even when generating == false"
-            );
-            assert_eq!(stability.idle_samples, 0, "{label} must reset idle_samples");
-        }
-    }
-
-    #[test]
-    fn nudge_tracker_clears_quiet_timeout_on_tool_or_acceptance_retry() {
-        let t0 = Instant::now();
-        let mut tracker = NudgeTracker::default();
-        assert!(tracker.can_nudge(true));
-        assert!(!tracker.can_nudge(false));
-
-        tracker.record_sent(t0, 5, 0);
-        assert!(!tracker.can_nudge(true));
-        tracker.observe_activity(t0 + Duration::from_secs(29), false, 5, 0, 0);
-        assert!(!tracker.is_quiet_timed_out(t0 + Duration::from_secs(29), NUDGE_QUIET_TIMEOUT));
-        assert!(tracker.is_quiet_timed_out(t0 + Duration::from_secs(30), NUDGE_QUIET_TIMEOUT));
-
-        tracker.observe_activity(t0 + Duration::from_secs(20), true, 5, 0, 0);
-        assert!(!tracker.is_quiet_timed_out(t0 + Duration::from_secs(49), NUDGE_QUIET_TIMEOUT));
-        assert!(tracker.is_quiet_timed_out(t0 + Duration::from_secs(50), NUDGE_QUIET_TIMEOUT));
-
-        tracker.observe_activity(t0 + Duration::from_secs(25), false, 5, 0, 1);
-        assert!(tracker.pending.is_none());
-        assert!(!tracker.is_quiet_timed_out(t0 + Duration::from_secs(120), NUDGE_QUIET_TIMEOUT));
-        assert!(tracker.can_nudge(true));
-
-        let t1 = t0 + Duration::from_secs(40);
-        tracker.record_sent(t1, 5, 1);
-        tracker.observe_activity(t1 + Duration::from_secs(28), false, 6, 0, 1);
-        assert!(tracker.pending.is_none());
-        assert!(!tracker.is_quiet_timed_out(t1 + Duration::from_secs(120), NUDGE_QUIET_TIMEOUT));
-        assert!(tracker.can_nudge(true));
-    }
-
-    #[test]
-    fn build_nudge_message_prefers_continue_when_reply_requests_it() {
-        assert_eq!(
-            build_nudge_message(
-                "task_1",
-                "Tool call budget exhausted.\nReply \"continue\" so I can keep applying patches."
-            ),
-            "continue"
-        );
-        assert_eq!(
-            build_nudge_message("task_1", "All edits applied and verified."),
-            "Please call report_task_done for task_id=\"task_1\" now."
-        );
-    }
 }

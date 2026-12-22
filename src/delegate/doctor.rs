@@ -1,4 +1,6 @@
 mod checks;
+#[cfg(test)]
+mod tests;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -11,7 +13,7 @@ use crate::process::process_alive;
 
 use super::session::HealthResponse;
 use super::{CdpProbeResult, probe_cdp_status};
-use checks::{TunnelProbe, build_doctor_report};
+use checks::TunnelProbe;
 
 const DEFAULT_CLOUDFLARED_METRICS_PORT: u16 = 20241;
 const CLOUDFLARED_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
@@ -768,378 +770,74 @@ async fn probe_local_tunnel(gateway_ok: bool, port: u16) -> Option<TunnelProbe> 
     read_runtime_tunnel_file(&path).await
 }
 
-pub async fn run_doctor(opts: DoctorOptions) -> i32 {
-    let health_res = get_json::<HealthResponse>(opts.port, "/health", Duration::from_secs(2))
-        .await
-        .map_err(|e| e.to_string());
-    let gateway_ok = health_res
-        .as_ref()
-        .is_ok_and(|health| health.status == "ok");
-    let (tunnel_res, cdp_res) = tokio::join!(probe_local_tunnel(gateway_ok, opts.port), async {
-        if opts.skip_cdp {
-            None
-        } else {
-            Some(probe_cdp_status(opts.cdp_port, opts.selectors_path.as_deref()).await)
-        }
-    });
-    let report = build_doctor_report(&opts, health_res, tunnel_res, cdp_res);
+impl DoctorOptions {
+    pub async fn run(self) -> i32 {
+        let health_res = get_json::<HealthResponse>(self.port, "/health", Duration::from_secs(2))
+            .await
+            .map_err(|e| e.to_string());
+        let gateway_ok = health_res
+            .as_ref()
+            .is_ok_and(|health| health.status == "ok");
+        let (tunnel_res, cdp_res) =
+            tokio::join!(probe_local_tunnel(gateway_ok, self.port), async {
+                if self.skip_cdp {
+                    None
+                } else {
+                    Some(probe_cdp_status(self.cdp_port, self.selectors_path.as_deref()).await)
+                }
+            });
+        let report = self.build_report(health_res, tunnel_res, cdp_res);
+        report.print(self.format);
+        if report.ok { 0 } else { 1 }
+    }
+}
 
-    match opts.format {
-        DoctorFormat::Json => {
+impl DoctorReport {
+    fn print(&self, format: DoctorFormat) {
+        match format {
+            DoctorFormat::Json => {
+                println!("{}", serde_json::to_string_pretty(self).unwrap_or_default());
+            }
+            DoctorFormat::Text => self.print_text(),
+        }
+    }
+
+    fn print_text(&self) {
+        for check in &self.checks {
             println!(
-                "{}",
-                serde_json::to_string_pretty(&report).unwrap_or_default()
+                "[{}] {}: {}",
+                check.status.label(),
+                check.name,
+                check.detail
             );
+            if let Some(hint) = &check.hint {
+                println!("  Hint: {hint}");
+            }
         }
-        DoctorFormat::Text => print_text_report(&report),
-    }
-
-    if report.ok { 0 } else { 1 }
-}
-
-fn print_text_report(report: &DoctorReport) {
-    for check in &report.checks {
-        println!(
-            "[{}] {}: {}",
-            check.status.label(),
-            check.name,
-            check.detail
-        );
-        if let Some(hint) = &check.hint {
-            println!("  Hint: {hint}");
-        }
-    }
-    if report.ok {
-        let warnings = report
-            .checks
-            .iter()
-            .filter(|c| c.status == DoctorCheckStatus::Warn)
-            .count();
-        let ports = format!(
-            "port={}, cdp_port={}, skip_cdp={}",
-            report.port, report.cdp_port, report.skip_cdp
-        );
-        if warnings == 0 {
-            println!("Summary: all active checks passed ({ports}).");
+        if self.ok {
+            let warnings = self
+                .checks
+                .iter()
+                .filter(|c| c.status == DoctorCheckStatus::Warn)
+                .count();
+            let ports = format!(
+                "port={}, cdp_port={}, skip_cdp={}",
+                self.port, self.cdp_port, self.skip_cdp
+            );
+            if warnings == 0 {
+                println!("Summary: all active checks passed ({ports}).");
+            } else {
+                println!("Summary: all required checks passed ({ports}, warnings={warnings}).");
+            }
         } else {
-            println!("Summary: all required checks passed ({ports}, warnings={warnings}).");
-        }
-    } else {
-        let failures = report
-            .checks
-            .iter()
-            .filter(|c| c.status == DoctorCheckStatus::Fail)
-            .count();
-        println!(
-            "Summary: {failures} check(s) failed; resolve the Hint(s) above and re-run `geminix doctor`."
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
-    #[tokio::test]
-    async fn ngrok_probe_uses_loopback_and_keeps_only_the_https_origin() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(&mut stream);
-            let mut request = String::new();
-            reader.read_line(&mut request).await.unwrap();
-            assert_eq!(request, "GET /api/tunnels HTTP/1.1\r\n");
-            loop {
-                request.clear();
-                assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
-                if request == "\r\n" {
-                    break;
-                }
-            }
-            let body = r#"{"tunnels":[{"public_url":"http://insecure.example"},{"public_url":"https://account@invalid.example/"},{"public_url":"https://public.example:8443/some/path?tag=private#fragment"}]}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
+            let failures = self
+                .checks
+                .iter()
+                .filter(|c| c.status == DoctorCheckStatus::Fail)
+                .count();
+            println!(
+                "Summary: {failures} check(s) failed; resolve the Hint(s) above and re-run `geminix doctor`."
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
-        });
-        let tunnel = probe_ngrok(port).await.unwrap();
-        assert!(tunnel.active);
-        assert_eq!(tunnel.provider.as_deref(), Some("ngrok"));
-        assert_eq!(
-            tunnel.public_origin.as_deref(),
-            Some("https://public.example:8443")
-        );
-        assert_eq!(tunnel.source.as_deref(), Some("ngrok_api"));
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn runtime_tunnel_uses_live_metadata_and_rejects_invalid_state() {
-        assert!(!process_alive(0));
-        let dir = tempfile::tempdir().unwrap();
-        let paths = crate::paths::AppPaths::from_base(dir.path());
-        let state = paths.runtime_processes_file();
-        assert!(read_runtime_tunnel_file(&state).await.is_none());
-        std::fs::create_dir_all(&paths.runtime_dir).unwrap();
-        let id = std::process::id();
-        let metadata = serde_json::json!({
-            "Tunnel": { "Id": id, "Provider": "cloudflared", "Domain": "HTTPS://public.example/path?query" }
-        });
-        std::fs::write(&state, metadata.to_string()).unwrap();
-        let tunnel = read_runtime_tunnel_file(&state).await.unwrap();
-        assert!(tunnel.active);
-        assert_eq!(tunnel.provider.as_deref(), Some("cloudflared"));
-        assert_eq!(
-            tunnel.public_origin.as_deref(),
-            Some("https://public.example")
-        );
-        assert_eq!(tunnel.source.as_deref(), Some("runtime_state"));
-
-        assert_eq!(parse_loopback_metrics_port("[::1]:20241"), Some(20241));
-        assert_eq!(parse_loopback_metrics_port("::1:20241"), None);
-        assert!(url_targets_port("http://[::1]:3006/mcp", 3006));
-        assert!(!url_targets_port("http://[::]:3006/mcp", 3006));
-
-        for metadata in [
-            serde_json::json!({"Tunnel": null}),
-            serde_json::json!({"Tunnel": {"Id": 0, "Provider": "cloudflared"}}),
-            serde_json::json!({"Tunnel": {"Id": id, "Provider": " ", "Domain": ""}}),
-        ] {
-            std::fs::write(&state, metadata.to_string()).unwrap();
-            assert!(read_runtime_tunnel_file(&state).await.is_none());
         }
-    }
-
-    async fn spawn_mock_http(
-        responses: Vec<(&'static str, u16, &'static str)>,
-    ) -> (u16, tokio::task::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = tokio::spawn(async move {
-            for (expected_path, status, body) in responses {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut line = String::new();
-                reader.read_line(&mut line).await.unwrap();
-                assert_eq!(line, format!("GET {expected_path} HTTP/1.1\r\n"));
-                loop {
-                    line.clear();
-                    assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let reason = match status {
-                    200 => "OK",
-                    404 => "Not Found",
-                    503 => "Service Unavailable",
-                    _ => "Status",
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(resp.as_bytes()).await.unwrap();
-            }
-        });
-        (port, handle)
-    }
-
-    fn write_proc_cmdline(proc_root: &Path, pid: u32, args: &[&str]) {
-        let dir = proc_root.join(pid.to_string());
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut bytes = Vec::new();
-        for arg in args {
-            bytes.extend_from_slice(arg.as_bytes());
-            bytes.push(0);
-        }
-        std::fs::write(dir.join("cmdline"), bytes).unwrap();
-    }
-
-    #[tokio::test]
-    async fn cloudflared_quicktunnel_metrics_uses_proc_metrics_port_and_origin() {
-        let proc_dir = tempfile::tempdir().unwrap();
-        let (port, server) = spawn_mock_http(vec![(
-            "/quicktunnel",
-            200,
-            r#"{"hostname":"swift-fox.trycloudflare.com"}"#,
-        )])
-        .await;
-        write_proc_cmdline(
-            proc_dir.path(),
-            4242,
-            &[
-                "/usr/bin/cloudflared",
-                "tunnel",
-                "--metrics",
-                &format!("127.0.0.1:{port}"),
-                "--url",
-                "http://127.0.0.1:3006",
-            ],
-        );
-
-        let tunnel = probe_cloudflared_with(proc_dir.path(), None, None, 3006)
-            .await
-            .unwrap();
-        assert!(tunnel.active);
-        assert_eq!(tunnel.provider.as_deref(), Some("cloudflared"));
-        assert_eq!(
-            tunnel.public_origin.as_deref(),
-            Some("https://swift-fox.trycloudflare.com")
-        );
-        assert_eq!(tunnel.source.as_deref(), Some("cloudflared_metrics"));
-        server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn cloudflared_metrics_extracts_named_tunnel_origin_and_verifies_readiness() {
-        let proc_dir = tempfile::tempdir().unwrap();
-        let metrics_body = concat!(
-            "# HELP cloudflared_tunnel_ha_connections Number of HA connections\n",
-            "cloudflared_tunnel_ha_connections 4\n",
-            "cloudflared_tunnel_user_hostnames_counts{userHostname=\"https://mcp.example.com/path\"} 2\n",
-        );
-        let (port, server) = spawn_mock_http(vec![
-            ("/quicktunnel", 404, "not found"),
-            ("/metrics", 200, metrics_body),
-        ])
-        .await;
-
-        let tunnel = probe_cloudflared_with(proc_dir.path(), None, Some(port), 3006)
-            .await
-            .unwrap();
-        assert!(tunnel.active);
-        assert_eq!(tunnel.provider.as_deref(), Some("cloudflared"));
-        assert_eq!(
-            tunnel.public_origin.as_deref(),
-            Some("https://mcp.example.com")
-        );
-        assert_eq!(tunnel.source.as_deref(), Some("cloudflared_metrics"));
-        server.await.unwrap();
-
-        // When ha_connections is 0, GET /ready 200 still confirms readiness.
-        let zero_ha_body = concat!(
-            "cloudflared_tunnel_ha_connections 0\n",
-            "cloudflared_tunnel_user_hostnames_counts{userHostname=\"https://ready.example.com\"} 1\n",
-        );
-        let (ready_port, ready_server) = spawn_mock_http(vec![
-            ("/quicktunnel", 200, r#"{"hostname":""}"#),
-            ("/metrics", 200, zero_ha_body),
-            ("/ready", 200, r#"{"status":200}"#),
-        ])
-        .await;
-        let ready_tunnel = probe_cloudflared_with(proc_dir.path(), None, Some(ready_port), 3006)
-            .await
-            .unwrap();
-        assert_eq!(
-            ready_tunnel.public_origin.as_deref(),
-            Some("https://ready.example.com")
-        );
-        assert_eq!(ready_tunnel.source.as_deref(), Some("cloudflared_metrics"));
-        ready_server.await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn cloudflared_rejects_false_positive_metrics_port_and_non_loopback_metrics_flag() {
-        let proc_dir = tempfile::tempdir().unwrap();
-        let (port, server) = spawn_mock_http(vec![
-            ("/quicktunnel", 404, "not found"),
-            (
-                "/metrics",
-                200,
-                "process_cpu_seconds_total 12.3\nhttp_requests_total 99\n",
-            ),
-        ])
-        .await;
-        assert!(
-            probe_cloudflared_with(proc_dir.path(), None, Some(port), 3006)
-                .await
-                .is_none()
-        );
-        server.await.unwrap();
-
-        assert_eq!(parse_loopback_metrics_port("0.0.0.0:20241"), None);
-        assert_eq!(parse_loopback_metrics_port("192.168.1.5:20241"), None);
-        assert_eq!(parse_loopback_metrics_port("example.com:20241"), None);
-        assert_eq!(parse_loopback_metrics_port("localhost:20245"), Some(20245));
-        assert_eq!(parse_loopback_metrics_port("127.0.0.1:20241"), Some(20241));
-    }
-
-    #[tokio::test]
-    async fn cloudflared_procfs_fallback_reads_named_config_and_ignores_token() {
-        let proc_dir = tempfile::tempdir().unwrap();
-        let cfg_dir = tempfile::tempdir().unwrap();
-        let explicit_cfg = cfg_dir.path().join("custom.yml");
-        std::fs::write(
-            &explicit_cfg,
-            concat!(
-                "tunnel: demo\n",
-                "ingress:\n",
-                "  - hostname: other.example.com\n",
-                "    service: http://127.0.0.1:8080\n",
-                "  - hostname: mcp.example.com\n",
-                "    service: http://127.0.0.1:3006\n",
-                "  - service: http_status:404\n",
-            ),
-        )
-        .unwrap();
-
-        // Named tunnel with explicit --config and unreachable metrics falls back to procfs + YAML hostname.
-        write_proc_cmdline(
-            proc_dir.path(),
-            5001,
-            &[
-                "/usr/local/bin/cloudflared",
-                "tunnel",
-                "--config",
-                explicit_cfg.to_str().unwrap(),
-                "run",
-                "demo",
-            ],
-        );
-        let tunnel = probe_cloudflared_with(proc_dir.path(), None, None, 3006)
-            .await
-            .unwrap();
-        assert!(tunnel.active);
-        assert_eq!(tunnel.provider.as_deref(), Some("cloudflared"));
-        assert_eq!(
-            tunnel.public_origin.as_deref(),
-            Some("https://mcp.example.com")
-        );
-        assert_eq!(tunnel.source.as_deref(), Some("procfs"));
-
-        // Named tunnel with --token and no config falls back to procfs with public_origin=None.
-        let token_proc = tempfile::tempdir().unwrap();
-        write_proc_cmdline(
-            token_proc.path(),
-            5002,
-            &[
-                "cloudflared",
-                "tunnel",
-                "run",
-                "--token",
-                "super-secret-token-value",
-            ],
-        );
-        let token_tunnel = probe_cloudflared_with(token_proc.path(), None, None, 3006)
-            .await
-            .unwrap();
-        assert!(token_tunnel.active);
-        assert_eq!(token_tunnel.provider.as_deref(), Some("cloudflared"));
-        assert_eq!(token_tunnel.public_origin, None);
-        assert_eq!(token_tunnel.source.as_deref(), Some("procfs"));
-
-        // Non-running management subcommand like `cloudflared tunnel list` is ignored.
-        let mgmt_proc = tempfile::tempdir().unwrap();
-        write_proc_cmdline(mgmt_proc.path(), 5003, &["cloudflared", "tunnel", "list"]);
-        assert!(
-            probe_cloudflared_with(mgmt_proc.path(), Some(cfg_dir.path()), None, 3006)
-                .await
-                .is_none()
-        );
     }
 }

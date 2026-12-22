@@ -13,8 +13,9 @@ use crate::redact::Redactor;
 use crate::sandbox::{SandboxPath, strip_verbatim_prefix};
 use tokio::time::{Duration, Instant};
 
-#[path = "git_diff/symbol_summary.rs"]
 mod symbol_summary;
+#[cfg(test)]
+mod tests;
 pub(crate) use symbol_summary::summarize_task;
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -35,8 +36,8 @@ pub struct GitDiffArgs {
     pub max_bytes: Option<usize>,
 }
 
-pub(crate) fn git(root: &Path) -> Command {
-    let mut command = Command::new("git");
+pub fn git_std(root: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
     command
         .current_dir(strip_verbatim_prefix(root))
         .args(["--no-pager", "-c", "core.quotePath=false"])
@@ -60,14 +61,19 @@ pub(crate) fn git(root: &Path) -> Command {
     command
 }
 
+pub(crate) fn git(root: &Path) -> Command {
+    Command::from(git_std(root))
+}
+
 pub async fn diff(
     sandbox: &SandboxPath,
     args: GitDiffArgs,
     default_bytes: usize,
+    timeout_ms: u64,
     redactor: &Redactor,
     cancel: CancellationToken,
 ) -> io::Result<(String, usize)> {
-    let deadline = Instant::now() + Duration::from_millis(crate::guard::HARD_TIMEOUT_MS);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let max_bytes = args.max_bytes.unwrap_or(default_bytes);
     if !(1024..=16 * 1024 * 1024).contains(&max_bytes) {
         return Err(io::Error::other(
@@ -408,32 +414,4 @@ fn truncation_location(prefix: &str) -> (&str, Option<&str>) {
         }
     }
     (path, hunk)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn deleted_file_truncation_never_reports_the_previous_files_location() {
-        let prefix = "diff --git a/old b/old\n--- a/old\n+++ b/old\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/deleted b/deleted\n--- a/deleted\n+++ /dev/null\n@@ -1,100 +0,0 @@\n-line\n";
-        assert_eq!(
-            truncation_location(prefix),
-            ("deleted", Some("@@ -1,100 +0,0 @@"))
-        );
-        let prefix = "diff --git a/old b/old\n@@ -1 +1 @@\ndiff --git a/next b/next\n";
-        assert_eq!(truncation_location(prefix), ("a/next b/next", None));
-    }
-
-    #[test]
-    fn quoted_and_space_containing_paths_remain_identifiable() {
-        assert_eq!(
-            truncation_location("--- a/中文 name.ts\n+++ b/中文 name.ts\n"),
-            ("中文 name.ts", None)
-        );
-        assert_eq!(
-            truncation_location("--- \"a/tab\\tname.ts\"\n+++ \"b/tab\\tname.ts\"\n"),
-            ("tab\\tname.ts", None)
-        );
-    }
 }

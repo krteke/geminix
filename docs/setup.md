@@ -38,7 +38,7 @@ cd geminix
 cargo build --release --locked
 ```
 
-Produces `target/release/geminix` (Linux/macOS).
+Produces `target/release/geminix` (Linux).
 
 ### 3. Examples: Which File Is for What
 

@@ -251,7 +251,11 @@ impl AgentTools {
             .text
     }
 
-    fn resolve_walk_entry(&self, path: &Path, output: &mut String) -> Option<ReadablePath> {
+    pub(super) fn resolve_walk_entry(
+        &self,
+        path: &Path,
+        output: &mut String,
+    ) -> Option<ReadablePath> {
         match self.sandbox.resolve_existing_readable(path) {
             Ok(path) => Some(path),
             Err(error) => {
@@ -564,10 +568,15 @@ impl AgentTools {
     ) -> ToolText {
         let _operation = self.mutation.lock().await;
         let max_bytes = args.max_bytes.unwrap_or(self.response_bytes);
+        let timeout_ms = self
+            .executor
+            .max_timeout_ms()
+            .max(crate::guard::HARD_TIMEOUT_MS);
         match crate::git_diff::diff(
             &self.sandbox,
             args,
             self.response_bytes,
+            timeout_ms,
             &self.redactor,
             cancel,
         )
@@ -794,100 +803,4 @@ fn parse_image_header(bytes: &[u8]) -> Result<(&'static str, u32, u32), &'static
     Err(
         "only PNG, JPEG, WebP, and GIF images are supported (SVG/HTML/HEIC/BMP/text/unknown binaries are rejected)",
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    #[test]
-    fn walk_entry_removed_after_listing_warns_and_leaves_other_entries_readable() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("root");
-        fs::create_dir(&root).unwrap();
-        let allowlist = temp.path().join("allowlist.toml");
-        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
-        let tools = AgentTools::new(&root, &allowlist).unwrap();
-        let removed = root.join("a_removed.rs");
-        fs::write(&removed, "fn removed() {}\n").unwrap();
-        fs::write(root.join("z_valid.rs"), "fn valid() {}\n").unwrap();
-        let entries = walk(tools.root(), tools.sandbox())
-            .build()
-            .skip(1)
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(entries.len(), 2);
-        fs::remove_file(&removed).unwrap();
-
-        let mut output = String::new();
-        let readable = entries
-            .iter()
-            .filter_map(|entry| tools.resolve_walk_entry(entry.path(), &mut output))
-            .collect::<Vec<_>>();
-        assert_eq!(readable.len(), 1);
-        assert_eq!(readable[0].display_path, "z_valid.rs");
-        assert!(
-            output.starts_with("[walk warning] a_removed.rs: "),
-            "{output}"
-        );
-    }
-
-    #[test]
-    fn walk_allows_in_root_symlinks_and_colons_while_blocking_escapes_and_loops() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("root");
-        let outside = temp.path().join("outside");
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(&outside).unwrap();
-        let allowlist = temp.path().join("allowlist.toml");
-        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
-
-        fs::create_dir(root.join("real_dir")).unwrap();
-        fs::write(root.join("real_dir/inside.rs"), "fn inside() {}\n").unwrap();
-        fs::write(root.join("2026:12:22.log"), "colon filename ok\n").unwrap();
-        fs::write(outside.join("secret.txt"), "outside\n").unwrap();
-
-        std::os::unix::fs::symlink(root.join("real_dir"), root.join("link_dir")).unwrap();
-        std::os::unix::fs::symlink(root.join("real_dir/inside.rs"), root.join("link_file.rs"))
-            .unwrap();
-        std::os::unix::fs::symlink(&outside, root.join("escape_dir")).unwrap();
-        std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("escape_file")).unwrap();
-        std::os::unix::fs::symlink(root.join("missing_target"), root.join("dangling")).unwrap();
-        std::os::unix::fs::symlink(&root, root.join("real_dir/self_loop")).unwrap();
-
-        let tools = AgentTools::new(&root, &allowlist).unwrap();
-        let rel_paths: Vec<String> = walk(tools.root(), tools.sandbox())
-            .build()
-            .filter_map(Result::ok)
-            .filter(|e| e.depth() > 0)
-            .map(|e| {
-                e.path()
-                    .strip_prefix(tools.root())
-                    .unwrap()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .collect();
-
-        assert!(
-            rel_paths.contains(&"2026:12:22.log".to_owned()),
-            "{rel_paths:?}"
-        );
-        assert!(
-            rel_paths.contains(&"link_file.rs".to_owned()),
-            "{rel_paths:?}"
-        );
-        assert!(
-            rel_paths.contains(&"link_dir/inside.rs".to_owned()),
-            "{rel_paths:?}"
-        );
-        assert!(
-            !rel_paths
-                .iter()
-                .any(|p| p.contains("escape") || p.contains("dangling") || p.contains("self_loop")),
-            "escaped/dangling/loop symlinks should be filtered out: {rel_paths:?}"
-        );
-        assert!(tools.resolve_read_path("2026:12:22.log").is_ok());
-    }
 }

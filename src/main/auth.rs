@@ -121,17 +121,21 @@ async fn authenticate_mcp_with_limit(
     request: Request,
     next: Next,
 ) -> Result<Response, StatusCode> {
+    let started = std::time::Instant::now();
+    let method = request.method().clone();
     let candidate = request.uri().path().strip_prefix("/mcp/").unwrap_or("");
     if !key.matches(candidate) {
+        tracing::warn!(%method, "rejected MCP request with invalid secret key");
         return Err(StatusCode::NOT_FOUND);
     }
     if let Some(version) = request.headers().get("mcp-protocol-version")
         && !matches!(version.to_str(), Ok("2025-11-25" | "2025-03-26"))
     {
+        tracing::warn!(%method, "rejected MCP request with unsupported protocol version");
         return Err(StatusCode::BAD_REQUEST);
     }
-    if matches!(
-        *request.method(),
+    let response = if matches!(
+        method,
         axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::PATCH
     ) {
         if let Some(content_length) = request
@@ -141,16 +145,28 @@ async fn authenticate_mcp_with_limit(
             .and_then(|value| value.trim().parse::<usize>().ok())
             && content_length > max_body_bytes
         {
+            tracing::warn!(%method, content_length, max_body_bytes, "rejected oversized MCP request");
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
         let (parts, body) = request.into_parts();
         let bytes = axum::body::to_bytes(body, max_body_bytes)
             .await
-            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+            .map_err(|_| {
+                tracing::warn!(%method, max_body_bytes, "rejected oversized streamed MCP body");
+                StatusCode::PAYLOAD_TOO_LARGE
+            })?;
         let request = Request::from_parts(parts, axum::body::Body::from(bytes));
-        return Ok(next.run(request).await);
-    }
-    Ok(next.run(request).await)
+        next.run(request).await
+    } else {
+        next.run(request).await
+    };
+    tracing::debug!(
+        %method,
+        status = response.status().as_u16(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "handled MCP HTTP request"
+    );
+    Ok(response)
 }
 
 pub(super) async fn authenticate_mcp(
@@ -189,12 +205,24 @@ pub(super) fn local_headers(headers: &HeaderMap) -> bool {
 }
 
 pub(super) async fn local_only(request: Request, next: Next) -> Result<Response, StatusCode> {
+    let started = std::time::Instant::now();
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
     let peer_is_local = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
         .is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback());
     if !peer_is_local || !local_headers(request.headers()) {
+        tracing::warn!(%method, %path, peer_is_local, "blocked non-local request to local endpoint");
         return Err(StatusCode::FORBIDDEN);
     }
-    Ok(next.run(request).await)
+    let response = next.run(request).await;
+    tracing::debug!(
+        %method,
+        %path,
+        status = response.status().as_u16(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "handled local HTTP request"
+    );
+    Ok(response)
 }

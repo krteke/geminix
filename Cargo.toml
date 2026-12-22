@@ -52,6 +52,8 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 ] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 toml = "1.2.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [profile.dev]
 debug = "line-tables-only"

@@ -677,7 +677,13 @@ impl ServerHandler for McpControlServer {
         request: CallToolRequestParams,
         _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        let started = std::time::Instant::now();
         let name = request.name.clone();
+        tracing::debug!(
+            tool = %name,
+            port = self.default_port,
+            "dispatching mcp-control tool"
+        );
         let value = match name.as_ref() {
             "delegate_start" => self.handle_start(parse_args(request)?).await,
             "delegate_wait" => self.handle_wait(parse_args(request)?).await,
@@ -685,56 +691,35 @@ impl ServerHandler for McpControlServer {
             "delegate_nudge" => self.handle_nudge(parse_args(request)?).await,
             "delegate_cancel" => self.handle_cancel(parse_args(request)?).await,
             other => {
+                tracing::warn!(tool = %other, "unknown mcp-control tool requested");
                 return Err(McpError::invalid_params(
                     format!("unknown control-plane tool: {other}"),
                     None,
                 ));
             }
         };
+        tracing::info!(
+            tool = %name,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "mcp-control tool completed"
+        );
         Ok(json_tool_result(value))
     }
 }
 
 pub(super) async fn run_mcp_control(port: u16) -> i32 {
+    tracing::info!(port, "starting geminix mcp-control stdio MCP server");
     let server = McpControlServer::new(port);
     let running = match server.serve(rmcp::transport::io::stdio()).await {
         Ok(service) => service,
         Err(err) => {
-            eprintln!("geminix mcp-control: failed to start stdio MCP server: {err}");
+            tracing::error!(port, error = %err, "geminix mcp-control failed to start stdio MCP server");
             return 1;
         }
     };
     if let Err(err) = running.waiting().await {
-        eprintln!("geminix mcp-control: server error: {err}");
+        tracing::error!(port, error = %err, "geminix mcp-control server error");
         return 1;
     }
     0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn control_plane_exposes_only_five_safe_tools_and_never_approve_or_data_tools() {
-        let names: Vec<String> = control_tool_definitions()
-            .into_iter()
-            .map(|t| t.name.into_owned())
-            .collect();
-        assert_eq!(
-            names,
-            vec![
-                "delegate_start",
-                "delegate_wait",
-                "delegate_status",
-                "delegate_nudge",
-                "delegate_cancel",
-            ]
-        );
-        assert!(
-            !names
-                .iter()
-                .any(|n| n.contains("approve") || n.contains("patch"))
-        );
-    }
 }

@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::exec::AllowlistExecutor;
 pub use crate::git_diff::GitDiffArgs;
-use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS};
+use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS, MAX_GUARD_TIMEOUT_MS};
 use crate::paths::AppPaths;
 use crate::redact::Redactor;
 use crate::sandbox::{ReadRoot, ReadRootSpec, SandboxPath};
@@ -39,7 +39,7 @@ const EXCLUDED: &[&str] = &[".git", "target", "node_modules"];
 type ToolError = Box<dyn std::error::Error + Send + Sync>;
 type ToolResult<T> = Result<T, ToolError>;
 
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for local Rust/TypeScript workspace(s). Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). When multiple workspaces are registered, pass optional workspace=\"<name>\" on any workspace tool (omitted targets the default workspace). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist (with optional workspace-relative subpath). shell_exec is unrestricted OS shell access (bash/sh), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for local workspace(s). Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). When multiple workspaces are registered, pass optional workspace=\"<name>\" on any workspace tool (omitted targets the default workspace). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with optional verify='<preset>' using a read-only preset configured in allowlist.toml; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist (with optional workspace-relative subpath). shell_exec is unrestricted OS shell access (bash/sh), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
 pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task to read the active delegated task and follow its completion instructions.";
 
@@ -50,121 +50,22 @@ pub struct ToolOptions {
     pub allow_read_image: bool,
 }
 
-pub fn tool_definitions(allow_shell_exec: bool) -> Vec<Tool> {
-    tool_definitions_with_options(ToolOptions {
-        allow_shell_exec,
-        enable_delegate: false,
-        allow_read_image: false,
-    })
-}
-
-pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
-    fn definition<A: JsonSchema>(
-        name: &'static str,
-        description: &'static str,
-        read_only: bool,
-    ) -> Tool {
-        let mut schema = schemars::schema_for!(A)
-            .to_value()
-            .as_object()
-            .expect("argument schema is an object")
-            .clone();
-        if let Some(props) = schema
-            .get_mut("properties")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            props.insert(
-                "workspace".to_owned(),
-                serde_json::json!({
-                    "description": "Optional registered workspace alias to target (defaults to the primary workspace).",
-                    "type": ["string", "null"]
-                }),
-            );
+impl ToolOptions {
+    pub fn with_shell_exec(allow_shell_exec: bool) -> Self {
+        Self {
+            allow_shell_exec,
+            enable_delegate: false,
+            allow_read_image: false,
         }
-        Tool::new(name, description, schema).with_annotations(
-            ToolAnnotations::new()
-                .read_only(read_only)
-                .destructive(!read_only),
-        )
     }
-    static DEFINITIONS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
-        vec![
-            definition::<WorkspaceSnapshotArgs>(
-                "workspace_snapshot",
-                "Read a bounded workspace tree, scoped git status/diff and recent workspace ledger.",
-                true,
-            ),
-            definition::<CodeOutlineArgs>(
-                "code_outline",
-                "Read Rust (.rs) and TypeScript/TSX top-level types, functions, exported function components and class methods with 1-based source lines; no bodies. Skips .d.ts, dist and node_modules.",
-                true,
-            ),
-            definition::<CodeSearchArgs>(
-                "code_search",
-                "Search workspace text by regex, optional glob/subpath and bounded context; default response cap 96 KiB, configurable via max_response_bytes.",
-                true,
-            ),
-            definition::<BatchReadArgs>(
-                "batch_read",
-                "Read up to 8 targeted file fragments with 1-based inclusive line ranges. Default 96 KiB (configurable); truncation preserves complete lines and ends with BATCH_READ_TRUNCATION JSON listing every unread path, last_output_line and remaining_start_line/remaining_end_line for exact continuation.",
-                true,
-            ),
-            definition::<GitDiffArgs>(
-                "git_diff",
-                "Read a unified Git diff filtered by literal workspace-relative paths. staged defaults false; optional base_ref commit, context_lines default 3, max_bytes defaults to configured 96 KiB. Includes truncation file/hunk location and an untracked-file notice; no external diff/textconv.",
-                true,
-            ),
-            definition::<SafePatchArgs>(
-                "safe_patch",
-                "Apply exact-match edits to existing files or create new files with create=true (requires empty old_str, omitted expect, and non-existent target), with a recovery snapshot and unified diff; use verify='cargo_check' after Rust edits. A failed verification keeps edits for rollback_last.",
-                false,
-            ),
-            definition::<ScopedExecArgs>(
-                "scoped_exec",
-                "Run a configured allowlist preset without a shell; accepts only permitted arguments, optional workspace-relative subpath, and bounded execution/output.",
-                false,
-            ),
-            definition::<ShellExecArgs>(
-                "shell_exec",
-                "Execute an unrestricted shell command (NOT an OS sandbox, no rollback). command required; optional workspace-relative subpath; shell sh (default); timeout_ms default 60000, maximum 300000. Linux/Unix UTF-8; entire process group terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes; command/result recorded in workspace ledger.",
-                false,
-            ),
-            definition::<RollbackLastArgs>(
-                "rollback_last",
-                "Restore the most recent recovery snapshot or a specified snapshot_id, restoring modified files' contents and permissions and removing files created by that patch. The previous compiler check becomes stale.",
-                false,
-            ),
-        ]
-    });
-    let mut tools = DEFINITIONS.clone();
-    if !options.allow_shell_exec {
-        // Safe-by-default: omit shell_exec entirely unless explicitly enabled.
-        tools.retain(|tool| tool.name != "shell_exec");
-    }
-    if options.enable_delegate {
-        static DELEGATE_DEFINITIONS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
-            let get_schema = schemars::schema_for!(GetPendingTaskArgs).to_value();
-            let get_tool = Tool::new(
-                "get_pending_task",
-                "Read the currently pending delegated task specification, constraints, acceptance criteria and context files. Pure read-only.",
-                get_schema.as_object().expect("argument schema is an object").clone(),
-            )
-            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false));
 
-            let report_schema = schemars::schema_for!(ReportTaskDoneArgs).to_value();
-            let report_tool = Tool::new(
-                "report_task_done",
-                "Report completion, failure, or clarifying questions for build, test, or untemplated delegated tasks.",
-                report_schema.as_object().expect("argument schema is an object").clone(),
-            )
-            .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true));
-            vec![get_tool, report_tool]
-        });
-        tools.extend(DELEGATE_DEFINITIONS.iter().cloned());
-    }
-    if options.allow_read_image {
-        static READ_IMAGE_DEFINITION: LazyLock<Tool> = LazyLock::new(|| {
-            let mut schema = schemars::schema_for!(ReadImageArgs)
+    pub fn definitions(self) -> Vec<Tool> {
+        fn definition<A: JsonSchema>(
+            name: &'static str,
+            description: &'static str,
+            read_only: bool,
+        ) -> Tool {
+            let mut schema = schemars::schema_for!(A)
                 .to_value()
                 .as_object()
                 .expect("argument schema is an object")
@@ -174,14 +75,114 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                 .and_then(serde_json::Value::as_object_mut)
             {
                 props.insert(
+                "workspace".to_owned(),
+                serde_json::json!({
+                    "description": "Optional registered workspace alias to target (defaults to the primary workspace).",
+                    "type": ["string", "null"]
+                }),
+            );
+            }
+            Tool::new(name, description, schema).with_annotations(
+                ToolAnnotations::new()
+                    .read_only(read_only)
+                    .destructive(!read_only),
+            )
+        }
+        static DEFINITIONS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+            vec![
+                definition::<WorkspaceSnapshotArgs>(
+                    "workspace_snapshot",
+                    "Read a bounded workspace tree, scoped git status/diff and recent workspace ledger.",
+                    true,
+                ),
+                definition::<CodeOutlineArgs>(
+                    "code_outline",
+                    "Read Rust (.rs) and TypeScript/TSX top-level types, functions, exported function components and class methods with 1-based source lines; no bodies. Skips .d.ts, dist and node_modules.",
+                    true,
+                ),
+                definition::<CodeSearchArgs>(
+                    "code_search",
+                    "Search workspace text by regex, optional glob/subpath and bounded context; default response cap 96 KiB, configurable via max_response_bytes.",
+                    true,
+                ),
+                definition::<BatchReadArgs>(
+                    "batch_read",
+                    "Read up to 8 targeted file fragments with 1-based inclusive line ranges. Default 96 KiB (configurable); truncation preserves complete lines and ends with BATCH_READ_TRUNCATION JSON listing every unread path, last_output_line and remaining_start_line/remaining_end_line for exact continuation.",
+                    true,
+                ),
+                definition::<GitDiffArgs>(
+                    "git_diff",
+                    "Read a unified Git diff filtered by literal workspace-relative paths. staged defaults false; optional base_ref commit, context_lines default 3, max_bytes defaults to configured 96 KiB. Includes truncation file/hunk location and an untracked-file notice; no external diff/textconv.",
+                    true,
+                ),
+                definition::<SafePatchArgs>(
+                    "safe_patch",
+                    "Apply exact-match edits to existing files or create new files with create=true (requires empty old_str, omitted expect, and non-existent target), with a recovery snapshot and unified diff; optionally set verify='<preset>' to run a read-only verification preset from allowlist.toml. A failed verification keeps edits for rollback_last.",
+                    false,
+                ),
+                definition::<ScopedExecArgs>(
+                    "scoped_exec",
+                    "Run a configured allowlist preset without a shell; accepts only permitted arguments, optional workspace-relative subpath, and bounded execution/output.",
+                    false,
+                ),
+                definition::<ShellExecArgs>(
+                    "shell_exec",
+                    "Execute an unrestricted shell command (NOT an OS sandbox, no rollback). command required; optional workspace-relative subpath; shell sh (default); timeout_ms default 60000, maximum 300000. Linux/Unix UTF-8; entire process group terminated on timeout/cancel. Returns JSON exit_code/stdout/stderr/duration_ms/timed_out/cancelled. Each stream keeps 8 KiB head + 56 KiB tail and marks omitted bytes; command/result recorded in workspace ledger.",
+                    false,
+                ),
+                definition::<RollbackLastArgs>(
+                    "rollback_last",
+                    "Restore the most recent recovery snapshot or a specified snapshot_id, restoring modified files' contents and permissions and removing files created by that patch. The previous compiler check becomes stale.",
+                    false,
+                ),
+            ]
+        });
+        let mut tools = DEFINITIONS.clone();
+        if !self.allow_shell_exec {
+            // Safe-by-default: omit shell_exec entirely unless explicitly enabled.
+            tools.retain(|tool| tool.name != "shell_exec");
+        }
+        if self.enable_delegate {
+            static DELEGATE_DEFINITIONS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
+                let get_schema = schemars::schema_for!(GetPendingTaskArgs).to_value();
+                let get_tool = Tool::new(
+                "get_pending_task",
+                "Read the currently pending delegated task specification, constraints, acceptance criteria and context files. Pure read-only.",
+                get_schema.as_object().expect("argument schema is an object").clone(),
+            )
+            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false));
+
+                let report_schema = schemars::schema_for!(ReportTaskDoneArgs).to_value();
+                let report_tool = Tool::new(
+                "report_task_done",
+                "Report completion, failure, or clarifying questions for build, test, or untemplated delegated tasks.",
+                report_schema.as_object().expect("argument schema is an object").clone(),
+            )
+            .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true));
+                vec![get_tool, report_tool]
+            });
+            tools.extend(DELEGATE_DEFINITIONS.iter().cloned());
+        }
+        if self.allow_read_image {
+            static READ_IMAGE_DEFINITION: LazyLock<Tool> = LazyLock::new(|| {
+                let mut schema = schemars::schema_for!(ReadImageArgs)
+                    .to_value()
+                    .as_object()
+                    .expect("argument schema is an object")
+                    .clone();
+                if let Some(props) = schema
+                    .get_mut("properties")
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    props.insert(
                     "workspace".to_owned(),
                     serde_json::json!({
                         "description": "Optional registered workspace alias to target (defaults to the primary workspace).",
                         "type": ["string", "null"]
                     }),
                 );
-            }
-            Tool::new(
+                }
+                Tool::new(
                 "read_image",
                 "Read a local PNG, JPEG, WebP, or GIF image file (inside workspace root or configured @alias extra_read_roots) and return metadata plus image content. Bypasses max_response_bytes; capped by max_bytes (default 2 MiB, max 8 MiB).",
                 schema,
@@ -193,10 +194,11 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
                     .idempotent(true)
                     .open_world(false),
             )
-        });
-        tools.push(READ_IMAGE_DEFINITION.clone());
+            });
+            tools.push(READ_IMAGE_DEFINITION.clone());
+        }
+        tools
     }
-    tools
 }
 
 /// Every stateless HTTP request shares the same workspace registry, per-workspace mutation locks, and execution guard.
@@ -381,7 +383,9 @@ impl McpServer {
                 None,
             ));
         }
-        if !tool_definitions_with_options(self.tool_options())
+        if !self
+            .tool_options()
+            .definitions()
             .iter()
             .any(|tool| tool.name == request.name)
         {
@@ -456,6 +460,10 @@ impl McpServer {
             .task_bus()
             .map(|bus| HeartbeatGuard::start(bus, request.name.to_string(), heartbeat_task_id));
         // JSON-RPC request IDs can be reused by different stateless clients.
+        let started = std::time::Instant::now();
+        let tool_name = request.name.to_string();
+        let log_workspace = workspace_name.clone();
+        tracing::debug!(tool = %tool_name, workspace = %log_workspace, "dispatching MCP tool");
         let id = format!("tool-{}", self.next_call.fetch_add(1, Ordering::Relaxed));
         let cancel = client_cancel.child_token();
         let _active = ActiveCall {
@@ -493,6 +501,13 @@ impl McpServer {
             } else {
                 HARD_TIMEOUT_MS
             }
+        } else if matches!(
+            request.name.as_ref(),
+            "scoped_exec" | "safe_patch" | "git_diff"
+        ) {
+            core.max_exec_timeout_ms()
+                .saturating_add(2_000)
+                .clamp(HARD_TIMEOUT_MS, MAX_GUARD_TIMEOUT_MS)
         } else {
             HARD_TIMEOUT_MS
         };
@@ -522,13 +537,38 @@ impl McpServer {
         }).await;
         let tool_output = match output {
             Ok(res) => res?,
-            Err(error) => ToolOutput::failure(
-                &format!("{error}; inspect workspace_snapshot before retrying a mutation"),
-                uses_json,
-            ),
+            Err(error) => {
+                tracing::warn!(
+                    tool = %tool_name,
+                    workspace = %log_workspace,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    error = %error,
+                    "MCP tool guard interrupted call"
+                );
+                ToolOutput::failure(
+                    &format!("{error}; inspect workspace_snapshot before retrying a mutation"),
+                    uses_json,
+                )
+            }
         };
         if let Some(hb) = heartbeat {
             hb.finish(!tool_output.is_error);
+        }
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if tool_output.is_error {
+            tracing::warn!(
+                tool = %tool_name,
+                workspace = %log_workspace,
+                elapsed_ms,
+                "MCP tool returned error"
+            );
+        } else {
+            tracing::info!(
+                tool = %tool_name,
+                workspace = %log_workspace,
+                elapsed_ms,
+                "MCP tool completed"
+            );
         }
         let result = if tool_output.is_error {
             CallToolResult::error(tool_output.content)
@@ -823,12 +863,13 @@ impl ServerHandler for McpServer {
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         Ok(ListToolsResult::with_all_items(
-            tool_definitions_with_options(self.tool_options()),
+            self.tool_options().definitions(),
         ))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tool_definitions_with_options(self.tool_options())
+        self.tool_options()
+            .definitions()
             .into_iter()
             .find(|tool| tool.name == name)
     }
@@ -969,6 +1010,10 @@ impl AgentTools {
         })
     }
 
+    pub fn max_exec_timeout_ms(&self) -> u64 {
+        self.executor.max_timeout_ms()
+    }
+
     pub fn is_unrestricted(&self) -> bool {
         self.sandbox.is_unrestricted()
     }
@@ -984,11 +1029,6 @@ impl AgentTools {
     pub fn retire(&self) {
         self.retired
             .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    #[cfg(test)]
-    fn check_mutation(&self) -> ToolResult<()> {
-        self.check_mutation_for_binding(&TaskBinding::default())
     }
 
     pub(super) fn check_mutation_for_binding(&self, binding: &TaskBinding) -> ToolResult<()> {

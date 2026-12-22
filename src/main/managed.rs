@@ -397,7 +397,7 @@ impl WorkspaceManager {
             .map_err(internal)?;
         }
         let full_path = runtime.full_report_path(&lease.task_id).map_err(internal)?;
-        geminix::delegate::update_managed_full_report(&full_path, &report).map_err(internal)?;
+        report.update_managed_full(&full_path).map_err(internal)?;
         report.report_path = Some(strip_verbatim_prefix(&full_path).display().to_string());
         runtime.set_completed_report(&report).map_err(internal)?;
         self.release(lease, runtime).await?;

@@ -19,7 +19,7 @@ google-chrome --remote-debugging-port=9222 --user-data-dir="${XDG_CACHE_HOME:-$H
 ### 1.2 开启 `--enable-delegate` 启动网关
 
 ```bash
-geminix --root /path/to/your/project --allowlist ./allowlist.toml --key-file ./secret.key --enable-delegate
+geminix --root /path/to/your/project --enable-delegate
 ```
 
 默认不加 `--enable-delegate` 时仍保持 **8 工具（安全模式）/ 9 工具（`--enable-shell-exec`）**；开启后增加 `get_pending_task`（纯只读）与 `report_task_done`（变为 10 / 11 工具）。也可在 `allowlist.toml` 中设置 `enable_delegate = true`。
@@ -170,8 +170,8 @@ geminix delegate --task-file .geminix/task.md --mention geminix --ui-mode task -
 
 ### 2.3 本机热切工作区与显式 `--unrestricted-fs` 自由模式
 
-- **本机热切工作区（默认安全模式可用）**：通过 `POST /local/workspace`、`geminix workspace set <PATH>` 或 `geminix delegate --workspace <DIR>`（以及派单脚本 `--auto-switch-workspace`），可在**无活跃任务且无飞行中写入**时原子切换网关 `--root`（忙碌返回 `409 Conflict`，安全模式下目标目录包含 `allowlist.toml` / `secret.key` 返回 `400`；接口受 `local_only` 中间件保护，经公网隧道访问一律 `403`）。
-- **显式 `--unrestricted-fs` 自由模式（Safe-by-Default）**：默认关闭；仅当启动时显式传入 `--unrestricted-fs` 或在 `allowlist.toml` 中设置 `allow_unrestricted_fs = true` 时启用。开启后允许工具使用绝对路径与 `..` 跨目录/跨盘读写，并支持省略 `--root`（默认当前目录）；但 **XDG 控制与状态目录（`config_dir` / `data_dir` / `state_dir` / `runtime_dir`、`allowlist.toml`、`secret.key`）、`.git` 与 `:` 仍强制受保护并拒绝访问**。
+- **本机热切与多工作区（默认安全模式可用）**：通过 `POST /local/workspace`、`POST /local/workspaces`、`geminix workspace set/add/list/default` 或 `geminix delegate --target-dir <DIR> --auto-switch-workspace`，可在**无活跃任务且无飞行中写入**时原子切换默认工作区或注册多个工作区（忙碌返回 `409 Conflict`，安全模式下目标目录包含 `allowlist.toml` / `secret.key` 返回 `400`；接口受 `local_only` 中间件保护，经公网隧道访问一律 `403`）。
+- **显式 `--unrestricted-fs` 自由模式（Safe-by-Default）**：默认关闭；仅当启动时显式传入 `--unrestricted-fs` 或在 `allowlist.toml` 中设置 `allow_unrestricted_fs = true` 时启用。开启后允许工具使用绝对路径与 `..` 跨目录读写，并支持省略 `--root`（默认当前目录）；但 **XDG 控制与状态目录（`config_dir` / `data_dir` / `state_dir` / `runtime_dir`、`allowlist.toml`、`secret.key`）与 `.git` 仍强制受保护并拒绝访问**。
 
 ### 2.4 核心特性速览
 
@@ -196,7 +196,7 @@ geminix delegate --prompt "分析这张 UI 截图与需求文档" --template rec
 geminix delegate --prompt "检查临时日志" --attach /tmp/debug.log --attach-any --format json
 ```
 
-- **安全边界（Fail-Closed）**：默认仅允许位于 `workspace_root ∪ extra_read_roots` 内、`<= 20 MiB` 的普通文件，禁止 `..` 穿越与符号链接逃逸，默认拦截 `.env*`、`id_rsa*`、`id_ed25519*`、`id_ecdsa*`、`id_dsa*`、`*.pem`、`*.p12`、`*.key`；受保护网关控制文件（`allowlist.toml`、`secret.key`、`current-mcp-url.txt`、`.runtime`）即使传入 `--attach-any` 亦永久禁止。校验失败在触碰 Chrome 前即返回退出码 `1`。
+- **安全边界（Fail-Closed）**：默认仅允许位于 `workspace_root ∪ extra_read_roots` 内、`<= 20 MiB` 的普通文件，禁止 `..` 穿越与符号链接逃逸，默认拦截 `.env*`、`id_rsa*`、`id_ed25519*`、`id_ecdsa*`、`id_dsa*`、`*.pem`、`*.p12`、`*.key`；受保护网关控制与状态路径（`allowlist.toml`、`secret.key` 与 XDG `config_dir`/`data_dir`/`state_dir`/`runtime_dir`）即使传入 `--attach-any` 亦永久禁止。校验失败在触碰 Chrome 前即返回退出码 `1`。
 - **上传与就绪保障**：优先通过 CDP `Page.setInterceptFileChooserDialog` + 受信任点击触发 `Page.fileChooserOpened`（并回退 `DOM.querySelector`），上传后等待预览芯片渲染且加载动画消失再发 Prompt；超时或被网页拒绝返回退出码 `12`，绝不静默丢附件继续发消息。
 - **可选环境变量**：`GEMINIX_ATTACH_TIMEOUT_SEC`（附件预览等待超时，默认 `30`，范围 `1..=120`）；`GEMINIX_READY_TIMEOUT_SEC`（新标签页冷启动输入框就绪超时，默认 `60`，范围 `1..=300`）。
 

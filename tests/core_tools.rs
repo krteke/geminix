@@ -86,12 +86,13 @@ fn allowlist_path(temp: &Workspace) -> PathBuf {
 fn tool_manifest_is_safe_by_default_eight_tools() {
     let (_temp, tools) = workspace();
     assert!(!tools.allow_shell_exec());
-    let definitions = tool_definitions(false);
+    let definitions = ToolOptions::with_shell_exec(false).definitions();
     assert_eq!(definitions.len(), 8);
     assert!(definitions.iter().all(|tool| tool.name != "shell_exec"));
-    assert_eq!(tool_definitions(true).len(), 9);
+    let full_definitions = ToolOptions::with_shell_exec(true).definitions();
+    assert_eq!(full_definitions.len(), 9);
     assert!(
-        tool_definitions(true)
+        full_definitions
             .iter()
             .any(|tool| tool.name == "shell_exec")
     );
@@ -132,7 +133,12 @@ async fn shell_exec_opted_in_via_allowlist_config() {
     )
     .unwrap();
     assert!(tools.allow_shell_exec());
-    assert_eq!(tool_definitions(tools.allow_shell_exec()).len(), 9);
+    assert_eq!(
+        ToolOptions::with_shell_exec(tools.allow_shell_exec())
+            .definitions()
+            .len(),
+        9
+    );
 }
 
 fn patch(path: &str, old_str: &str, new_str: &str) -> PatchEdit {
@@ -1135,7 +1141,7 @@ async fn executor_merges_real_stdout_stderr_bounds_live_output_and_preserves_exi
         .unwrap();
     assert!(result.passed());
     assert!(result.output.starts_with("HEAD-MARKER"));
-    assert!(result.output.contains("output truncated"));
+    assert!(result.output.contains("bytes omitted"));
     assert!(result.output.ends_with("TAIL-MARKER\n"));
     assert!(result.output.len() < 17000);
     let executor = fixture.executor(&temp, "fail");

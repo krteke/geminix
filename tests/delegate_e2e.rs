@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use geminix::delegate::{DelegateReport, serialize_bounded_json};
+use geminix::delegate::DelegateReport;
 use geminix::local_http::get_json;
 use geminix::paths::AppPaths;
 use geminix::task_bus::TaskStatus;
@@ -1564,15 +1564,15 @@ async fn watchdog_fallback_sentinel_and_needs_input_finalize_cleanly() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|v| v.as_str().is_some_and(|s| s.contains("服务端验收门未执行"))),
+            .any(|v| v
+                .as_str()
+                .is_some_and(|s| s.contains("server-side acceptance gate did not run"))),
         "missing risk_points notice: {report_acc}"
     );
     assert!(
-        report_acc["blockers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v.as_str().is_some_and(|s| s.contains("服务端验收门未执行"))),
+        report_acc["blockers"].as_array().unwrap().iter().any(|v| v
+            .as_str()
+            .is_some_and(|s| s.contains("server-side acceptance gate did not run"))),
         "missing blockers notice: {report_acc}"
     );
     assert!(gw.active_task_id().await.is_none());
@@ -1951,7 +1951,7 @@ async fn task_subcommands_and_bounded_json_work() {
         retry_after_sec: None,
         ..Default::default()
     };
-    let encoded = serialize_bounded_json(&huge, 3072);
+    let encoded = huge.to_bounded_json(3072);
     assert!(encoded.len() <= 3072, "len={}", encoded.len());
     let parsed: Value =
         serde_json::from_str(&encoded).expect("bounded JSON must remain valid JSON");

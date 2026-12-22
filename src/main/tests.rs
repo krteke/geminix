@@ -544,3 +544,37 @@ async fn bind_loopback_listener_honors_host_and_rejects_non_loopback() {
     assert!(bind_loopback_listener("0.0.0.0", 0).await.is_err());
     assert!(bind_loopback_listener("::", 0).await.is_err());
 }
+
+fn app_with_max_mcp_body(
+    server: McpServer,
+    manager: Arc<WorkspaceManager>,
+    key: SecretKey,
+    port: u16,
+    shutdown: CancellationToken,
+    max_body_bytes: usize,
+) -> axum::Router {
+    app_with_max_mcp_body_and_supervisor(server, manager, None, key, port, shutdown, max_body_bytes)
+}
+
+#[test]
+fn control_plane_exposes_only_five_safe_tools_and_never_approve_or_data_tools() {
+    let names: Vec<String> = mcp_control::control_tool_definitions()
+        .into_iter()
+        .map(|t| t.name.into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "delegate_start",
+            "delegate_wait",
+            "delegate_status",
+            "delegate_nudge",
+            "delegate_cancel",
+        ]
+    );
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.contains("approve") || n.contains("patch"))
+    );
+}

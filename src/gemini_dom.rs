@@ -449,15 +449,643 @@ const VISIBILITY_HELPER: &str = r#"const isVis = (el) => {
 };"#;
 const PROBE_HELPERS: &str = include_str!("gemini_probe.js");
 
-pub async fn probe_page(cdp: &CdpClient, selectors: &DomSelectors) -> Result<PageProbe, DomError> {
-    Ok(probe_page_inner(cdp, selectors, false).await?.0)
-}
+impl DomSelectors {
+    pub async fn probe_page(&self, cdp: &CdpClient) -> Result<PageProbe, DomError> {
+        Ok(probe_page_inner(cdp, self, false).await?.0)
+    }
 
-pub(crate) async fn probe_page_with_reply(
-    cdp: &CdpClient,
-    selectors: &DomSelectors,
-) -> Result<(PageProbe, String), DomError> {
-    probe_page_inner(cdp, selectors, true).await
+    pub(crate) async fn probe_page_with_reply(
+        &self,
+        cdp: &CdpClient,
+    ) -> Result<(PageProbe, String), DomError> {
+        probe_page_inner(cdp, self, true).await
+    }
+
+    pub(crate) fn probe_unblocked_page<'a>(
+        &self,
+        cdp: &'a CdpClient,
+    ) -> impl std::future::Future<Output = Result<PageProbe, DomError>> + Send + 'a {
+        let selectors = self.clone();
+        async move {
+            let probe = selectors.probe_page(cdp).await?;
+            if probe.approval_card_visible {
+                return Err(DomError::ApprovalRequired {
+                    url: probe.url,
+                    last_reply_preview: probe.last_reply_preview,
+                });
+            }
+            Ok(probe)
+        }
+    }
+
+    pub fn read_last_reply<'a>(
+        &self,
+        cdp: &'a CdpClient,
+    ) -> impl std::future::Future<Output = Result<String, DomError>> + Send + 'a {
+        let sel_json =
+            serde_json::to_string(&self.assistant_message).unwrap_or_else(|_| "[]".into());
+        let script = format!(
+            r#"(() => {{
+            {VISIBILITY_HELPER}
+            for (const q of {sel_json}) {{
+                const nodes = Array.from(document.querySelectorAll(q)).filter(isVis);
+                if (nodes.length > 0) return nodes[nodes.length - 1].innerText || '';
+            }}
+            return '';
+        }})()"#
+        );
+        async move {
+            let val = cdp.eval_json(&script).await?;
+            Ok(val.as_str().unwrap_or("").to_owned())
+        }
+    }
+
+    pub fn send_prompt<'a>(
+        &self,
+        cdp: &'a CdpClient,
+        mention: Option<&str>,
+        text: &str,
+    ) -> impl std::future::Future<Output = Result<(), DomError>> + Send + 'a {
+        let selectors = self.clone();
+        let mention = mention.map(str::to_owned);
+        let text = text.to_owned();
+        async move { send_prompt_with_attempts(cdp, &selectors, mention.as_deref(), &text, 2).await }
+    }
+
+    pub(crate) fn send_follow_up<'a>(
+        &self,
+        cdp: &'a CdpClient,
+        text: &str,
+    ) -> impl std::future::Future<Output = Result<(), DomError>> + Send + 'a {
+        let selectors = self.clone();
+        let text = text.to_owned();
+        async move { send_prompt_with_attempts(cdp, &selectors, None, &text, 1).await }
+    }
+
+    pub fn stop_generation<'a>(
+        &self,
+        cdp: &'a CdpClient,
+    ) -> impl std::future::Future<Output = Result<bool, DomError>> + Send + 'a {
+        let selectors = self.clone();
+        async move {
+            let initial = selectors.probe_page(cdp).await?;
+            if !initial.generating {
+                return Ok(false);
+            }
+            cdp.bring_to_front().await?;
+            for attempt in 0..2 {
+                let dom_click = attempt == 1;
+                if let Some((x, y)) = locate_stop_button_point(cdp, &selectors, dom_click).await?
+                    && !dom_click
+                {
+                    cdp.mouse_click(x, y).await?;
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+                while tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let probe = selectors.probe_page(cdp).await?;
+                    if !probe.generating {
+                        return Ok(true);
+                    }
+                }
+            }
+            if !selectors.probe_page(cdp).await?.generating {
+                return Ok(true);
+            }
+            Err(DomError::StopFailed)
+        }
+    }
+
+    pub async fn clear_input(&self, cdp: &CdpClient) -> Result<(), DomError> {
+        focus_input(cdp, self).await?;
+        if input_is_empty(cdp, self).await? {
+            return Ok(());
+        }
+        let _ = select_all_input_contents(cdp, self).await?;
+        cdp.press_key("Backspace", "Backspace", 8).await?;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if input_is_empty(cdp, self).await? {
+            return Ok(());
+        }
+        let _ = clear_input_exec_command_fallback(cdp, self).await?;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if input_is_empty(cdp, self).await? {
+            return Ok(());
+        }
+        Err(DomError::SendFailed)
+    }
+
+    pub fn click_approval_decision<'a>(
+        &self,
+        cdp: &'a CdpClient,
+        decision: ApprovalDecision,
+        expected_fingerprint: Option<u32>,
+    ) -> impl std::future::Future<Output = Result<ApprovalCardInfo, DomError>> + Send + 'a {
+        let selectors = self.clone();
+        async move {
+            let initial = selectors.probe_page(cdp).await?;
+            let Some(card) = initial.approval_card else {
+                return Err(DomError::ApprovalCardNotFound);
+            };
+            if let Some(expected) = expected_fingerprint
+                && card.fingerprint != expected
+            {
+                return Err(DomError::ApprovalCardChanged {
+                    expected,
+                    observed: Some(card.fingerprint),
+                });
+            }
+            let has_target_button = match decision {
+                ApprovalDecision::AllowOnce => card.allow_once.is_some(),
+                ApprovalDecision::AlwaysAllow => card.always_allow.is_some(),
+                ApprovalDecision::Deny => card.deny.is_some(),
+            };
+            if !has_target_button {
+                return Err(DomError::ApprovalCardNotFound);
+            }
+
+            cdp.bring_to_front().await?;
+            for attempt in 0..2 {
+                let dom_click = attempt == 1;
+                if dom_click {
+                    let _ = locate_approval_button_point(cdp, &selectors, decision, true).await?;
+                } else {
+                    let settle_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+                    let point = wait_settled_approval_button_point(
+                        cdp,
+                        &selectors,
+                        decision,
+                        settle_deadline,
+                    )
+                    .await?;
+                    if let Some((x, y)) = point {
+                        cdp.mouse_click(x, y).await?;
+                    } else if let Some(pt) = match decision {
+                        ApprovalDecision::AllowOnce => {
+                            card.allow_once.as_ref().and_then(|b| b.point.as_ref())
+                        }
+                        ApprovalDecision::AlwaysAllow => {
+                            card.always_allow.as_ref().and_then(|b| b.point.as_ref())
+                        }
+                        ApprovalDecision::Deny => card.deny.as_ref().and_then(|b| b.point.as_ref()),
+                    } && pt.w > 0.0
+                        && pt.h > 0.0
+                    {
+                        cdp.mouse_click(pt.x, pt.y).await?;
+                    }
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+                while tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let probe = selectors.probe_page(cdp).await?;
+                    if probe
+                        .approval_card
+                        .as_ref()
+                        .is_none_or(|current| current.fingerprint != card.fingerprint)
+                    {
+                        return Ok(card);
+                    }
+                }
+            }
+            let final_probe = selectors.probe_page(cdp).await?;
+            if final_probe
+                .approval_card
+                .as_ref()
+                .is_none_or(|current| current.fingerprint != card.fingerprint)
+            {
+                return Ok(card);
+            }
+            Err(DomError::ApprovalRequired {
+                url: final_probe.url,
+                last_reply_preview: final_probe.last_reply_preview,
+            })
+        }
+    }
+
+    pub fn click_continue_button<'a>(
+        &self,
+        cdp: &'a CdpClient,
+        expected_fingerprint: Option<u32>,
+    ) -> impl std::future::Future<Output = Result<bool, DomError>> + Send + 'a {
+        let selectors = self.clone();
+        async move {
+            let initial = selectors.probe_page(cdp).await?;
+            let Some(prompt) = initial.continue_prompt else {
+                return Err(DomError::ContinuePromptNotFound);
+            };
+            if let Some(expected) = expected_fingerprint
+                && prompt.fingerprint != expected
+            {
+                return Err(DomError::ContinuePromptNotFound);
+            }
+
+            cdp.bring_to_front().await?;
+            for attempt in 0..2 {
+                let dom_click = attempt == 1;
+                if let Some((x, y)) =
+                    locate_continue_button_point(cdp, &selectors, dom_click).await?
+                    && !dom_click
+                {
+                    cdp.mouse_click(x, y).await?;
+                } else if !dom_click
+                    && let Some(pt) = prompt.point.as_ref()
+                    && pt.w > 0.0
+                    && pt.h > 0.0
+                {
+                    cdp.mouse_click(pt.x, pt.y).await?;
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
+                while tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let probe = selectors.probe_page(cdp).await?;
+                    if probe
+                        .continue_prompt
+                        .as_ref()
+                        .is_none_or(|c| c.fingerprint != prompt.fingerprint)
+                        || probe.generating
+                        || probe.tool_running
+                        || probe.thinking
+                    {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+    }
+
+    pub async fn ensure_ui_mode(
+        &self,
+        cdp: &CdpClient,
+        expected_mode: &str,
+    ) -> Result<String, DomError> {
+        let initial = self.probe_unblocked_page(cdp).await?;
+        if ui_mode_matches(initial.ui_mode.as_deref(), expected_mode) {
+            return Ok(initial.ui_mode.unwrap_or_else(|| expected_mode.to_owned()));
+        }
+        cdp.bring_to_front().await?;
+        for attempt in 0..2 {
+            let dom_click = attempt == 1;
+            if let Some((x, y)) =
+                locate_mode_button_point(cdp, self, expected_mode, dom_click).await?
+                && !dom_click
+            {
+                cdp.mouse_click(x, y).await?;
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
+            while tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let probe = self.probe_unblocked_page(cdp).await?;
+                if ui_mode_matches(probe.ui_mode.as_deref(), expected_mode) {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    return Ok(probe.ui_mode.unwrap_or_else(|| expected_mode.to_owned()));
+                }
+            }
+        }
+        let final_probe = self.probe_unblocked_page(cdp).await?;
+        Err(DomError::UiModeMismatch {
+            expected: expected_mode.to_owned(),
+            observed: final_probe.ui_mode,
+        })
+    }
+
+    pub async fn ensure_web_model(
+        &self,
+        cdp: &CdpClient,
+        expected_model: &str,
+    ) -> Result<String, DomError> {
+        self.ensure_web_model_candidates(cdp, &[expected_model.to_owned()])
+            .await
+            .map_err(|err| match err {
+                DomError::ModelCandidatesMismatch { observed, .. } => DomError::ModelMismatch {
+                    expected: expected_model.to_owned(),
+                    observed,
+                },
+                other => other,
+            })
+    }
+
+    pub async fn list_visible_model_option_states(
+        &self,
+        cdp: &CdpClient,
+    ) -> Result<Vec<ModelOptionState>, DomError> {
+        let sel_json = serde_json::to_string(&self.model_option).unwrap_or_else(|_| "[]".into());
+        let script = format!(
+            r#"(() => {{
+            {VISIBILITY_HELPER}
+            {DISABLED_OPTION_HELPER}
+            const out = [];
+            const seen = new Set();
+            for (const q of {sel_json}) {{
+                for (const el of document.querySelectorAll(q)) {{
+                    if (!isVis(el)) continue;
+                    const label = (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
+                    if (label && !seen.has(label)) {{
+                        seen.add(label);
+                        out.push({{ label, disabled: isDisabledOption(el) }});
+                    }}
+                }}
+            }}
+            return out;
+        }})()"#
+        );
+        let val = cdp.eval_json(&script).await?;
+        Ok(val
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| {
+                        if let Some(s) = v.as_str() {
+                            let label = s.trim();
+                            (!label.is_empty()).then(|| ModelOptionState {
+                                label: label.to_owned(),
+                                disabled: false,
+                            })
+                        } else if let Some(obj) = v.as_object() {
+                            let label = obj.get("label")?.as_str()?.trim();
+                            if label.is_empty() {
+                                return None;
+                            }
+                            let disabled = obj
+                                .get("disabled")
+                                .and_then(|d| d.as_bool())
+                                .unwrap_or(false);
+                            Some(ModelOptionState {
+                                label: label.to_owned(),
+                                disabled,
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    pub async fn list_visible_model_options(
+        &self,
+        cdp: &CdpClient,
+    ) -> Result<Vec<String>, DomError> {
+        Ok(self
+            .list_visible_model_option_states(cdp)
+            .await?
+            .into_iter()
+            .map(|opt| opt.label)
+            .collect())
+    }
+
+    pub async fn ensure_web_model_candidates(
+        &self,
+        cdp: &CdpClient,
+        candidates: &[String],
+    ) -> Result<String, DomError> {
+        let Some(first) = candidates.first() else {
+            return Ok(String::new());
+        };
+        let initial = self.probe_unblocked_page(cdp).await?;
+        if web_model_matches(initial.web_model.as_deref(), first) {
+            return Ok(initial.web_model.unwrap_or_else(|| first.clone()));
+        }
+        cdp.bring_to_front().await?;
+        let option_states = open_model_picker_options(cdp, self).await?;
+        let last_available: Vec<String> = option_states.iter().map(|o| o.label.clone()).collect();
+        let matching_candidates = pick_selectable_candidates(candidates, &option_states);
+        let mut menu_open = !option_states.is_empty();
+
+        for chosen in matching_candidates {
+            let current = self.probe_unblocked_page(cdp).await?;
+            if web_model_matches(current.web_model.as_deref(), chosen) {
+                if menu_open {
+                    let _ = cdp.press_key("Escape", "Escape", 27).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                return Ok(current.web_model.unwrap_or_else(|| chosen.to_owned()));
+            }
+
+            for attempt in 0..2 {
+                if !menu_open {
+                    let reopened = open_model_picker_options(cdp, self).await?;
+                    menu_open = !reopened.is_empty();
+                    if !menu_open {
+                        continue;
+                    }
+                }
+                let opt_deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
+                let point =
+                    wait_settled_model_option_point(cdp, self, chosen, opt_deadline).await?;
+                if let Some((ox, oy)) = point {
+                    cdp.mouse_click(ox, oy).await?;
+                    let verify_deadline = tokio::time::Instant::now()
+                        + Duration::from_millis(if attempt == 0 { 1500 } else { 2000 });
+                    while tokio::time::Instant::now() < verify_deadline {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let probe = self.probe_unblocked_page(cdp).await?;
+                        if web_model_matches(probe.web_model.as_deref(), chosen) {
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                            return Ok(probe.web_model.unwrap_or_else(|| chosen.to_owned()));
+                        }
+                    }
+                }
+                let _ = cdp.press_key("Escape", "Escape", 27).await;
+                menu_open = false;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+
+        if menu_open {
+            let _ = cdp.press_key("Escape", "Escape", 27).await;
+        }
+        let final_probe = self.probe_unblocked_page(cdp).await?;
+        if !last_available.is_empty()
+            && let Some(already) = candidates
+                .iter()
+                .find(|cand| web_model_matches(final_probe.web_model.as_deref(), cand))
+        {
+            return Ok(final_probe.web_model.unwrap_or_else(|| already.clone()));
+        }
+        Err(DomError::ModelCandidatesMismatch {
+            requested: candidates.to_vec(),
+            available: last_available,
+            observed: final_probe.web_model,
+        })
+    }
+
+    pub async fn attach_files(&self, cdp: &CdpClient, files: &[PathBuf]) -> Result<(), DomError> {
+        self.attach_files_with_timeout(cdp, files, None).await
+    }
+
+    pub async fn attach_files_with_timeout(
+        &self,
+        cdp: &CdpClient,
+        files: &[PathBuf],
+        attach_timeout_sec: Option<u64>,
+    ) -> Result<(), DomError> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        let mut file_strings = Vec::with_capacity(files.len());
+        for p in files {
+            let stripped = crate::sandbox::strip_verbatim_prefix(p);
+            let s = stripped.to_str().ok_or_else(|| {
+                DomError::AttachmentFailed(format!(
+                    "attachment path is not valid UTF-8: {}",
+                    stripped.display()
+                ))
+            })?;
+            file_strings.push(s.to_owned());
+        }
+
+        self.probe_unblocked_page(cdp).await?;
+        cdp.bring_to_front().await?;
+        let baseline_preview_count = probe_attachment_status(cdp, self).await?.preview_count;
+
+        if let Err(e) = cdp
+            .call("Page.enable", serde_json::json!({}), Duration::from_secs(3))
+            .await
+            && e.is_connection_fault()
+        {
+            return Err(DomError::Cdp(e));
+        }
+        if let Err(e) = cdp
+            .call("DOM.enable", serde_json::json!({}), Duration::from_secs(3))
+            .await
+            && e.is_connection_fault()
+        {
+            return Err(DomError::Cdp(e));
+        }
+
+        let mut attached = false;
+        let mut intercept_error: Option<String> = None;
+        let mut events_rx = cdp.subscribe_events();
+        match cdp.set_intercept_file_chooser_dialog(true).await {
+            Ok(()) => {
+                let primary_res: Result<Option<i64>, DomError> = async {
+                    let Some((bx, by)) = locate_upload_button_point(cdp, self).await? else {
+                        return Ok(None);
+                    };
+                    cdp.click_point(bx, by).await?;
+                    let mut chooser = cdp
+                        .wait_for_event(
+                            &mut events_rx,
+                            "Page.fileChooserOpened",
+                            Duration::from_millis(700),
+                        )
+                        .await
+                        .ok();
+                    if chooser.is_none() {
+                        let menu_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                        let mut clicked_menu = false;
+                        while tokio::time::Instant::now() < menu_deadline {
+                            if let Some((mx, my)) = locate_upload_menu_item_point(cdp, self).await?
+                            {
+                                cdp.click_point(mx, my).await?;
+                                clicked_menu = true;
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                        }
+                        if clicked_menu {
+                            chooser = cdp
+                                .wait_for_event(
+                                    &mut events_rx,
+                                    "Page.fileChooserOpened",
+                                    Duration::from_secs(5),
+                                )
+                                .await
+                                .ok();
+                            if chooser.is_none() {
+                                let _ = cdp.press_key("Escape", "Escape", 27).await;
+                            }
+                        } else {
+                            let _ = cdp.press_key("Escape", "Escape", 27).await;
+                        }
+                    }
+                    Ok(chooser.and_then(|params| {
+                        params
+                            .get("backendNodeId")
+                            .and_then(serde_json::Value::as_i64)
+                    }))
+                }
+                .await;
+
+                let _ = cdp.set_intercept_file_chooser_dialog(false).await;
+
+                if let Some(backend_node_id) = primary_res? {
+                    cdp.set_file_input_files_by_backend_node(backend_node_id, &file_strings)
+                        .await
+                        .map_err(|e| {
+                            DomError::AttachmentFailed(format!(
+                                "DOM.setFileInputFiles (backendNodeId={backend_node_id}) failed: {e}"
+                            ))
+                        })?;
+                    attached = true;
+                }
+            }
+            Err(e) if e.is_connection_fault() => {
+                return Err(DomError::Cdp(e));
+            }
+            Err(e) => {
+                intercept_error = Some(e.to_string());
+            }
+        }
+
+        if !attached {
+            for sel in &self.file_input {
+                if let Some(node_id) = cdp.query_selector_node_id(sel).await? {
+                    cdp.set_file_input_files_by_node(node_id, &file_strings)
+                        .await
+                        .map_err(|e| {
+                            DomError::AttachmentFailed(format!(
+                                "DOM.setFileInputFiles (nodeId={node_id}) failed: {e}"
+                            ))
+                        })?;
+                    attached = true;
+                    break;
+                }
+            }
+        }
+
+        if !attached {
+            let msg = if let Some(err) = intercept_error {
+                format!(
+                    "Page.setInterceptFileChooserDialog(true) failed ({err}) and no fallback file input element was found"
+                )
+            } else {
+                "could not locate Gemini Web upload button, file chooser, or file input element"
+                    .into()
+            };
+            return Err(DomError::AttachmentFailed(msg));
+        }
+
+        let timeout_secs =
+            attach_timeout_sec.map_or_else(resolve_attach_timeout_secs, |secs| secs.clamp(1, 120));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        let expected_count = baseline_preview_count + files.len();
+
+        loop {
+            let status = probe_attachment_status(cdp, self).await?;
+            if !status.upload_error.is_empty() {
+                return Err(DomError::AttachmentFailed(format!(
+                    "Gemini Web rejected attachment: {}",
+                    status.upload_error
+                )));
+            }
+            if status.preview_count >= expected_count && !status.loading && status.images_ready {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(DomError::AttachmentFailed(format!(
+                    "timed out after {timeout_secs}s waiting for {} attachment preview(s) (baseline={baseline_preview_count}, observed_preview_count={}, loading={}, images_ready={})",
+                    files.len(),
+                    status.preview_count,
+                    status.loading,
+                    status.images_ready
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
 }
 
 async fn probe_page_inner(
@@ -615,67 +1243,6 @@ async fn probe_page_inner(
     Ok((probe, reply))
 }
 
-pub(crate) fn probe_unblocked_page<'a>(
-    cdp: &'a CdpClient,
-    selectors: &DomSelectors,
-) -> impl std::future::Future<Output = Result<PageProbe, DomError>> + Send + 'a {
-    let selectors = selectors.clone();
-    async move {
-        let probe = probe_page(cdp, &selectors).await?;
-        if probe.approval_card_visible {
-            return Err(DomError::ApprovalRequired {
-                url: probe.url,
-                last_reply_preview: probe.last_reply_preview,
-            });
-        }
-        Ok(probe)
-    }
-}
-
-pub fn read_last_reply<'a>(
-    cdp: &'a CdpClient,
-    selectors: &DomSelectors,
-) -> impl std::future::Future<Output = Result<String, DomError>> + Send + 'a {
-    let sel_json =
-        serde_json::to_string(&selectors.assistant_message).unwrap_or_else(|_| "[]".into());
-    let script = format!(
-        r#"(() => {{
-            {VISIBILITY_HELPER}
-            for (const q of {sel_json}) {{
-                const nodes = Array.from(document.querySelectorAll(q)).filter(isVis);
-                if (nodes.length > 0) return nodes[nodes.length - 1].innerText || '';
-            }}
-            return '';
-        }})()"#
-    );
-    async move {
-        let val = cdp.eval_json(&script).await?;
-        Ok(val.as_str().unwrap_or("").to_owned())
-    }
-}
-
-pub fn send_prompt<'a>(
-    cdp: &'a CdpClient,
-    selectors: &DomSelectors,
-    mention: Option<&str>,
-    text: &str,
-) -> impl std::future::Future<Output = Result<(), DomError>> + Send + 'a {
-    let selectors = selectors.clone();
-    let mention = mention.map(str::to_owned);
-    let text = text.to_owned();
-    async move { send_prompt_with_attempts(cdp, &selectors, mention.as_deref(), &text, 2).await }
-}
-
-pub(crate) fn send_follow_up<'a>(
-    cdp: &'a CdpClient,
-    selectors: &DomSelectors,
-    text: &str,
-) -> impl std::future::Future<Output = Result<(), DomError>> + Send + 'a {
-    let selectors = selectors.clone();
-    let text = text.to_owned();
-    async move { send_prompt_with_attempts(cdp, &selectors, None, &text, 1).await }
-}
-
 async fn fill_prompt_input(
     cdp: &CdpClient,
     selectors: &DomSelectors,
@@ -736,7 +1303,7 @@ async fn send_prompt_with_attempts(
     text: &str,
     attempts: usize,
 ) -> Result<(), DomError> {
-    let pre_probe = probe_unblocked_page(cdp, selectors).await?;
+    let pre_probe = selectors.probe_unblocked_page(cdp).await?;
     if pre_probe.generating {
         return Err(DomError::PageBusy);
     }
@@ -745,12 +1312,12 @@ async fn send_prompt_with_attempts(
 
     cdp.bring_to_front().await?;
     if pre_probe.input_text_len.is_some_and(|len| len > 0) {
-        clear_input(cdp, selectors).await?;
+        selectors.clear_input(cdp).await?;
     }
     fill_prompt_input(cdp, selectors, mention, text).await?;
 
     for attempt in 0..attempts {
-        let pre_click = probe_unblocked_page(cdp, selectors).await?;
+        let pre_click = selectors.probe_unblocked_page(cdp).await?;
         if let Some(before) = before_user_turns
             && send_progressed(&pre_click, before, before_replies)
         {
@@ -768,7 +1335,7 @@ async fn send_prompt_with_attempts(
             tokio::time::sleep(Duration::from_millis(250)).await;
             // A lost observation leaves the first submit ambiguous. Propagate it
             // before the normal no-acknowledgement retry can submit again.
-            let after = probe_unblocked_page(cdp, selectors).await?;
+            let after = selectors.probe_unblocked_page(cdp).await?;
             if let Some(before) = before_user_turns {
                 if send_progressed(&after, before, before_replies) {
                     return Ok(());
@@ -791,7 +1358,7 @@ async fn send_prompt_with_attempts(
                 if input_wiped || input_is_empty(cdp, selectors).await? {
                     let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
                     while tokio::time::Instant::now() < ready_deadline {
-                        let p = probe_unblocked_page(cdp, selectors).await?;
+                        let p = selectors.probe_unblocked_page(cdp).await?;
                         if send_progressed(&p, before, before_replies) {
                             return Ok(());
                         }
@@ -800,7 +1367,7 @@ async fn send_prompt_with_attempts(
                         }
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
-                    clear_input(cdp, selectors).await?;
+                    selectors.clear_input(cdp).await?;
                     fill_prompt_input(cdp, selectors, mention, text).await?;
                 } else {
                     focus_input(cdp, selectors).await?;
@@ -838,41 +1405,6 @@ async fn locate_stop_button_point(
     );
     let val = cdp.eval_json(&script).await?;
     Ok(extract_point(&val))
-}
-
-pub fn stop_generation<'a>(
-    cdp: &'a CdpClient,
-    selectors: &DomSelectors,
-) -> impl std::future::Future<Output = Result<bool, DomError>> + Send + 'a {
-    let selectors = selectors.clone();
-    async move {
-        let selectors = &selectors;
-        let initial = probe_page(cdp, selectors).await?;
-        if !initial.generating {
-            return Ok(false);
-        }
-        cdp.bring_to_front().await?;
-        for attempt in 0..2 {
-            let dom_click = attempt == 1;
-            if let Some((x, y)) = locate_stop_button_point(cdp, selectors, dom_click).await?
-                && !dom_click
-            {
-                cdp.mouse_click(x, y).await?;
-            }
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-            while tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let probe = probe_page(cdp, selectors).await?;
-                if !probe.generating {
-                    return Ok(true);
-                }
-            }
-        }
-        if !probe_page(cdp, selectors).await?.generating {
-            return Ok(true);
-        }
-        Err(DomError::StopFailed)
-    }
 }
 
 async fn select_all_input_contents(
@@ -936,25 +1468,6 @@ async fn clear_input_exec_command_fallback(
         }})()"#
     );
     Ok(cdp.eval_json(&script).await?.as_bool().unwrap_or(false))
-}
-
-pub async fn clear_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
-    focus_input(cdp, selectors).await?;
-    if input_is_empty(cdp, selectors).await? {
-        return Ok(());
-    }
-    let _ = select_all_input_contents(cdp, selectors).await?;
-    cdp.press_key("Backspace", "Backspace", 8).await?;
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    if input_is_empty(cdp, selectors).await? {
-        return Ok(());
-    }
-    let _ = clear_input_exec_command_fallback(cdp, selectors).await?;
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    if input_is_empty(cdp, selectors).await? {
-        return Ok(());
-    }
-    Err(DomError::SendFailed)
 }
 
 async fn locate_approval_button_point(
@@ -1032,90 +1545,6 @@ async fn wait_settled_approval_button_point(
     Ok(prev)
 }
 
-pub fn click_approval_decision<'a>(
-    cdp: &'a CdpClient,
-    selectors: &DomSelectors,
-    decision: ApprovalDecision,
-    expected_fingerprint: Option<u32>,
-) -> impl std::future::Future<Output = Result<ApprovalCardInfo, DomError>> + Send + 'a {
-    let selectors = selectors.clone();
-    async move {
-        let selectors = &selectors;
-        let initial = probe_page(cdp, selectors).await?;
-        let Some(card) = initial.approval_card else {
-            return Err(DomError::ApprovalCardNotFound);
-        };
-        if let Some(expected) = expected_fingerprint
-            && card.fingerprint != expected
-        {
-            return Err(DomError::ApprovalCardChanged {
-                expected,
-                observed: Some(card.fingerprint),
-            });
-        }
-        let has_target_button = match decision {
-            ApprovalDecision::AllowOnce => card.allow_once.is_some(),
-            ApprovalDecision::AlwaysAllow => card.always_allow.is_some(),
-            ApprovalDecision::Deny => card.deny.is_some(),
-        };
-        if !has_target_button {
-            return Err(DomError::ApprovalCardNotFound);
-        }
-
-        cdp.bring_to_front().await?;
-        for attempt in 0..2 {
-            let dom_click = attempt == 1;
-            if dom_click {
-                let _ = locate_approval_button_point(cdp, selectors, decision, true).await?;
-            } else {
-                let settle_deadline = tokio::time::Instant::now() + Duration::from_millis(800);
-                let point =
-                    wait_settled_approval_button_point(cdp, selectors, decision, settle_deadline)
-                        .await?;
-                if let Some((x, y)) = point {
-                    cdp.mouse_click(x, y).await?;
-                } else if let Some(pt) = match decision {
-                    ApprovalDecision::AllowOnce => {
-                        card.allow_once.as_ref().and_then(|b| b.point.as_ref())
-                    }
-                    ApprovalDecision::AlwaysAllow => {
-                        card.always_allow.as_ref().and_then(|b| b.point.as_ref())
-                    }
-                    ApprovalDecision::Deny => card.deny.as_ref().and_then(|b| b.point.as_ref()),
-                } && pt.w > 0.0
-                    && pt.h > 0.0
-                {
-                    cdp.mouse_click(pt.x, pt.y).await?;
-                }
-            }
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-            while tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                let probe = probe_page(cdp, selectors).await?;
-                if probe
-                    .approval_card
-                    .as_ref()
-                    .is_none_or(|current| current.fingerprint != card.fingerprint)
-                {
-                    return Ok(card);
-                }
-            }
-        }
-        let final_probe = probe_page(cdp, selectors).await?;
-        if final_probe
-            .approval_card
-            .as_ref()
-            .is_none_or(|current| current.fingerprint != card.fingerprint)
-        {
-            return Ok(card);
-        }
-        Err(DomError::ApprovalRequired {
-            url: final_probe.url,
-            last_reply_preview: final_probe.last_reply_preview,
-        })
-    }
-}
-
 async fn locate_continue_button_point(
     cdp: &CdpClient,
     selectors: &DomSelectors,
@@ -1154,58 +1583,6 @@ async fn locate_continue_button_point(
     );
     let val = cdp.eval_json(&script).await?;
     Ok(extract_point(&val))
-}
-
-pub fn click_continue_button<'a>(
-    cdp: &'a CdpClient,
-    selectors: &DomSelectors,
-    expected_fingerprint: Option<u32>,
-) -> impl std::future::Future<Output = Result<bool, DomError>> + Send + 'a {
-    let selectors = selectors.clone();
-    async move {
-        let selectors = &selectors;
-        let initial = probe_page(cdp, selectors).await?;
-        let Some(prompt) = initial.continue_prompt else {
-            return Err(DomError::ContinuePromptNotFound);
-        };
-        if let Some(expected) = expected_fingerprint
-            && prompt.fingerprint != expected
-        {
-            return Err(DomError::ContinuePromptNotFound);
-        }
-
-        cdp.bring_to_front().await?;
-        for attempt in 0..2 {
-            let dom_click = attempt == 1;
-            if let Some((x, y)) = locate_continue_button_point(cdp, selectors, dom_click).await?
-                && !dom_click
-            {
-                cdp.mouse_click(x, y).await?;
-            } else if !dom_click
-                && let Some(pt) = prompt.point.as_ref()
-                && pt.w > 0.0
-                && pt.h > 0.0
-            {
-                cdp.mouse_click(pt.x, pt.y).await?;
-            }
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
-            while tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                let probe = probe_page(cdp, selectors).await?;
-                if probe
-                    .continue_prompt
-                    .as_ref()
-                    .is_none_or(|c| c.fingerprint != prompt.fingerprint)
-                    || probe.generating
-                    || probe.tool_running
-                    || probe.thinking
-                {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
 }
 
 async fn focus_input(cdp: &CdpClient, selectors: &DomSelectors) -> Result<(), DomError> {
@@ -1449,130 +1826,10 @@ fn extract_point(val: &serde_json::Value) -> Option<(f64, f64)> {
     }
 }
 
-pub async fn ensure_ui_mode(
-    cdp: &CdpClient,
-    selectors: &DomSelectors,
-    expected_mode: &str,
-) -> Result<String, DomError> {
-    let initial = probe_unblocked_page(cdp, selectors).await?;
-    if ui_mode_matches(initial.ui_mode.as_deref(), expected_mode) {
-        return Ok(initial.ui_mode.unwrap_or_else(|| expected_mode.to_owned()));
-    }
-    cdp.bring_to_front().await?;
-    for attempt in 0..2 {
-        let dom_click = attempt == 1;
-        if let Some((x, y)) =
-            locate_mode_button_point(cdp, selectors, expected_mode, dom_click).await?
-            && !dom_click
-        {
-            cdp.mouse_click(x, y).await?;
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
-        while tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let probe = probe_unblocked_page(cdp, selectors).await?;
-            if ui_mode_matches(probe.ui_mode.as_deref(), expected_mode) {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                return Ok(probe.ui_mode.unwrap_or_else(|| expected_mode.to_owned()));
-            }
-        }
-    }
-    let final_probe = probe_unblocked_page(cdp, selectors).await?;
-    Err(DomError::UiModeMismatch {
-        expected: expected_mode.to_owned(),
-        observed: final_probe.ui_mode,
-    })
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelOptionState {
     pub label: String,
     pub disabled: bool,
-}
-
-pub async fn ensure_web_model(
-    cdp: &CdpClient,
-    selectors: &DomSelectors,
-    expected_model: &str,
-) -> Result<String, DomError> {
-    ensure_web_model_candidates(cdp, selectors, &[expected_model.to_owned()])
-        .await
-        .map_err(|err| match err {
-            DomError::ModelCandidatesMismatch { observed, .. } => DomError::ModelMismatch {
-                expected: expected_model.to_owned(),
-                observed,
-            },
-            other => other,
-        })
-}
-
-pub async fn list_visible_model_option_states(
-    cdp: &CdpClient,
-    selectors: &DomSelectors,
-) -> Result<Vec<ModelOptionState>, DomError> {
-    let sel_json = serde_json::to_string(&selectors.model_option).unwrap_or_else(|_| "[]".into());
-    let script = format!(
-        r#"(() => {{
-            {VISIBILITY_HELPER}
-            {DISABLED_OPTION_HELPER}
-            const out = [];
-            const seen = new Set();
-            for (const q of {sel_json}) {{
-                for (const el of document.querySelectorAll(q)) {{
-                    if (!isVis(el)) continue;
-                    const label = (el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\s+/g, ' ');
-                    if (label && !seen.has(label)) {{
-                        seen.add(label);
-                        out.push({{ label, disabled: isDisabledOption(el) }});
-                    }}
-                }}
-            }}
-            return out;
-        }})()"#
-    );
-    let val = cdp.eval_json(&script).await?;
-    Ok(val
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| {
-                    if let Some(s) = v.as_str() {
-                        let label = s.trim();
-                        (!label.is_empty()).then(|| ModelOptionState {
-                            label: label.to_owned(),
-                            disabled: false,
-                        })
-                    } else if let Some(obj) = v.as_object() {
-                        let label = obj.get("label")?.as_str()?.trim();
-                        if label.is_empty() {
-                            return None;
-                        }
-                        let disabled = obj
-                            .get("disabled")
-                            .and_then(|d| d.as_bool())
-                            .unwrap_or(false);
-                        Some(ModelOptionState {
-                            label: label.to_owned(),
-                            disabled,
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
-pub async fn list_visible_model_options(
-    cdp: &CdpClient,
-    selectors: &DomSelectors,
-) -> Result<Vec<String>, DomError> {
-    Ok(list_visible_model_option_states(cdp, selectors)
-        .await?
-        .into_iter()
-        .map(|opt| opt.label)
-        .collect())
 }
 
 pub fn pick_matching_candidates<'a>(
@@ -1615,7 +1872,7 @@ async fn open_model_picker_options(
     cdp: &CdpClient,
     selectors: &DomSelectors,
 ) -> Result<Vec<ModelOptionState>, DomError> {
-    let existing = list_visible_model_option_states(cdp, selectors).await?;
+    let existing = selectors.list_visible_model_option_states(cdp).await?;
     if !existing.is_empty() {
         return Ok(existing);
     }
@@ -1629,7 +1886,7 @@ async fn open_model_picker_options(
         let opt_deadline = tokio::time::Instant::now() + Duration::from_millis(2500);
         while tokio::time::Instant::now() < opt_deadline {
             tokio::time::sleep(Duration::from_millis(150)).await;
-            let states = list_visible_model_option_states(cdp, selectors).await?;
+            let states = selectors.list_visible_model_option_states(cdp).await?;
             if !states.is_empty() {
                 return Ok(states);
             }
@@ -1665,82 +1922,6 @@ async fn wait_settled_model_option_point(
         }
     }
     Ok(None)
-}
-
-pub async fn ensure_web_model_candidates(
-    cdp: &CdpClient,
-    selectors: &DomSelectors,
-    candidates: &[String],
-) -> Result<String, DomError> {
-    let Some(first) = candidates.first() else {
-        return Ok(String::new());
-    };
-    let initial = probe_unblocked_page(cdp, selectors).await?;
-    if web_model_matches(initial.web_model.as_deref(), first) {
-        return Ok(initial.web_model.unwrap_or_else(|| first.clone()));
-    }
-    cdp.bring_to_front().await?;
-    let option_states = open_model_picker_options(cdp, selectors).await?;
-    let last_available: Vec<String> = option_states.iter().map(|o| o.label.clone()).collect();
-    let matching_candidates = pick_selectable_candidates(candidates, &option_states);
-    let mut menu_open = !option_states.is_empty();
-
-    for chosen in matching_candidates {
-        let current = probe_unblocked_page(cdp, selectors).await?;
-        if web_model_matches(current.web_model.as_deref(), chosen) {
-            if menu_open {
-                let _ = cdp.press_key("Escape", "Escape", 27).await;
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            }
-            return Ok(current.web_model.unwrap_or_else(|| chosen.to_owned()));
-        }
-
-        for attempt in 0..2 {
-            if !menu_open {
-                let reopened = open_model_picker_options(cdp, selectors).await?;
-                menu_open = !reopened.is_empty();
-                if !menu_open {
-                    continue;
-                }
-            }
-            let opt_deadline = tokio::time::Instant::now() + Duration::from_millis(2000);
-            let point =
-                wait_settled_model_option_point(cdp, selectors, chosen, opt_deadline).await?;
-            if let Some((ox, oy)) = point {
-                cdp.mouse_click(ox, oy).await?;
-                let verify_deadline = tokio::time::Instant::now()
-                    + Duration::from_millis(if attempt == 0 { 1500 } else { 2000 });
-                while tokio::time::Instant::now() < verify_deadline {
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    let probe = probe_unblocked_page(cdp, selectors).await?;
-                    if web_model_matches(probe.web_model.as_deref(), chosen) {
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                        return Ok(probe.web_model.unwrap_or_else(|| chosen.to_owned()));
-                    }
-                }
-            }
-            let _ = cdp.press_key("Escape", "Escape", 27).await;
-            menu_open = false;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-        }
-    }
-
-    if menu_open {
-        let _ = cdp.press_key("Escape", "Escape", 27).await;
-    }
-    let final_probe = probe_unblocked_page(cdp, selectors).await?;
-    if !last_available.is_empty()
-        && let Some(already) = candidates
-            .iter()
-            .find(|cand| web_model_matches(final_probe.web_model.as_deref(), cand))
-    {
-        return Ok(final_probe.web_model.unwrap_or_else(|| already.clone()));
-    }
-    Err(DomError::ModelCandidatesMismatch {
-        requested: candidates.to_vec(),
-        available: last_available,
-        observed: final_probe.web_model,
-    })
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1900,186 +2081,6 @@ async fn probe_attachment_status(
     let val = cdp.eval_json(&script).await?;
     serde_json::from_value(val)
         .map_err(|e| DomError::AttachmentFailed(format!("invalid attachment status response: {e}")))
-}
-
-pub async fn attach_files(
-    cdp: &CdpClient,
-    selectors: &DomSelectors,
-    files: &[PathBuf],
-) -> Result<(), DomError> {
-    attach_files_with_timeout(cdp, selectors, files, None).await
-}
-
-pub async fn attach_files_with_timeout(
-    cdp: &CdpClient,
-    selectors: &DomSelectors,
-    files: &[PathBuf],
-    attach_timeout_sec: Option<u64>,
-) -> Result<(), DomError> {
-    if files.is_empty() {
-        return Ok(());
-    }
-    let mut file_strings = Vec::with_capacity(files.len());
-    for p in files {
-        let stripped = crate::sandbox::strip_verbatim_prefix(p);
-        let s = stripped.to_str().ok_or_else(|| {
-            DomError::AttachmentFailed(format!(
-                "attachment path is not valid UTF-8: {}",
-                stripped.display()
-            ))
-        })?;
-        file_strings.push(s.to_owned());
-    }
-
-    probe_unblocked_page(cdp, selectors).await?;
-    cdp.bring_to_front().await?;
-    let baseline_preview_count = probe_attachment_status(cdp, selectors).await?.preview_count;
-
-    if let Err(e) = cdp
-        .call("Page.enable", serde_json::json!({}), Duration::from_secs(3))
-        .await
-        && e.is_connection_fault()
-    {
-        return Err(DomError::Cdp(e));
-    }
-    if let Err(e) = cdp
-        .call("DOM.enable", serde_json::json!({}), Duration::from_secs(3))
-        .await
-        && e.is_connection_fault()
-    {
-        return Err(DomError::Cdp(e));
-    }
-
-    let mut attached = false;
-    let mut intercept_error: Option<String> = None;
-    let mut events_rx = cdp.subscribe_events();
-    match cdp.set_intercept_file_chooser_dialog(true).await {
-        Ok(()) => {
-            let primary_res: Result<Option<i64>, DomError> = async {
-                let Some((bx, by)) = locate_upload_button_point(cdp, selectors).await? else {
-                    return Ok(None);
-                };
-                cdp.click_point(bx, by).await?;
-                let mut chooser = cdp
-                    .wait_for_event(
-                        &mut events_rx,
-                        "Page.fileChooserOpened",
-                        Duration::from_millis(700),
-                    )
-                    .await
-                    .ok();
-                if chooser.is_none() {
-                    let menu_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                    let mut clicked_menu = false;
-                    while tokio::time::Instant::now() < menu_deadline {
-                        if let Some((mx, my)) =
-                            locate_upload_menu_item_point(cdp, selectors).await?
-                        {
-                            cdp.click_point(mx, my).await?;
-                            clicked_menu = true;
-                            break;
-                        }
-                        tokio::time::sleep(Duration::from_millis(150)).await;
-                    }
-                    if clicked_menu {
-                        chooser = cdp
-                            .wait_for_event(
-                                &mut events_rx,
-                                "Page.fileChooserOpened",
-                                Duration::from_secs(5),
-                            )
-                            .await
-                            .ok();
-                        if chooser.is_none() {
-                            let _ = cdp.press_key("Escape", "Escape", 27).await;
-                        }
-                    } else {
-                        let _ = cdp.press_key("Escape", "Escape", 27).await;
-                    }
-                }
-                Ok(chooser.and_then(|params| {
-                    params
-                        .get("backendNodeId")
-                        .and_then(serde_json::Value::as_i64)
-                }))
-            }
-            .await;
-
-            let _ = cdp.set_intercept_file_chooser_dialog(false).await;
-
-            if let Some(backend_node_id) = primary_res? {
-                cdp.set_file_input_files_by_backend_node(backend_node_id, &file_strings)
-                    .await
-                    .map_err(|e| {
-                        DomError::AttachmentFailed(format!(
-                            "DOM.setFileInputFiles (backendNodeId={backend_node_id}) failed: {e}"
-                        ))
-                    })?;
-                attached = true;
-            }
-        }
-        Err(e) if e.is_connection_fault() => {
-            return Err(DomError::Cdp(e));
-        }
-        Err(e) => {
-            intercept_error = Some(e.to_string());
-        }
-    }
-
-    if !attached {
-        for sel in &selectors.file_input {
-            if let Some(node_id) = cdp.query_selector_node_id(sel).await? {
-                cdp.set_file_input_files_by_node(node_id, &file_strings)
-                    .await
-                    .map_err(|e| {
-                        DomError::AttachmentFailed(format!(
-                            "DOM.setFileInputFiles (nodeId={node_id}) failed: {e}"
-                        ))
-                    })?;
-                attached = true;
-                break;
-            }
-        }
-    }
-
-    if !attached {
-        let msg = if let Some(err) = intercept_error {
-            format!(
-                "Page.setInterceptFileChooserDialog(true) failed ({err}) and no fallback file input element was found"
-            )
-        } else {
-            "could not locate Gemini Web upload button, file chooser, or file input element".into()
-        };
-        return Err(DomError::AttachmentFailed(msg));
-    }
-
-    let timeout_secs =
-        attach_timeout_sec.map_or_else(resolve_attach_timeout_secs, |secs| secs.clamp(1, 120));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    let expected_count = baseline_preview_count + files.len();
-
-    loop {
-        let status = probe_attachment_status(cdp, selectors).await?;
-        if !status.upload_error.is_empty() {
-            return Err(DomError::AttachmentFailed(format!(
-                "Gemini Web rejected attachment: {}",
-                status.upload_error
-            )));
-        }
-        if status.preview_count >= expected_count && !status.loading && status.images_ready {
-            return Ok(());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            return Err(DomError::AttachmentFailed(format!(
-                "timed out after {timeout_secs}s waiting for {} attachment preview(s) (baseline={baseline_preview_count}, observed_preview_count={}, loading={}, images_ready={})",
-                files.len(),
-                status.preview_count,
-                status.loading,
-                status.images_ready
-            )));
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
 }
 
 #[cfg(test)]

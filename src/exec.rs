@@ -11,12 +11,13 @@ use thiserror::Error;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::process::{CaptureMode, run_with_capture};
+use crate::process::{Capture, CaptureMode, run_with_capture};
 use crate::redact::{RedactionConfig, Redactor};
 use crate::sandbox::{ReadRootSpec, SandboxError, SandboxPath, strip_verbatim_prefix};
 use crate::write_fence::WriteFence;
 
-pub const MAX_EXEC_TIMEOUT_MS: u64 = 18_000;
+pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 18_000;
+pub const MAX_EXEC_TIMEOUT_MS: u64 = 300_000;
 const HEAD_BYTES: usize = 4096;
 const TAIL_BYTES: usize = 12 * 1024;
 
@@ -193,7 +194,7 @@ impl ExecResult {
 }
 
 fn default_timeout() -> u64 {
-    MAX_EXEC_TIMEOUT_MS
+    DEFAULT_EXEC_TIMEOUT_MS
 }
 fn default_response_bytes() -> usize {
     crate::tools::TOOL_RESPONSE_BYTES
@@ -292,6 +293,10 @@ impl AllowlistExecutor {
             write_fence,
             cargo_target_dir: None,
         })
+    }
+
+    pub fn max_timeout_ms(&self) -> u64 {
+        self.max_timeout_ms
     }
 
     pub fn max_response_bytes(&self) -> usize {
@@ -476,7 +481,7 @@ impl AllowlistExecutor {
         } else {
             ExecStatus::Fail
         };
-        let mut capture = OutputCapture::default();
+        let mut capture = Capture::with_head_tail(HEAD_BYTES, TAIL_BYTES);
         capture.push(proc_res.stdout.as_bytes());
         if !proc_res.stderr.is_empty() {
             if !proc_res.stdout.is_empty() && !proc_res.stdout.ends_with('\n') {
@@ -484,10 +489,11 @@ impl AllowlistExecutor {
             }
             capture.push(proc_res.stderr.as_bytes());
         }
+        let (output, _) = capture.finish();
         Ok(ExecResult {
             status,
             exit_code: proc_res.exit_code,
-            output: capture.render(),
+            output,
             redacted,
             elapsed_ms: u128::from(proc_res.duration_ms),
         })
@@ -677,35 +683,6 @@ fn validate_readonly_git(args: &[String]) -> Result<(), ExecError> {
         ));
     }
     Ok(())
-}
-
-#[derive(Default)]
-struct OutputCapture {
-    head: Vec<u8>,
-    tail: Vec<u8>,
-    total: usize,
-}
-
-impl OutputCapture {
-    fn push(&mut self, bytes: &[u8]) {
-        self.total = self.total.saturating_add(bytes.len());
-        let head_count = (HEAD_BYTES - self.head.len()).min(bytes.len());
-        self.head.extend_from_slice(&bytes[..head_count]);
-        self.tail.extend_from_slice(&bytes[head_count..]);
-        if self.tail.len() > TAIL_BYTES {
-            let excess = self.tail.len() - TAIL_BYTES;
-            self.tail.drain(..excess);
-        }
-    }
-
-    fn render(self) -> String {
-        let mut bytes = self.head;
-        if self.total > HEAD_BYTES + TAIL_BYTES {
-            bytes.extend_from_slice(b"\n...[output truncated; first 4KiB + last 12KiB]...\n");
-        }
-        bytes.extend_from_slice(&self.tail);
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
 }
 
 #[cfg(test)]
@@ -1008,24 +985,30 @@ mod tests {
     }
 
     #[test]
-    fn config_cannot_raise_the_18_second_hard_limit() {
+    fn config_respects_custom_timeout_and_clamps_to_max_limit() {
         let (_temp, root, path) = config(
             "max_timeout_ms=60000\n[presets.version]\nprogram='rustc'\nfixed_args=['--version']\n",
         );
         let executor = AllowlistExecutor::load(&root, path).unwrap();
-        assert_eq!(executor.max_timeout_ms, 18_000);
+        assert_eq!(executor.max_timeout_ms(), 60_000);
+
+        let (_temp2, root2, path2) = config(
+            "max_timeout_ms=999999\n[presets.version]\nprogram='rustc'\nfixed_args=['--version']\n",
+        );
+        let clamped = AllowlistExecutor::load(&root2, path2).unwrap();
+        assert_eq!(clamped.max_timeout_ms(), MAX_EXEC_TIMEOUT_MS);
     }
 
     #[test]
     fn retains_exact_head_and_tail_with_bounded_memory() {
-        let mut capture = OutputCapture::default();
+        let mut capture = Capture::with_head_tail(HEAD_BYTES, TAIL_BYTES);
         capture.push(&vec![b'A'; HEAD_BYTES]);
         capture.push(&vec![b'B'; 30_000]);
         capture.push(&vec![b'Z'; TAIL_BYTES]);
-        assert_eq!(capture.head.len() + capture.tail.len(), 16384);
-        let output = capture.render();
+        let (output, omitted) = capture.finish();
+        assert_eq!(omitted, 30_000);
         assert!(output.starts_with(&"A".repeat(HEAD_BYTES)));
-        assert!(output.contains("output truncated"));
+        assert!(output.contains("30000 bytes omitted"));
         assert!(output.ends_with(&"Z".repeat(TAIL_BYTES)));
     }
 

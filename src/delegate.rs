@@ -18,14 +18,9 @@ mod tests;
 pub use batch::{
     BatchCliOptions, BatchDefaults, BatchDelegateReport, BatchItemCompact, BatchManifest,
     BatchTaskItem, StringOrVec, aggregate_batch_exit_code, batch_exit_code_priority,
-    run_delegate_batch, serialize_bounded_batch_json,
 };
-pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions, run_doctor};
-pub use report::update_managed_full_report;
-pub use report::{
-    DelegateReport, FactualTaskState, FullDelegateReport, compute_factual_state,
-    serialize_bounded_json,
-};
+pub use doctor::{DoctorCheck, DoctorCheckStatus, DoctorFormat, DoctorOptions};
+pub use report::{DelegateReport, FactualTaskState, FullDelegateReport, compute_factual_state};
 pub use review::{CrossReviewSummary, parse_review_findings};
 pub use session::{HealthResponse, TaskEnvelope, WorkspacePreflight, is_specific_gemini_chat_url};
 pub use supervisor::{
@@ -42,14 +37,13 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::cdp::{CdpClient, CdpTarget, list_targets};
-use crate::gemini_dom::{DomSelectors, PageProbe, probe_page};
+use crate::gemini_dom::{DomSelectors, PageProbe};
 use crate::local_http::{LocalHttpError, delete_json, get_json, post_json};
 use crate::runtime_state::validate_task_id;
 use crate::sandbox::strip_verbatim_prefix;
 use crate::task_bus::{TaskStatus, TaskTemplate};
 use crate::workspace::validate_workspace_alias;
 
-use report::emit_report;
 use session::classify_http_error;
 
 pub(crate) const GEMINI_APP_URL: &str = "https://gemini.google.com/app";
@@ -313,7 +307,7 @@ pub async fn probe_cdp_status(
         && let Some(ws_url) = &tab.web_socket_debugger_url
     {
         match CdpClient::connect(ws_url, Duration::from_secs(5)).await {
-            Ok(cdp) => match probe_page(&cdp, &selectors).await {
+            Ok(cdp) => match selectors.probe_page(&cdp).await {
                 Ok(probe) => probe_result = Some(probe),
                 Err(err) => probe_error = Some(err.to_string()),
             },
@@ -387,34 +381,36 @@ pub async fn run_task_cancel(port: u16, task_id: &str, abort_inflight: bool) -> 
     }
 }
 
-pub async fn run_task_submit(port: u16, opts: TaskSubmitOptions) -> i32 {
-    match post_json::<Value>(
-        port,
-        "/local/tasks",
-        &json!({
-            "prompt": opts.prompt,
-            "constraints": opts.constraints,
-            "acceptance_criteria": opts.acceptance_criteria,
-            "acceptance_commands": opts.acceptance_commands,
-            "acceptance_cwd": opts.acceptance_cwd,
-            "acceptance_timeout_sec": opts.acceptance_timeout_sec,
-            "max_acceptance_retries": opts.max_acceptance_retries,
-            "template": opts.template,
-            "context_files": opts.context_files,
-            "review_feedback": opts.review_feedback,
-            "force": opts.force,
-        }),
-        Duration::from_secs(5),
-    )
-    .await
-    {
-        Ok(val) => {
-            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
-            0
-        }
-        Err(err) => {
-            eprintln!("geminix task submit: {err}");
-            1
+impl TaskSubmitOptions {
+    pub async fn submit(self, port: u16) -> i32 {
+        match post_json::<Value>(
+            port,
+            "/local/tasks",
+            &json!({
+                "prompt": self.prompt,
+                "constraints": self.constraints,
+                "acceptance_criteria": self.acceptance_criteria,
+                "acceptance_commands": self.acceptance_commands,
+                "acceptance_cwd": self.acceptance_cwd,
+                "acceptance_timeout_sec": self.acceptance_timeout_sec,
+                "max_acceptance_retries": self.max_acceptance_retries,
+                "template": self.template,
+                "context_files": self.context_files,
+                "review_feedback": self.review_feedback,
+                "force": self.force,
+            }),
+            Duration::from_secs(5),
+        )
+        .await
+        {
+            Ok(val) => {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                0
+            }
+            Err(err) => {
+                eprintln!("geminix task submit: {err}");
+                1
+            }
         }
     }
 }
@@ -572,17 +568,19 @@ pub async fn run_workspace_default(port: u16, name: &str) -> i32 {
     }
 }
 
-pub fn emit_error_json(err: &DelegateError) -> String {
-    let mut value = json!({
-        "ok": false,
-        "exit_code": err.kind.exit_code(),
-        "reason": err.kind.reason(),
-        "detail": err.message,
-    });
-    if let Some(retry) = err.retry_after_sec {
-        value["retry_after_sec"] = retry.into();
+impl DelegateError {
+    pub fn to_error_json(&self) -> String {
+        let mut value = json!({
+            "ok": false,
+            "exit_code": self.kind.exit_code(),
+            "reason": self.kind.reason(),
+            "detail": self.message,
+        });
+        if let Some(retry) = self.retry_after_sec {
+            value["retry_after_sec"] = retry.into();
+        }
+        value.to_string()
     }
-    value.to_string()
 }
 
 pub async fn run_delegate_check_only(
@@ -603,16 +601,15 @@ pub async fn run_delegate_check_only(
                 );
                 eprintln!("geminix delegate: {}", err.message);
                 if format == OutputFormat::Json {
-                    println!("{}", emit_error_json(&err));
+                    println!("{}", err.to_error_json());
                 }
                 return err.kind.exit_code();
             }
         },
     };
     let result = async {
-        let health = session::check_gateway_health(port).await?;
-        session::preflight_workspace(
-            &health,
+        let health = HealthResponse::fetch(port).await?;
+        health.preflight_workspace(
             Some(&resolved_target),
             auto_switch_workspace,
             allow_cross_root,
@@ -630,7 +627,7 @@ pub async fn run_delegate_check_only(
         Err(err) => {
             eprintln!("geminix delegate: {}", err.message);
             if format == OutputFormat::Json {
-                println!("{}", emit_error_json(&err));
+                println!("{}", err.to_error_json());
             }
             err.kind.exit_code()
         }
@@ -669,26 +666,61 @@ fn parse_gateway_delegate_error(err: &LocalHttpError, fallback_ctx: &str) -> Del
     classify_http_error(err, fallback_ctx)
 }
 
-pub(super) async fn execute_delegate_via_gateway(
-    opts: DelegateOptions,
-) -> Result<Option<DelegateReport>, DelegateError> {
-    let start_req = DelegateStartRequest::from_delegate_options(&opts)?;
-    let ready_sec = start_req.ready_timeout_sec.unwrap_or(60).clamp(1, 300);
-    let attach_sec = start_req.attach_timeout_sec.unwrap_or(30).clamp(1, 120);
-    let phase1_http_timeout = Duration::from_secs(ready_sec * 2 + attach_sec * 2 + 90);
+impl DelegateOptions {
+    pub(super) async fn execute_via_gateway(self) -> Result<Option<DelegateReport>, DelegateError> {
+        let start_req = DelegateStartRequest::from_delegate_options(&self)?;
+        let ready_sec = start_req.ready_timeout_sec.unwrap_or(60).clamp(1, 300);
+        let attach_sec = start_req.attach_timeout_sec.unwrap_or(30).clamp(1, 120);
+        let phase1_http_timeout = Duration::from_secs(ready_sec * 2 + attach_sec * 2 + 90);
 
-    let req_payload = serde_json::to_value(&start_req)
-        .map_err(|err| DelegateError::new(DelegateErrorKind::LocalError, err.to_string()))?;
-    let started = post_json::<DelegateStartResponse>(
-        opts.port,
-        "/local/delegate",
-        &req_payload,
-        phase1_http_timeout,
-    )
-    .await
-    .map_err(|err| parse_gateway_delegate_error(&err, "starting delegated task"))?;
+        let req_payload = serde_json::to_value(&start_req)
+            .map_err(|err| DelegateError::new(DelegateErrorKind::LocalError, err.to_string()))?;
+        let started = post_json::<DelegateStartResponse>(
+            self.port,
+            "/local/delegate",
+            &req_payload,
+            phase1_http_timeout,
+        )
+        .await
+        .map_err(|err| parse_gateway_delegate_error(&err, "starting delegated task"))?;
 
-    if let Some(report) = started.delegate_report {
+        if let Some(report) = started.delegate_report {
+            if report.status == TaskStatus::NeedsHuman
+                && report.blockers.iter().any(|b| b.contains("Allow/Deny"))
+            {
+                eprintln!(
+                    "\x07[GemiNix] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny."
+                );
+            }
+            return Ok(Some(report));
+        }
+
+        if self.detach {
+            println!(
+                "{}",
+                json!({
+                    "task_id": started.task_id,
+                    "status": started.status,
+                    "target_id": started.target_id,
+                    "session_url": started.session_url,
+                    "isolation_branch": started.isolation_branch,
+                    "report_path": started.report_path,
+                })
+            );
+            return Ok(None);
+        }
+
+        let total_wait_sec = self
+            .timeout_sec
+            .saturating_add(if self.cross_review {
+                self.review_timeout_sec
+            } else {
+                0
+            })
+            .saturating_add(120)
+            .clamp(10, 86_400);
+        let report =
+            wait_for_task_report(self.port, &started.task_id, total_wait_sec, true).await?;
         if report.status == TaskStatus::NeedsHuman
             && report.blockers.iter().any(|b| b.contains("Allow/Deny"))
         {
@@ -696,42 +728,27 @@ pub(super) async fn execute_delegate_via_gateway(
                 "\x07[GemiNix] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny."
             );
         }
-        return Ok(Some(report));
+        Ok(Some(report))
     }
 
-    if opts.detach {
-        println!(
-            "{}",
-            json!({
-                "task_id": started.task_id,
-                "status": started.status,
-                "target_id": started.target_id,
-                "session_url": started.session_url,
-                "isolation_branch": started.isolation_branch,
-                "report_path": started.report_path,
-            })
-        );
-        return Ok(None);
+    pub async fn run(self) -> i32 {
+        let format = self.format;
+        let max_stdout_bytes = self.max_stdout_bytes;
+        match self.execute_via_gateway().await {
+            Ok(Some(report)) => {
+                report.emit(format, max_stdout_bytes);
+                report.exit_code
+            }
+            Ok(None) => EXIT_COMPLETED,
+            Err(err) => {
+                eprintln!("geminix delegate: {}", err.message);
+                if format == OutputFormat::Json {
+                    println!("{}", err.to_error_json());
+                }
+                err.kind.exit_code()
+            }
+        }
     }
-
-    let total_wait_sec = opts
-        .timeout_sec
-        .saturating_add(if opts.cross_review {
-            opts.review_timeout_sec
-        } else {
-            0
-        })
-        .saturating_add(120)
-        .clamp(10, 86_400);
-    let report = wait_for_task_report(opts.port, &started.task_id, total_wait_sec, true).await?;
-    if report.status == TaskStatus::NeedsHuman
-        && report.blockers.iter().any(|b| b.contains("Allow/Deny"))
-    {
-        eprintln!(
-            "\x07[GemiNix] Action required: Gemini Web is showing an Allow/Deny approval card. Switch to the debug Chrome window to approve or deny."
-        );
-    }
-    Ok(Some(report))
 }
 
 async fn wait_for_task_report(
@@ -824,35 +841,16 @@ async fn wait_for_task_report(
 pub async fn run_wait(port: u16, id: &str, timeout: u64, format: OutputFormat) -> i32 {
     match wait_for_task_report(port, id, timeout, false).await {
         Ok(report) => {
-            emit_report(&report, format, MAX_COMPACT_REPORT_BYTES - 1);
+            report.emit(format, MAX_COMPACT_REPORT_BYTES - 1);
             report.exit_code
         }
         Err(error) => {
             if format == OutputFormat::Json {
-                println!("{}", emit_error_json(&error));
+                println!("{}", error.to_error_json());
             } else {
                 eprintln!("geminix wait: {}", error.message);
             }
             error.kind.exit_code()
-        }
-    }
-}
-
-pub async fn run_delegate(opts: DelegateOptions) -> i32 {
-    let format = opts.format;
-    let max_stdout_bytes = opts.max_stdout_bytes;
-    match execute_delegate_via_gateway(opts).await {
-        Ok(Some(report)) => {
-            emit_report(&report, format, max_stdout_bytes);
-            report.exit_code
-        }
-        Ok(None) => EXIT_COMPLETED,
-        Err(err) => {
-            eprintln!("geminix delegate: {}", err.message);
-            if format == OutputFormat::Json {
-                println!("{}", emit_error_json(&err));
-            }
-            err.kind.exit_code()
         }
     }
 }

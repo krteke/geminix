@@ -8,17 +8,17 @@ use clap::Parser;
 use geminix::browser::{BrowserOutputFormat, BrowserStartOptions, run_browser_start};
 use geminix::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DelegateSupervisor,
-    DoctorFormat, DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json,
-    parse_web_model_candidates, run_delegate, run_delegate_batch, run_delegate_check_only,
-    run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
+    DoctorFormat, DoctorOptions, OutputFormat, TaskSubmitOptions, parse_web_model_candidates,
+    run_delegate_check_only, run_probe_cdp, run_task_cancel, run_task_status, run_wait,
     run_workspace_add, run_workspace_default, run_workspace_get, run_workspace_list,
     run_workspace_remove, run_workspace_set,
 };
 use geminix::exec::AllowlistExecutor;
 use geminix::guard::ExecutionGuard;
 use geminix::install_rule::{InstallRuleOptions, run_install_rule};
+use geminix::logging::{self, LogMode};
 use geminix::paths::{AppPathOverrides, AppPaths};
-use geminix::tools::{AgentTools, McpServer, ToolOptions, tool_definitions_with_options};
+use geminix::tools::{AgentTools, McpServer, ToolOptions};
 use geminix::workspace::{WorkspaceRegistry, WorkspaceSpec};
 use tokio_util::sync::CancellationToken;
 
@@ -132,12 +132,6 @@ async fn run(cli: Cli) -> AppResult<()> {
         .map_err(io::Error::other)?;
     let mut protected_paths = vec![allowlist.clone(), key_file.clone()];
     protected_paths.extend(paths.protected_dirs());
-    for base in [&allowlist, &key_file] {
-        if let Some(parent) = base.parent() {
-            protected_paths.push(parent.join("current-mcp-url.txt"));
-            protected_paths.push(parent.join(".runtime"));
-        }
-    }
     // Safe-by-default: shell_exec, delegate, read_image, and unrestricted_fs are on only when allowlist or CLI opts in.
     let tools = AgentTools::new_with_paths(
         &root,
@@ -163,6 +157,10 @@ async fn run(cli: Cli) -> AppResult<()> {
     };
     let listener = bind_loopback_listener(&cli.host, cli.port).await?;
     let address = listener.local_addr()?;
+    let log_file = logging::init(
+        LogMode::Gateway,
+        Some(&paths.gateway_log_file(address.port())),
+    );
     let key = load_key(&key_file, cli.rotate_key)?;
     let tools = tools.with_redaction(cli.no_redact, Some(key.as_str()))?;
     let runtime = if enable_delegate {
@@ -250,29 +248,19 @@ async fn run(cli: Cli) -> AppResult<()> {
         shutdown.clone(),
     );
     if unrestricted_fs {
-        eprintln!(
-            "WARNING: geminix --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and secret.key remain protected)"
+        tracing::warn!(
+            "geminix --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and secret.key remain protected)"
         );
     }
-    eprintln!(
-        "geminix listening on {address}; tools={}; workspaces={}; shell_exec={}; delegate={}; fs_mode={}; stateless Streamable HTTP; private path redacted",
-        tool_definitions_with_options(tool_options).len(),
-        registry.len(),
-        if allow_shell_exec {
-            "enabled"
-        } else {
-            "disabled"
-        },
-        if enable_delegate {
-            "enabled"
-        } else {
-            "disabled"
-        },
-        if unrestricted_fs {
-            "unrestricted"
-        } else {
-            "sandbox"
-        },
+    tracing::info!(
+        %address,
+        tools = tool_options.definitions().len(),
+        workspaces = registry.len(),
+        shell_exec = allow_shell_exec,
+        delegate = enable_delegate,
+        fs_mode = if unrestricted_fs { "unrestricted" } else { "sandbox" },
+        log_file = %log_file.as_deref().map_or_else(|| "stderr-only".to_owned(), |p| p.display().to_string()),
+        "geminix gateway listening (stateless Streamable HTTP; private path redacted)"
     );
     axum::serve(
         listener,
@@ -280,6 +268,7 @@ async fn run(cli: Cli) -> AppResult<()> {
     )
     .with_graceful_shutdown(async move {
         let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("received ctrl-c; cancelling active calls and shutting down gateway");
         guard.cancel_all();
         shutdown.cancel();
     })
@@ -290,6 +279,15 @@ async fn run(cli: Cli) -> AppResult<()> {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    match &cli.command {
+        Some(Commands::McpControl { .. }) => {
+            logging::init(LogMode::McpControl, None);
+        }
+        Some(_) => {
+            logging::init(LogMode::Cli, None);
+        }
+        None => {}
+    }
     match cli.command {
         Some(Commands::Wait {
             task_id,
@@ -326,7 +324,7 @@ async fn main() {
                     let err = DelegateError::new(DelegateErrorKind::LocalError, error.to_string());
                     eprintln!("geminix delegate: {}", err.message);
                     if format == OutputFormat::Json {
-                        println!("{}", emit_error_json(&err));
+                        println!("{}", err.to_error_json());
                     }
                     std::process::exit(1);
                 }
@@ -350,9 +348,9 @@ async fn main() {
             };
             let review_model_candidates = parse_web_model_candidates(&args.review_models);
             if args.isolate {
-                eprintln!(
-                    "geminix isolate: the checkout uses {}; it excludes uncommitted workspace changes.",
-                    args.base_ref.as_deref().unwrap_or("HEAD")
+                tracing::info!(
+                    base_ref = args.base_ref.as_deref().unwrap_or("HEAD"),
+                    "isolate checkout excludes uncommitted workspace changes"
                 );
             }
             let managed =
@@ -371,7 +369,7 @@ async fn main() {
                         .saturating_add(60),
                     worker_pid: (!args.detach).then(std::process::id),
                 });
-            let code = run_delegate(DelegateOptions {
+            let code = DelegateOptions {
                 prompt,
                 constraints: args.constraints,
                 acceptance_criteria: args.acceptance_criteria,
@@ -415,7 +413,8 @@ async fn main() {
                 allowed_write_globs: args.allowed_write_globs,
                 forbidden_paths: args.forbidden_paths,
                 lease_owner: None,
-            })
+            }
+            .run()
             .await;
             std::process::exit(code);
         }
@@ -442,7 +441,7 @@ async fn main() {
                 );
                 eprintln!("geminix delegate-batch: {}", err.message);
                 if format == OutputFormat::Json {
-                    println!("{}", emit_error_json(&err));
+                    println!("{}", err.to_error_json());
                 }
                 std::process::exit(1);
             };
@@ -461,7 +460,7 @@ async fn main() {
             } else {
                 Vec::new()
             };
-            let code = run_delegate_batch(BatchCliOptions {
+            let code = BatchCliOptions {
                 batch_file,
                 port: args.port,
                 cdp_port: args.cdp_port,
@@ -476,7 +475,8 @@ async fn main() {
                 target_dir: args.target_dir,
                 auto_switch_workspace: args.auto_switch_workspace,
                 allow_cross_root: args.allow_cross_root,
-            })
+            }
+            .run()
             .await;
             std::process::exit(code);
         }
@@ -501,13 +501,14 @@ async fn main() {
                 DoctorCliFormat::Text => DoctorFormat::Text,
                 DoctorCliFormat::Json => DoctorFormat::Json,
             };
-            let code = run_doctor(DoctorOptions {
+            let code = DoctorOptions {
                 port: args.port,
                 cdp_port: args.cdp_port,
                 selectors_path: args.selectors,
                 format,
                 skip_cdp: args.skip_cdp,
-            })
+            }
+            .run()
             .await;
             std::process::exit(code);
         }
@@ -581,22 +582,20 @@ async fn main() {
                     force,
                 } => match resolve_prompt(task_file, prompt) {
                     Ok(p) => {
-                        run_task_submit(
-                            port,
-                            TaskSubmitOptions {
-                                prompt: p,
-                                constraints,
-                                acceptance_criteria,
-                                acceptance_commands,
-                                acceptance_cwd,
-                                acceptance_timeout_sec,
-                                max_acceptance_retries,
-                                template,
-                                context_files,
-                                review_feedback,
-                                force,
-                            },
-                        )
+                        TaskSubmitOptions {
+                            prompt: p,
+                            constraints,
+                            acceptance_criteria,
+                            acceptance_commands,
+                            acceptance_cwd,
+                            acceptance_timeout_sec,
+                            max_acceptance_retries,
+                            template,
+                            context_files,
+                            review_feedback,
+                            force,
+                        }
+                        .submit(port)
                         .await
                     }
                     Err(error) => {

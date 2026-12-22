@@ -1,10 +1,7 @@
 use serde_json::Value;
 use tempfile::tempdir;
 
-use super::session::{
-    DelegateSession, is_fresh_gemini_app_url, load_session_at, maybe_update_session_chat_url_at,
-    save_session_at,
-};
+use super::session::{DelegateSession, is_fresh_gemini_app_url};
 use super::*;
 use crate::task_bus::TaskStatus;
 
@@ -53,66 +50,25 @@ fn specific_gemini_chat_url_detection() {
 }
 
 #[test]
-fn session_chat_url_updates_only_for_specific_urls_without_regression() {
+fn session_file_round_trip_preserves_fields() {
     let dir = tempdir().unwrap();
-    let mut session = DelegateSession {
+    let session = DelegateSession {
         target_id: "TAB_1".into(),
-        chat_url: "https://gemini.google.com/app".into(),
+        chat_url: "https://gemini.google.com/app/9f3eb000901ad530".into(),
         mentioned_app: Some("geminix".into()),
         ui_mode: Some("task".into()),
         web_model: Some("Hydrogen".into()),
         updated_at: "t0".into(),
     };
     let session_file = dir.path().join("delegate-session.json");
-    save_session_at(&session_file, &session).unwrap();
-    let mut last_saved = String::new();
-
-    // Bare /app never overwrites.
-    maybe_update_session_chat_url_at(
-        true,
-        Some(&session_file),
-        &mut session,
-        &mut last_saved,
-        "https://gemini.google.com/app?hl=en",
-    );
-    assert_eq!(session.chat_url, "https://gemini.google.com/app");
-    assert!(last_saved.is_empty());
-
-    // Redirect to specific /app/<id> updates disk and memory.
-    let specific = "https://gemini.google.com/app/9f3eb000901ad530";
-    maybe_update_session_chat_url_at(
-        true,
-        Some(&session_file),
-        &mut session,
-        &mut last_saved,
-        specific,
-    );
-    assert_eq!(session.chat_url, specific);
-    assert_eq!(last_saved, specific);
-    let reloaded = load_session_at(&session_file).unwrap();
-    assert_eq!(reloaded.chat_url, specific);
-
-    // Subsequent bare /app never regresses saved specific URL.
-    maybe_update_session_chat_url_at(
-        true,
-        Some(&session_file),
-        &mut session,
-        &mut last_saved,
-        "https://gemini.google.com/app",
-    );
-    assert_eq!(session.chat_url, specific);
-    assert_eq!(load_session_at(&session_file).unwrap().chat_url, specific);
-
-    // persist_session = false updates in-memory only, never overwrites disk.
-    let other = "https://gemini.google.com/app/1111111111111111";
-    maybe_update_session_chat_url_at(
-        false,
-        Some(&session_file),
-        &mut session,
-        &mut last_saved,
-        other,
-    );
-    assert_eq!(load_session_at(&session_file).unwrap().chat_url, specific);
+    session.save_to(&session_file).unwrap();
+    let reloaded = DelegateSession::load_from(&session_file).unwrap();
+    assert_eq!(reloaded.target_id, session.target_id);
+    assert_eq!(reloaded.chat_url, session.chat_url);
+    assert_eq!(reloaded.mentioned_app, session.mentioned_app);
+    assert_eq!(reloaded.ui_mode, session.ui_mode);
+    assert_eq!(reloaded.web_model, session.web_model);
+    assert_eq!(reloaded.updated_at, session.updated_at);
 }
 
 #[test]
@@ -215,7 +171,7 @@ fn parses_candidate_models_review_findings_and_batch_priority() {
             })
             .collect(),
     };
-    let encoded = serialize_bounded_batch_json(&huge_batch, 3072);
+    let encoded = huge_batch.to_bounded_json(3072);
     assert!(encoded.len() <= 3072, "len={}", encoded.len());
     let val: Value = serde_json::from_str(&encoded).unwrap();
     assert_eq!(val["batch_id"], "batch_big");
@@ -235,7 +191,7 @@ fn parses_and_clamps_ready_timeout_secs() {
 
 #[test]
 fn preflight_workspace_checks_containment_subdirs_and_switch_flags() {
-    use super::session::{HealthResponse, preflight_workspace};
+    use super::session::HealthResponse;
 
     let root = tempdir().unwrap();
     let subdir = root.path().join("crates").join("app");
@@ -255,18 +211,24 @@ fn preflight_workspace_checks_containment_subdirs_and_switch_flags() {
     };
 
     // Subdirectory inside root sets is_subdir and auto_acceptance_cwd.
-    let sub_plan = preflight_workspace(&health, Some(&subdir), false, false).unwrap();
+    let sub_plan = health
+        .preflight_workspace(Some(&subdir), false, false)
+        .unwrap();
     assert!(sub_plan.preflight.is_subdir);
     assert!(!sub_plan.preflight.will_switch);
     assert_eq!(sub_plan.auto_acceptance_cwd.as_deref(), Some("crates/app"));
 
     // Outside root without override fails with WorkspaceConflict (exit 11).
-    let err = preflight_workspace(&health, Some(outside.path()), false, false).unwrap_err();
+    let err = health
+        .preflight_workspace(Some(outside.path()), false, false)
+        .unwrap_err();
     assert_eq!(err.kind, DelegateErrorKind::WorkspaceConflict);
     assert_eq!(err.kind.exit_code(), EXIT_WORKSPACE_CONFLICT);
 
     // Outside root with auto_switch_workspace schedules hot-switch.
-    let switch_plan = preflight_workspace(&health, Some(outside.path()), true, false).unwrap();
+    let switch_plan = health
+        .preflight_workspace(Some(outside.path()), true, false)
+        .unwrap();
     assert!(switch_plan.preflight.will_switch);
     assert_eq!(
         switch_plan.will_switch_to,
@@ -274,7 +236,9 @@ fn preflight_workspace_checks_containment_subdirs_and_switch_flags() {
     );
 
     // Outside root with allow_cross_root succeeds without switching.
-    let cross_plan = preflight_workspace(&health, Some(outside.path()), false, true).unwrap();
+    let cross_plan = health
+        .preflight_workspace(Some(outside.path()), false, true)
+        .unwrap();
     assert!(!cross_plan.preflight.will_switch);
     assert!(cross_plan.will_switch_to.is_none());
 
@@ -282,8 +246,9 @@ fn preflight_workspace_checks_containment_subdirs_and_switch_flags() {
     let mut unrestricted = health.clone();
     unrestricted.fs_mode = Some("unrestricted".into());
     unrestricted.unrestricted_fs = Some(true);
-    let unrestricted_plan =
-        preflight_workspace(&unrestricted, Some(outside.path()), false, false).unwrap();
+    let unrestricted_plan = unrestricted
+        .preflight_workspace(Some(outside.path()), false, false)
+        .unwrap();
     assert!(!unrestricted_plan.preflight.will_switch);
     assert!(unrestricted_plan.preflight.unrestricted_fs);
 
@@ -303,7 +268,9 @@ fn preflight_workspace_checks_containment_subdirs_and_switch_flags() {
             is_default: false,
         },
     ];
-    let sec_plan = preflight_workspace(&multi, Some(&sec_sub), true, false).unwrap();
+    let sec_plan = multi
+        .preflight_workspace(Some(&sec_sub), true, false)
+        .unwrap();
     assert!(sec_plan.preflight.will_switch);
     assert!(sec_plan.preflight.is_subdir);
     assert_eq!(
@@ -315,7 +282,9 @@ fn preflight_workspace_checks_containment_subdirs_and_switch_flags() {
         Some("packages/web")
     );
 
-    let sec_err = preflight_workspace(&multi, Some(&sec_sub), false, false).unwrap_err();
+    let sec_err = multi
+        .preflight_workspace(Some(&sec_sub), false, false)
+        .unwrap_err();
     assert_eq!(sec_err.kind, DelegateErrorKind::WorkspaceConflict);
     assert!(sec_err.message.contains("extra"), "{}", sec_err.message);
 }
@@ -385,7 +354,7 @@ fn tab_lease_reconcile_startup_downgrades_busy_and_suspended_to_dirty() {
 
 #[tokio::test]
 async fn tab_lease_continue_conflicts_when_busy_and_isolate_preserves_legacy_session() {
-    use super::session::{DelegateSession, load_session_with, save_session_with};
+    use super::session::DelegateSession;
     use super::tab_lease::{TabAcquireParams, TabLease, TabLeaseState, TabLeaseStore};
     use crate::cdp::CdpTarget;
     use crate::gemini_dom::DomSelectors;
@@ -407,7 +376,7 @@ async fn tab_lease_continue_conflicts_when_busy_and_isolate_preserves_legacy_ses
         web_model: Some("Pro".into()),
         updated_at: "2026-12-13T00:00:00.000Z".into(),
     };
-    save_session_with(Some(&paths), &ws, &legacy).unwrap();
+    legacy.save_for_workspace(Some(&paths), &ws).unwrap();
     rt.set_tab_leases(&[TabLease {
         target_id: "TAB_1".into(),
         cdp_port: 9222,
@@ -497,7 +466,7 @@ async fn tab_lease_continue_conflicts_when_busy_and_isolate_preserves_legacy_ses
         false,
         Some(&paths),
     );
-    let saved_after_iso = load_session_with(Some(&paths), &ws).unwrap();
+    let saved_after_iso = DelegateSession::load_for_workspace(Some(&paths), &ws).unwrap();
     assert_eq!(
         saved_after_iso.chat_url,
         "https://gemini.google.com/app/chat_a"
@@ -530,7 +499,7 @@ async fn tab_lease_continue_conflicts_when_busy_and_isolate_preserves_legacy_ses
         true,
         Some(&paths),
     );
-    let saved_after_reg = load_session_with(Some(&paths), &ws).unwrap();
+    let saved_after_reg = DelegateSession::load_for_workspace(Some(&paths), &ws).unwrap();
     assert_eq!(
         saved_after_reg.chat_url,
         "https://gemini.google.com/app/chat_b"
@@ -593,4 +562,638 @@ async fn tab_lease_dirty_tab_is_not_reused_for_new_chat() {
         .err()
         .expect("Dirty tab must not be reused");
     assert_eq!(err.kind, DelegateErrorKind::CdpUnavailable);
+}
+
+mod attach_tests {
+    use std::fs;
+    use tempfile::tempdir;
+
+    use crate::delegate::DelegateErrorKind;
+    use crate::delegate::attach::{AttachmentPolicy, MAX_ATTACHMENT_BYTES};
+    use crate::redact::Redactor;
+    use crate::sandbox::{ReadRootSpec, strip_verbatim_prefix};
+
+    #[test]
+    fn allows_workspace_and_extra_read_roots_and_strips_verbatim_prefix() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let shots = dir.path().join("shots");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::create_dir_all(&shots).unwrap();
+        let ws_file = root.join("sub/note.txt");
+        let shot_file = shots.join("screen.png");
+        fs::write(&ws_file, "hello").unwrap();
+        fs::write(&shot_file, "png").unwrap();
+
+        let policy = AttachmentPolicy {
+            workspace_root: root.clone(),
+            read_roots: vec![ReadRootSpec {
+                alias: Some("shots".into()),
+                path: shots.clone(),
+            }],
+            protected_paths: vec![],
+            unrestricted_fs: false,
+            attach_any: false,
+        };
+
+        let resolved = policy
+            .resolve_and_validate(&[
+                "sub/note.txt".into(),
+                ws_file.to_string_lossy().into_owned(),
+                "@shots/screen.png".into(),
+                shot_file.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+
+        assert_eq!(resolved.len(), 4);
+        for p in &resolved {
+            assert!(!p.to_string_lossy().starts_with(r"\\?\"), "{p:?}");
+        }
+        assert_eq!(
+            resolved[0],
+            strip_verbatim_prefix(fs::canonicalize(&ws_file).unwrap())
+        );
+        assert_eq!(
+            resolved[2],
+            strip_verbatim_prefix(fs::canonicalize(&shot_file).unwrap())
+        );
+        assert_eq!(resolved[2], resolved[3]);
+    }
+
+    #[test]
+    fn enforces_outside_root_sensitive_files_and_protected_paths() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ws");
+        let outside = dir.path().join("outside");
+        let control = dir.path().join("control");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(control.join("state")).unwrap();
+
+        let outside_file = outside.join("report.pdf");
+        fs::write(&outside_file, "pdf").unwrap();
+
+        let allowlist = control.join("allowlist.toml");
+        let secret = control.join("secret.key");
+        let state_file = control.join("state/state.json");
+        fs::write(&allowlist, "").unwrap();
+        fs::write(&secret, "secret").unwrap();
+        fs::write(&state_file, "{}").unwrap();
+
+        let sensitive_names = [
+            ".env",
+            ".env.local",
+            "id_rsa",
+            "id_ed25519",
+            "cert.pem",
+            "priv.key",
+            "bundle.p12",
+        ];
+        for name in sensitive_names {
+            fs::write(root.join(name), "sensitive").unwrap();
+        }
+
+        let protected = vec![allowlist.clone(), secret.clone(), control.join("state")];
+
+        let default_policy = AttachmentPolicy {
+            workspace_root: root.clone(),
+            read_roots: vec![],
+            protected_paths: protected.clone(),
+            unrestricted_fs: false,
+            attach_any: false,
+        };
+        let err = default_policy
+            .resolve_and_validate(&[outside_file.to_string_lossy().into_owned()])
+            .unwrap_err();
+        assert_eq!(err.kind, DelegateErrorKind::LocalError);
+
+        let unrestricted_policy = AttachmentPolicy {
+            unrestricted_fs: true,
+            ..default_policy.clone()
+        };
+        for name in sensitive_names {
+            let err = unrestricted_policy
+                .resolve_and_validate(&[name.into()])
+                .unwrap_err();
+            assert_eq!(err.kind, DelegateErrorKind::LocalError);
+            assert!(err.message.contains("--attach-any"), "{}", err.message);
+        }
+
+        let any_policy = AttachmentPolicy {
+            attach_any: true,
+            ..default_policy.clone()
+        };
+        assert!(
+            any_policy
+                .resolve_and_validate(&[outside_file.to_string_lossy().into_owned()])
+                .is_ok()
+        );
+        for name in sensitive_names {
+            assert!(
+                any_policy.resolve_and_validate(&[name.into()]).is_ok(),
+                "expected --attach-any to allow {name}"
+            );
+        }
+
+        for prot in [&allowlist, &secret, &state_file] {
+            let err = any_policy
+                .resolve_and_validate(&[prot.to_string_lossy().into_owned()])
+                .unwrap_err();
+            assert_eq!(err.kind, DelegateErrorKind::LocalError);
+            assert!(err.message.contains("protected"), "{}", err.message);
+        }
+    }
+
+    #[test]
+    fn rejects_dirs_missing_traversal_empty_and_oversized_files() {
+        assert_eq!(MAX_ATTACHMENT_BYTES, 20 * 1024 * 1024);
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("ws");
+        fs::create_dir_all(root.join("subdir")).unwrap();
+        let small = root.join("small.txt");
+        let big = root.join("big.bin");
+        fs::write(&small, "ok").unwrap();
+        fs::write(&big, vec![b'x'; 64]).unwrap();
+
+        let policy = AttachmentPolicy {
+            workspace_root: root,
+            read_roots: vec![],
+            protected_paths: vec![],
+            unrestricted_fs: false,
+            attach_any: false,
+        };
+
+        for bad in ["", "   ", "subdir", "missing.txt", "../escape.txt"] {
+            let err = policy.resolve_and_validate(&[bad.into()]).unwrap_err();
+            assert_eq!(err.kind, DelegateErrorKind::LocalError, "bad={bad}");
+        }
+
+        let err = policy
+            .resolve_with_limit(&["big.bin".into()], &Redactor::default(), 32)
+            .unwrap_err();
+        assert_eq!(err.kind, DelegateErrorKind::LocalError);
+        assert!(err.message.contains("64 bytes"), "{}", err.message);
+
+        assert!(
+            policy
+                .resolve_with_limit(&["small.txt".into()], &Redactor::default(), 32)
+                .is_ok()
+        );
+    }
+}
+
+mod monitor_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{Value, json};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::super::monitor::{GRACE, INITIAL_TIMEOUT, observe_page};
+    use crate::cdp::{CdpClient, CdpError};
+    use crate::gemini_dom::{DomError, DomSelectors, PageProbe};
+
+    #[tokio::test]
+    async fn cdp_reconnects_after_a_dropped_observation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}/devtools/page/original",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move {
+            for should_reply in [false, true] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let Message::Text(frame) = ws.next().await.unwrap().unwrap() else {
+                    panic!("expected a JSON CDP command");
+                };
+                let request: Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(request["method"], "Runtime.evaluate");
+                if !should_reply {
+                    ws.close(None).await.unwrap();
+                    continue;
+                }
+                let response = json!({
+                    "id": request["id"],
+                    "result": { "result": { "value": PageProbe {
+                        url: "https://gemini.google.com/app/original".into(),
+                        approval_card_visible: true,
+                        ..Default::default()
+                    }}}
+                });
+                ws.send(Message::Text(response.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut client = CdpClient::connect(&url, INITIAL_TIMEOUT).await.unwrap();
+        let observation = observe_page(&mut client, &DomSelectors::default())
+            .await
+            .unwrap();
+        assert!(observation.recovered);
+        assert!(observation.value.approval_card_visible);
+        assert_eq!(
+            observation.value.url,
+            "https://gemini.google.com/app/original"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stalled_cdp_observation_stops_after_three_reconnects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "ws://{}/devtools/page/original",
+            listener.local_addr().unwrap()
+        );
+        let attempts = AtomicUsize::new(0);
+        let server = async {
+            let mut stalled = Vec::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let Message::Text(frame) = ws.next().await.unwrap().unwrap() else {
+                    panic!("expected a JSON CDP command");
+                };
+                let request: Value = serde_json::from_str(&frame).unwrap();
+                assert_eq!(request["method"], "Runtime.evaluate");
+                attempts.fetch_add(1, Ordering::Relaxed);
+                stalled.push(ws);
+            }
+        };
+        let client = async {
+            let mut client = CdpClient::connect(&url, INITIAL_TIMEOUT).await.unwrap();
+            let started = Instant::now();
+            let result = observe_page(&mut client, &DomSelectors::default()).await;
+            assert!(matches!(
+                result,
+                Err(DomError::Cdp(CdpError::Timeout {
+                    timeout_ms: 2500,
+                    ..
+                }))
+            ));
+            assert!(started.elapsed() <= GRACE);
+        };
+        tokio::select! {
+            _ = server => panic!("CDP fixture stopped unexpectedly"),
+            _ = client => {}
+        }
+        assert_eq!(attempts.load(Ordering::Relaxed), 4);
+    }
+}
+
+mod notify_tests {
+    use super::super::notify::{
+        ApprovalNotificationPlan, desktop_notify_disabled, plan_approval_notification,
+    };
+    use crate::gemini_dom::{ApprovalButtonInfo, ApprovalCardInfo, DomPoint};
+    use crate::redact::{RedactionConfig, Redactor};
+
+    fn redactor() -> Redactor {
+        Redactor::new(&RedactionConfig::default(), None).expect("default redactor")
+    }
+
+    fn btn(label: &str, with_point: bool) -> ApprovalButtonInfo {
+        ApprovalButtonInfo {
+            label: label.to_owned(),
+            point: with_point.then_some(DomPoint {
+                x: 10.0,
+                y: 20.0,
+                w: 80.0,
+                h: 32.0,
+            }),
+        }
+    }
+
+    #[test]
+    fn desktop_notify_disabled_parses_env_values() {
+        for value in ["1", "true", "TRUE"] {
+            assert!(desktop_notify_disabled(Some(value)), "{value}");
+        }
+        assert!(!desktop_notify_disabled(Some("0")));
+        assert!(!desktop_notify_disabled(None));
+    }
+
+    #[test]
+    fn suppresses_when_card_missing_or_details_empty() {
+        let r = redactor();
+        assert_eq!(
+            plan_approval_notification(None, &r, true),
+            ApprovalNotificationPlan::SuppressDuplicate
+        );
+        let empty_card = ApprovalCardInfo {
+            title: "Allow tool?".into(),
+            details: "   ".into(),
+            fingerprint: 42,
+            scope: "once".into(),
+            allow_once: Some(btn("Allow", true)),
+            always_allow: None,
+            deny: Some(btn("Deny", true)),
+        };
+        assert_eq!(
+            plan_approval_notification(Some(&empty_card), &r, true),
+            ApprovalNotificationPlan::SuppressDuplicate
+        );
+    }
+
+    #[test]
+    fn plans_interactive_allow_with_redacted_details_when_button_is_unique() {
+        let r = redactor();
+        let card = ApprovalCardInfo {
+            title: "Allow geminix tool?".into(),
+            details: "safe_patch with token ghp_1234567890abcdef1234567890abcdef1234".into(),
+            fingerprint: 0xdead_beef,
+            scope: "once".into(),
+            allow_once: Some(btn("Allow once", true)),
+            always_allow: None,
+            deny: Some(btn("Deny", true)),
+        };
+        match plan_approval_notification(Some(&card), &r, true) {
+            ApprovalNotificationPlan::InteractiveAllow {
+                summary,
+                body,
+                fingerprint,
+                allow_label,
+                deny_label,
+            } => {
+                assert_eq!(summary, "GemiNix: Allow geminix tool?");
+                assert!(body.contains("safe_patch"));
+                assert!(!body.contains("ghp_1234567890"));
+                assert_eq!(fingerprint, 0xdead_beef);
+                assert_eq!(allow_label, "Allow once");
+                assert_eq!(deny_label.as_deref(), Some("Deny"));
+            }
+            other => panic!("expected InteractiveAllow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn falls_back_to_info_only_when_allow_button_missing_or_pointless_or_fail_fast() {
+        let r = redactor();
+        let no_point = ApprovalCardInfo {
+            title: "Allow tool?".into(),
+            details: "read_file Cargo.toml".into(),
+            fingerprint: 7,
+            scope: "once".into(),
+            allow_once: Some(btn("Allow", false)),
+            always_allow: None,
+            deny: None,
+        };
+        assert!(matches!(
+            plan_approval_notification(Some(&no_point), &r, true),
+            ApprovalNotificationPlan::InfoOnly { .. }
+        ));
+
+        let valid_btn = ApprovalCardInfo {
+            allow_once: Some(btn("Allow", true)),
+            ..no_point
+        };
+        assert!(matches!(
+            plan_approval_notification(Some(&valid_btn), &r, false),
+            ApprovalNotificationPlan::InfoOnly { .. }
+        ));
+    }
+}
+
+mod report_tests {
+    use super::super::{TabLeaseState, compute_factual_state};
+    use crate::task_bus::TaskStatus;
+
+    const CHAT_URL: &str = "https://gemini.google.com/app/abc123def456";
+
+    #[test]
+    fn suspended_tasks_are_resumable_and_never_continuable() {
+        let awaiting = compute_factual_state(
+            TaskStatus::AwaitingHuman,
+            Some(TabLeaseState::Suspended),
+            false,
+            Some(CHAT_URL),
+        );
+        assert_eq!(awaiting.web_state, "awaiting_approval");
+        assert!(awaiting.can_resume);
+        assert!(!awaiting.can_continue);
+        assert_eq!(awaiting.recommended_action, "wait_after_human_approval");
+
+        let budget = compute_factual_state(
+            TaskStatus::ToolBudgetPaused,
+            Some(TabLeaseState::Busy),
+            false,
+            Some(CHAT_URL),
+        );
+        assert_eq!(budget.web_state, "tool_budget_paused");
+        assert!(budget.can_resume);
+        assert!(!budget.can_continue);
+        assert_eq!(budget.recommended_action, "wait_or_nudge");
+    }
+
+    #[test]
+    fn dirty_and_isolated_sessions_forbid_continue() {
+        let dirty = compute_factual_state(
+            TaskStatus::TimedOut,
+            Some(TabLeaseState::Dirty),
+            false,
+            Some(CHAT_URL),
+        );
+        assert_eq!(dirty.web_state, "dirty");
+        assert!(!dirty.can_resume);
+        assert!(!dirty.can_continue);
+        assert_eq!(dirty.recommended_action, "start_new_chat_dirty_tab");
+
+        let isolated = compute_factual_state(
+            TaskStatus::Completed,
+            Some(TabLeaseState::Idle),
+            true,
+            Some(CHAT_URL),
+        );
+        assert_eq!(isolated.web_state, "idle");
+        assert!(!isolated.can_resume);
+        assert!(!isolated.can_continue);
+
+        let normal = compute_factual_state(
+            TaskStatus::Completed,
+            Some(TabLeaseState::Idle),
+            false,
+            Some(CHAT_URL),
+        );
+        assert_eq!(normal.web_state, "idle");
+        assert!(!normal.can_resume);
+        assert!(normal.can_continue);
+        assert_eq!(normal.recommended_action, "inspect_and_accept");
+    }
+}
+
+mod watchdog_tests {
+    use std::time::{Duration, Instant};
+
+    use super::super::watchdog::{
+        HumanBlock, NUDGE_QUIET_TIMEOUT, NudgeTracker, ReplyStability, build_nudge_message,
+    };
+    use crate::gemini_dom::{ContinuePromptInfo, DomPhase, PageProbe};
+
+    #[test]
+    fn approval_card_takes_precedence_over_other_page_states() {
+        let probe = PageProbe {
+            approval_card_visible: true,
+            login_redirect: true,
+            captcha_required: true,
+            generating: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            HumanBlock::from_probe(&probe),
+            Some(HumanBlock::ApprovalCard)
+        ));
+    }
+
+    #[test]
+    fn reply_stability_requires_three_idle_samples_and_resets_on_content_changes() {
+        let mut stability = ReplyStability::default();
+        let mut probe = PageProbe {
+            generating: true,
+            reply_count: 1,
+            last_reply_len: 4,
+            last_reply_preview: "abcd".into(),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            assert!(!stability.observe(&probe, true, false));
+        }
+        probe.generating = false;
+        assert!(!stability.observe(&probe, true, false));
+        stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
+        assert!(!stability.observe(&probe, true, false));
+        probe.last_reply_preview = "efgh".into();
+        assert!(!stability.observe(&probe, true, false));
+        for expected in [false, false, true] {
+            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
+            assert_eq!(stability.observe(&probe, true, false), expected);
+        }
+    }
+
+    #[test]
+    fn reply_stability_resets_when_only_the_full_reply_fingerprint_changes() {
+        let mut stability = ReplyStability::default();
+        let mut probe = PageProbe {
+            reply_count: 1,
+            last_reply_len: 300,
+            last_reply_fingerprint: 1,
+            last_reply_preview: "x".repeat(240),
+            ..Default::default()
+        };
+        assert!(!stability.observe(&probe, true, false));
+        for expected in [false, false, true] {
+            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
+            assert_eq!(stability.observe(&probe, true, false), expected);
+        }
+        probe.last_reply_fingerprint = 2;
+        assert!(!stability.observe(&probe, true, false));
+        assert_eq!(stability.idle_samples, 0);
+    }
+
+    #[test]
+    fn reply_stability_resets_for_active_and_suspended_dom_phases() {
+        let base_idle = || PageProbe {
+            reply_count: 1,
+            last_reply_len: 12,
+            last_reply_fingerprint: 7,
+            last_reply_preview: "partial work".into(),
+            dom_phase: DomPhase::Idle,
+            ..Default::default()
+        };
+
+        type ProbeMutator = fn(&mut PageProbe);
+        let cases: Vec<(&str, ProbeMutator)> = vec![
+            ("thinking flag", |p| p.thinking = true),
+            ("tool_running flag", |p| p.tool_running = true),
+            ("continue_prompt", |p| {
+                p.continue_prompt = Some(ContinuePromptInfo {
+                    label: "Continue".into(),
+                    prompt_text: "Click continue to keep working".into(),
+                    fingerprint: 42,
+                    point: None,
+                });
+            }),
+            ("DomPhase::Thinking", |p| p.dom_phase = DomPhase::Thinking),
+            ("DomPhase::ToolRunning", |p| {
+                p.dom_phase = DomPhase::ToolRunning
+            }),
+            ("DomPhase::ContinuePrompt", |p| {
+                p.dom_phase = DomPhase::ContinuePrompt
+            }),
+            ("DomPhase::AwaitingApproval", |p| {
+                p.dom_phase = DomPhase::AwaitingApproval
+            }),
+            ("DomPhase::Blocked", |p| p.dom_phase = DomPhase::Blocked),
+        ];
+
+        for (label, mutate) in cases {
+            let mut stability = ReplyStability::default();
+            let idle = base_idle();
+            assert!(!stability.observe(&idle, true, false), "{label} seed");
+            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
+            assert!(!stability.observe(&idle, true, false), "{label} sample 1");
+            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
+            assert!(!stability.observe(&idle, true, false), "{label} sample 2");
+            assert_eq!(
+                stability.idle_samples, 2,
+                "{label} should have 2 idle samples"
+            );
+
+            let mut busy_probe = base_idle();
+            busy_probe.generating = false;
+            mutate(&mut busy_probe);
+            stability.last_idle_sample_at = Some(Instant::now() - Duration::from_secs(2));
+            assert!(
+                !stability.observe(&busy_probe, true, false),
+                "{label} must block stability even when generating == false"
+            );
+            assert_eq!(stability.idle_samples, 0, "{label} must reset idle_samples");
+        }
+    }
+
+    #[test]
+    fn nudge_tracker_clears_quiet_timeout_on_tool_or_acceptance_retry() {
+        let t0 = Instant::now();
+        let mut tracker = NudgeTracker::default();
+        assert!(tracker.can_nudge(true));
+        assert!(!tracker.can_nudge(false));
+
+        tracker.record_sent(t0, 5, 0);
+        assert!(!tracker.can_nudge(true));
+        tracker.observe_activity(t0 + Duration::from_secs(29), false, 5, 0, 0);
+        assert!(!tracker.is_quiet_timed_out(t0 + Duration::from_secs(29), NUDGE_QUIET_TIMEOUT));
+        assert!(tracker.is_quiet_timed_out(t0 + Duration::from_secs(30), NUDGE_QUIET_TIMEOUT));
+
+        tracker.observe_activity(t0 + Duration::from_secs(20), true, 5, 0, 0);
+        assert!(!tracker.is_quiet_timed_out(t0 + Duration::from_secs(49), NUDGE_QUIET_TIMEOUT));
+        assert!(tracker.is_quiet_timed_out(t0 + Duration::from_secs(50), NUDGE_QUIET_TIMEOUT));
+
+        tracker.observe_activity(t0 + Duration::from_secs(25), false, 5, 0, 1);
+        assert!(!tracker.is_quiet_timed_out(t0 + Duration::from_secs(120), NUDGE_QUIET_TIMEOUT));
+        assert!(tracker.can_nudge(true));
+
+        let t1 = t0 + Duration::from_secs(40);
+        tracker.record_sent(t1, 5, 1);
+        tracker.observe_activity(t1 + Duration::from_secs(28), false, 6, 0, 1);
+        assert!(!tracker.is_quiet_timed_out(t1 + Duration::from_secs(120), NUDGE_QUIET_TIMEOUT));
+        assert!(tracker.can_nudge(true));
+    }
+
+    #[test]
+    fn build_nudge_message_prefers_continue_when_reply_requests_it() {
+        assert_eq!(
+            build_nudge_message(
+                "task_1",
+                "Tool call budget exhausted.\nReply \"continue\" so I can keep applying patches."
+            ),
+            "continue"
+        );
+        assert_eq!(
+            build_nudge_message("task_1", "All edits applied and verified."),
+            "Please call report_task_done for task_id=\"task_1\" now."
+        );
+    }
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use geminix::cdp::{CdpClient, CdpError, validate_loopback_ws};
-use geminix::gemini_dom::{DomError, DomSelectors, attach_files};
+use geminix::gemini_dom::{DomError, DomSelectors};
 use geminix::local_http::validate_loopback_host;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -318,7 +318,7 @@ async fn cdp_events_and_attach_files_cover_primary_fallback_and_error_paths() {
         .unwrap();
     let selectors = DomSelectors::default();
     let files = vec![PathBuf::from("/tmp/sample.png")];
-    attach_files(&client, &selectors, &files).await.unwrap();
+    selectors.attach_files(&client, &files).await.unwrap();
     {
         let t = trace.lock().unwrap();
         assert_eq!(t.intercept_calls, vec![true, false]);
@@ -335,7 +335,7 @@ async fn cdp_events_and_attach_files_cover_primary_fallback_and_error_paths() {
     let client2 = CdpClient::connect(&ws_url2, Duration::from_secs(3))
         .await
         .unwrap();
-    attach_files(&client2, &selectors, &files).await.unwrap();
+    selectors.attach_files(&client2, &files).await.unwrap();
     {
         let t = trace2.lock().unwrap();
         assert_eq!(t.intercept_calls, vec![true, false]);
@@ -351,9 +351,7 @@ async fn cdp_events_and_attach_files_cover_primary_fallback_and_error_paths() {
     let client3 = CdpClient::connect(&ws_url3, Duration::from_secs(3))
         .await
         .unwrap();
-    let err = attach_files(&client3, &selectors, &files)
-        .await
-        .unwrap_err();
+    let err = selectors.attach_files(&client3, &files).await.unwrap_err();
     assert!(
         matches!(err, DomError::AttachmentFailed(ref msg) if msg.contains("unsupported file")),
         "{err:?}"
@@ -507,9 +505,7 @@ async fn attach_files_skips_upload_click_when_intercept_protocol_fails() {
     let client = geminix::cdp::CdpClient::connect(&ws_url, std::time::Duration::from_secs(2))
         .await
         .unwrap();
-    geminix::gemini_dom::attach_files(&client, &selectors, &files)
-        .await
-        .unwrap();
+    selectors.attach_files(&client, &files).await.unwrap();
     {
         let recorded = trace.lock().unwrap();
         assert_eq!(recorded.intercept_calls, vec![true]);
@@ -524,9 +520,7 @@ async fn attach_files_skips_upload_click_when_intercept_protocol_fails() {
     let client = geminix::cdp::CdpClient::connect(&ws_url, std::time::Duration::from_secs(2))
         .await
         .unwrap();
-    let err = geminix::gemini_dom::attach_files(&client, &selectors, &files)
-        .await
-        .unwrap_err();
+    let err = selectors.attach_files(&client, &files).await.unwrap_err();
     let msg = err.to_string();
     assert!(
         matches!(err, geminix::gemini_dom::DomError::AttachmentFailed(_)),
@@ -551,9 +545,7 @@ async fn attach_files_skips_upload_click_when_intercept_protocol_fails() {
     let client = geminix::cdp::CdpClient::connect(&ws_url, std::time::Duration::from_secs(2))
         .await
         .unwrap();
-    let err = geminix::gemini_dom::attach_files(&client, &selectors, &files)
-        .await
-        .unwrap_err();
+    let err = selectors.attach_files(&client, &files).await.unwrap_err();
     assert!(
         matches!(err, geminix::gemini_dom::DomError::Cdp(_)),
         "expected Cdp connection fault, got: {err}"
@@ -624,10 +616,7 @@ mod dom_v2_control_tests {
 
     use futures_util::{SinkExt, StreamExt};
     use geminix::cdp::CdpClient;
-    use geminix::gemini_dom::{
-        ApprovalDecision, DomError, DomSelectors, clear_input, click_approval_decision,
-        click_continue_button, send_prompt, stop_generation,
-    };
+    use geminix::gemini_dom::{ApprovalDecision, DomError, DomSelectors};
     use serde_json::{Value, json};
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::Message;
@@ -738,9 +727,9 @@ mod dom_v2_control_tests {
             .unwrap();
         let selectors = DomSelectors::default();
 
-        assert!(stop_generation(&cdp, &selectors).await.unwrap());
+        assert!(selectors.stop_generation(&cdp).await.unwrap());
         assert!(mouse_pressed.load(Ordering::SeqCst));
-        assert!(!stop_generation(&cdp, &selectors).await.unwrap());
+        assert!(!selectors.stop_generation(&cdp).await.unwrap());
     }
 
     #[tokio::test]
@@ -778,7 +767,7 @@ mod dom_v2_control_tests {
             .unwrap();
         let selectors = DomSelectors::default();
 
-        clear_input(&cdp, &selectors).await.unwrap();
+        selectors.clear_input(&cdp).await.unwrap();
         assert!(!has_draft.load(Ordering::SeqCst));
         assert!(selected_all.load(Ordering::SeqCst));
     }
@@ -828,9 +817,9 @@ mod dom_v2_control_tests {
             .unwrap();
         let selectors = DomSelectors::default();
 
-        let mismatch =
-            click_approval_decision(&cdp, &selectors, ApprovalDecision::AllowOnce, Some(999999))
-                .await;
+        let mismatch = selectors
+            .click_approval_decision(&cdp, ApprovalDecision::AllowOnce, Some(999999))
+            .await;
         assert!(matches!(
             mismatch,
             Err(DomError::ApprovalCardChanged {
@@ -840,10 +829,10 @@ mod dom_v2_control_tests {
         ));
         assert!(card_visible.load(Ordering::SeqCst));
 
-        let clicked =
-            click_approval_decision(&cdp, &selectors, ApprovalDecision::AllowOnce, Some(123456))
-                .await
-                .unwrap();
+        let clicked = selectors
+            .click_approval_decision(&cdp, ApprovalDecision::AllowOnce, Some(123456))
+            .await
+            .unwrap();
         assert_eq!(clicked.fingerprint, 123456);
         assert!(!card_visible.load(Ordering::SeqCst));
     }
@@ -894,13 +883,14 @@ mod dom_v2_control_tests {
         let selectors = DomSelectors::default();
 
         assert!(
-            click_continue_button(&cdp, &selectors, Some(777))
+            selectors
+                .click_continue_button(&cdp, Some(777))
                 .await
                 .unwrap()
         );
         assert!(generating.load(Ordering::SeqCst));
         assert!(matches!(
-            click_continue_button(&cdp, &selectors, None).await,
+            selectors.click_continue_button(&cdp, None).await,
             Err(DomError::ContinuePromptNotFound)
         ));
     }
@@ -957,7 +947,8 @@ mod dom_v2_control_tests {
             .unwrap();
         let selectors = DomSelectors::default();
 
-        send_prompt(&cdp, &selectors, None, "Hello resilient send")
+        selectors
+            .send_prompt(&cdp, None, "Hello resilient send")
             .await
             .unwrap();
         assert_eq!(send_clicks.load(Ordering::SeqCst), 2);

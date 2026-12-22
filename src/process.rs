@@ -215,7 +215,7 @@ fn make_result(
     }
 }
 
-struct Capture {
+pub(crate) struct Capture {
     mode: CaptureMode,
     head_limit: usize,
     tail_limit: usize,
@@ -225,22 +225,35 @@ struct Capture {
 }
 
 impl Capture {
-    fn new(max_bytes: usize, mode: CaptureMode) -> Self {
-        let head_limit = match mode {
-            CaptureMode::HeadTail => HEAD_BYTES.min(max_bytes),
-            CaptureMode::Prefix => max_bytes,
-        };
+    pub(crate) fn new(max_bytes: usize, mode: CaptureMode) -> Self {
+        match mode {
+            CaptureMode::HeadTail => {
+                let head_limit = HEAD_BYTES.min(max_bytes);
+                Self::with_head_tail(head_limit, max_bytes - head_limit)
+            }
+            CaptureMode::Prefix => Self {
+                mode,
+                head_limit: max_bytes,
+                tail_limit: 0,
+                head: Vec::new(),
+                tail: VecDeque::new(),
+                total: 0,
+            },
+        }
+    }
+
+    pub(crate) fn with_head_tail(head_limit: usize, tail_limit: usize) -> Self {
         Self {
-            mode,
+            mode: CaptureMode::HeadTail,
             head_limit,
-            tail_limit: max_bytes - head_limit,
+            tail_limit,
             head: Vec::new(),
             tail: VecDeque::new(),
             total: 0,
         }
     }
 
-    fn push(&mut self, bytes: &[u8]) {
+    pub(crate) fn push(&mut self, bytes: &[u8]) {
         self.total = self.total.saturating_add(bytes.len() as u64);
         let count = (self.head_limit - self.head.len()).min(bytes.len());
         self.head.extend_from_slice(&bytes[..count]);
@@ -258,7 +271,7 @@ impl Capture {
         }
     }
 
-    fn finish(mut self) -> (String, u64) {
+    pub(crate) fn finish(mut self) -> (String, u64) {
         let retained = self.head.len() + self.tail.len();
         if self.total <= retained as u64 {
             // Do not decode a complete character split between the head/tail
@@ -413,7 +426,7 @@ mod platform {
     use rustix::process::{Pid, Signal, kill_process_group};
 
     pub(super) struct TreeGuard {
-        process_group: Option<Pid>,
+        pub(super) process_group: Option<Pid>,
     }
 
     impl TreeGuard {
@@ -434,7 +447,7 @@ mod platform {
         }
     }
 
-    fn is_ignorable_kill_errno(errno: Errno) -> bool {
+    pub(super) fn is_ignorable_kill_errno(errno: Errno) -> bool {
         matches!(errno, Errno::SRCH | Errno::PERM)
     }
 
@@ -454,39 +467,35 @@ mod platform {
             },
         ))
     }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn kill_errno_classification() {
-            assert!(is_ignorable_kill_errno(Errno::SRCH));
-            assert!(is_ignorable_kill_errno(Errno::PERM));
-            assert!(!is_ignorable_kill_errno(Errno::INVAL));
-            assert!(!is_ignorable_kill_errno(Errno::IO));
-        }
-
-        #[tokio::test]
-        async fn terminate_clears_process_group() {
-            let mut command = Command::new("sleep");
-            command.arg("30").kill_on_drop(true);
-            let (mut child, mut tree) = spawn(&mut command).unwrap();
-            assert!(tree.process_group.is_some());
-
-            tree.terminate().unwrap();
-            assert_eq!(tree.process_group, None);
-            tokio::time::timeout(Duration::from_secs(5), child.wait())
-                .await
-                .expect("process group did not terminate")
-                .unwrap();
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustix::io::Errno;
+
+    #[test]
+    fn kill_errno_classification() {
+        assert!(platform::is_ignorable_kill_errno(Errno::SRCH));
+        assert!(platform::is_ignorable_kill_errno(Errno::PERM));
+        assert!(!platform::is_ignorable_kill_errno(Errno::INVAL));
+        assert!(!platform::is_ignorable_kill_errno(Errno::IO));
+    }
+
+    #[tokio::test]
+    async fn terminate_clears_process_group() {
+        let mut command = Command::new("sleep");
+        command.arg("30").kill_on_drop(true);
+        let (mut child, mut tree) = platform::spawn(&mut command).unwrap();
+        assert!(tree.process_group.is_some());
+
+        tree.terminate().unwrap();
+        assert_eq!(tree.process_group, None);
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("process group did not terminate")
+            .unwrap();
+    }
 
     #[test]
     fn head_tail_keeps_chinese_utf8_boundaries_and_exact_omission_count() {

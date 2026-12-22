@@ -4,8 +4,7 @@ use crate::task_bus::{FinalizeTaskRequest, TaskStatus};
 
 use super::super::notify::spawn_info_approval_notification;
 use super::super::report::{
-    DelegateReport, ReportAssemblyInput, ReportContext, assemble_and_persist_reports,
-    build_final_report, build_human_report, compute_git_diff_stat, update_persisted_full_report,
+    DelegateReport, ReportAssemblyInput, ReportContext, compute_git_diff_stat,
 };
 use super::super::session::TaskEnvelope;
 use super::super::watchdog::{HumanBlock, build_nonce_report, matching_sentinel_for};
@@ -99,14 +98,13 @@ impl Phase2Runner {
                 abort_inflight: false,
                 approval_card: false,
             });
-            let mut rep = build_final_report(
-                &self.report_context(envelope),
+            let mut rep = self.report_context(envelope).build_final_report(
                 TaskStatus::RateLimited,
                 Some(reply),
                 Some(reason.into()),
             );
             rep.retry_after_sec = Some(retry);
-            update_persisted_full_report(&mut rep);
+            rep.update_persisted_full();
             return rep;
         }
 
@@ -123,7 +121,8 @@ impl Phase2Runner {
             abort_inflight: false,
             approval_card,
         });
-        build_human_report(&self.report_context(envelope), reason, reply)
+        self.report_context(envelope)
+            .build_human_report(reason, reply)
     }
 
     pub(super) fn finish_nonce_report(
@@ -170,7 +169,8 @@ impl Phase2Runner {
         let mut blockers = sentinel.blockers;
         let status =
             if has_acceptance && sentinel.status == crate::task_bus::ReportStatus::Completed {
-                let reason = "跳过 report_task_done，服务端验收门未执行".to_owned();
+                let reason =
+                    "skipped report_task_done; server-side acceptance gate did not run".to_owned();
                 if !risk_points.iter().any(|r| r == &reason) {
                     risk_points.push(reason.clone());
                 }
@@ -202,23 +202,23 @@ impl Phase2Runner {
                 approval_card: false,
             },
         );
-        assemble_and_persist_reports(
-            &self.report_context(envelope),
-            status,
-            ReportAssemblyInput {
-                summary: sentinel.summary,
-                changed_files: sentinel.changed_files,
-                verification: sentinel.verification,
-                git_stat,
-                risk_points,
-                questions: sentinel.questions,
-                blockers,
-                web_reply_excerpt: reply,
-                action_required: None,
-                allow_compact_excerpt: false,
-            },
-        )
-        .report
+        self.report_context(envelope)
+            .assemble_and_persist(
+                status,
+                ReportAssemblyInput {
+                    summary: sentinel.summary,
+                    changed_files: sentinel.changed_files,
+                    verification: sentinel.verification,
+                    git_stat,
+                    risk_points,
+                    questions: sentinel.questions,
+                    blockers,
+                    web_reply_excerpt: reply,
+                    action_required: None,
+                    allow_compact_excerpt: false,
+                },
+            )
+            .report
     }
 
     pub(super) fn finish_with_fallback(
@@ -243,20 +243,21 @@ impl Phase2Runner {
                 abort_inflight: false,
                 approval_card: false,
             });
-            return assemble_and_persist_reports(
-                &self.report_context(envelope),
-                TaskStatus::CompletedUnreported,
-                ReportAssemblyInput {
-                    summary: reason.clone(),
-                    git_stat,
-                    blockers,
-                    web_reply_excerpt: Some(reply.unwrap_or(reply_preview)),
-                    action_required: Some(reason),
-                    allow_compact_excerpt: true,
-                    ..Default::default()
-                },
-            )
-            .report;
+            return self
+                .report_context(envelope)
+                .assemble_and_persist(
+                    TaskStatus::CompletedUnreported,
+                    ReportAssemblyInput {
+                        summary: reason.clone(),
+                        git_stat,
+                        blockers,
+                        web_reply_excerpt: Some(reply.unwrap_or(reply_preview)),
+                        action_required: Some(reason),
+                        allow_compact_excerpt: true,
+                        ..Default::default()
+                    },
+                )
+                .report;
         }
         if let Some(sentinel) = matching_sentinel_for(
             &self.ctx.task_id,
@@ -286,8 +287,7 @@ impl Phase2Runner {
             abort_inflight: false,
             approval_card: false,
         });
-        build_final_report(
-            &self.report_context(envelope),
+        self.report_context(envelope).build_final_report(
             status,
             Some(reply.unwrap_or(reply_preview)),
             None,
@@ -304,23 +304,24 @@ impl Phase2Runner {
         } else {
             TaskStatus::Failed
         };
-        let mut rep = assemble_and_persist_reports(
-            &self.report_context(envelope),
-            status,
-            ReportAssemblyInput {
-                summary: err.message.clone(),
-                blockers: vec![err.message],
-                git_stat: self
-                    .ctx
-                    .workspace_root
-                    .as_deref()
-                    .map(compute_git_diff_stat)
-                    .unwrap_or_default(),
-                allow_compact_excerpt: true,
-                ..Default::default()
-            },
-        )
-        .report;
+        let mut rep = self
+            .report_context(envelope)
+            .assemble_and_persist(
+                status,
+                ReportAssemblyInput {
+                    summary: err.message.clone(),
+                    blockers: vec![err.message],
+                    git_stat: self
+                        .ctx
+                        .workspace_root
+                        .as_deref()
+                        .map(compute_git_diff_stat)
+                        .unwrap_or_default(),
+                    allow_compact_excerpt: true,
+                    ..Default::default()
+                },
+            )
+            .report;
         rep.exit_code = err.kind.exit_code();
         rep.exit_reason = err.kind.reason().to_owned();
         rep

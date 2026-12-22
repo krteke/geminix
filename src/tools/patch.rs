@@ -418,7 +418,7 @@ impl AgentTools {
             ));
         }
         Ok(format!(
-            "[RESTORED] {id}\nprevious check is stale; run cargo_check to revalidate"
+            "[RESTORED] {id}\nprevious verification check is stale; re-run a verification preset to revalidate"
         ))
     }
 }

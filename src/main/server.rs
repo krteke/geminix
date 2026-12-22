@@ -18,7 +18,7 @@ use geminix::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use geminix::task_bus::{
     CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError, TransitionTaskRequest,
 };
-use geminix::tools::{AgentTools, McpServer, tool_definitions_with_options};
+use geminix::tools::{AgentTools, McpServer};
 use geminix::workspace::WorkspaceRegistry;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -45,11 +45,8 @@ pub(super) fn task_bus_status(error: &TaskBusError) -> StatusCode {
 }
 
 pub(super) fn resolve_git_head(root: &Path) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .current_dir(strip_verbatim_prefix(root))
+    let output = geminix::git_diff::git_std(root)
         .args(["rev-parse", "--short", "HEAD"])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .ok()?;
     if !output.status.success() {
@@ -445,18 +442,6 @@ pub(super) fn app_with_supervisor(
     )
 }
 
-#[cfg(test)]
-pub(super) fn app_with_max_mcp_body(
-    server: McpServer,
-    manager: Arc<WorkspaceManager>,
-    key: SecretKey,
-    port: u16,
-    shutdown: CancellationToken,
-    max_body_bytes: usize,
-) -> Router {
-    app_with_max_mcp_body_and_supervisor(server, manager, None, key, port, shutdown, max_body_bytes)
-}
-
 pub(super) fn app_with_max_mcp_body_and_supervisor(
     server: McpServer,
     manager: Arc<WorkspaceManager>,
@@ -469,7 +454,7 @@ pub(super) fn app_with_max_mcp_body_and_supervisor(
     let allow_shell_exec = server.allow_shell_exec();
     let enable_delegate = server.enable_delegate();
     let allow_read_image = server.allow_read_image();
-    let tool_count = tool_definitions_with_options(server.tool_options()).len();
+    let tool_count = server.tool_options().definitions().len();
     let config = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)
         .with_json_response(true)

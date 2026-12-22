@@ -7,16 +7,11 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use crate::gemini_dom::{
-    DomError, DomPhase, PageProbe, click_continue_button, read_last_reply, send_follow_up,
-    stop_generation,
-};
+use crate::gemini_dom::{DomError, DomPhase, PageProbe};
 use crate::task_bus::{FinalizeTaskRequest, TaskBus, TaskSnapshot, TaskStatus, TaskTemplate};
 
 use super::super::monitor::{Observation, observe_page, observe_reply};
-use super::super::report::{
-    DelegateReport, build_final_report, has_partial_output, update_persisted_full_report,
-};
+use super::super::report::{DelegateReport, has_partial_output};
 use super::super::session::{TaskEnvelope, classify_dom_error, is_specific_gemini_chat_url};
 use super::super::tab_lease::TabLeaseState;
 use super::super::watchdog::{
@@ -128,7 +123,7 @@ pub(super) fn spawn_phase2_primary(sup: Arc<DelegateSupervisor>, ctx: Box<SpawnC
                 outcome.report.exit_reason = "review_rejected".to_owned();
             }
             outcome.report.review = Some(review);
-            update_persisted_full_report(&mut outcome.report);
+            outcome.report.update_persisted_full();
         }
 
         finalize_supervised_report(Arc::clone(&sup), outcome.meta, outcome.report).await;
@@ -206,19 +201,19 @@ async fn run_phase2_loop(
             DelegateErrorKind::GatewayUnreachable,
             "task bus unavailable",
         );
-        let report = super::super::report::assemble_and_persist_reports(
-            &super::super::report::ReportContext {
-                task_id: &ctx.task_id,
-                started: ctx.started,
-                chat_url: Some(ctx.current_url.clone()),
-                web_meta: &ctx.web_meta,
-                requested_models: &ctx.opts.web_model_candidates,
-                envelope: None,
-                workspace_root: ctx.workspace_root.as_deref(),
-                report_path_override: ctx.user_report_path.as_deref(),
-                paths: ctx.paths.as_ref(),
-                redactor: &ctx.redactor,
-            },
+        let report = super::super::report::ReportContext {
+            task_id: &ctx.task_id,
+            started: ctx.started,
+            chat_url: Some(ctx.current_url.clone()),
+            web_meta: &ctx.web_meta,
+            requested_models: &ctx.opts.web_model_candidates,
+            envelope: None,
+            workspace_root: ctx.workspace_root.as_deref(),
+            report_path_override: ctx.user_report_path.as_deref(),
+            paths: ctx.paths.as_ref(),
+            redactor: &ctx.redactor,
+        }
+        .assemble_and_persist(
             TaskStatus::Failed,
             super::super::report::ReportAssemblyInput {
                 summary: err.message.clone(),
@@ -264,7 +259,16 @@ async fn run_phase2_loop(
     outcome
         .report
         .apply_factual_state(Some(tab_state), is_isolated);
-    super::super::report::update_persisted_full_report(&mut outcome.report);
+    outcome.report.update_persisted_full();
+    tracing::info!(
+        task_id = %runner.ctx.task_id,
+        target_id = %runner.ctx.target.id,
+        status = ?outcome.report.status,
+        exit_code = outcome.report.exit_code,
+        tab_state = ?tab_state,
+        duration_ms = outcome.report.duration_ms,
+        "supervisor phase 2 finished"
+    );
     let paths = sup.host.paths();
     sup.tab_leases.finish_task(
         &runner.ctx.target.id,
@@ -312,7 +316,7 @@ impl Phase2Runner {
     }
 
     pub(super) async fn capture_reply(&self, fallback: String) -> String {
-        match read_last_reply(&self.ctx.cdp, &self.ctx.selectors).await {
+        match self.ctx.selectors.read_last_reply(&self.ctx.cdp).await {
             Ok(reply) if !reply.is_empty() => reply,
             _ => fallback,
         }
@@ -321,16 +325,14 @@ impl Phase2Runner {
     pub(super) async fn stop_best_effort(&self) -> bool {
         timeout(
             STOP_GENERATION_TIMEOUT,
-            stop_generation(&self.ctx.cdp, &self.ctx.selectors),
+            self.ctx.selectors.stop_generation(&self.ctx.cdp),
         )
         .await
         .is_ok_and(|r| r.is_ok())
     }
 
     pub(super) async fn read_reply_opt(&self) -> Option<String> {
-        read_last_reply(&self.ctx.cdp, &self.ctx.selectors)
-            .await
-            .ok()
+        self.ctx.selectors.read_last_reply(&self.ctx.cdp).await.ok()
     }
 
     pub(super) fn observe_chat_url(&mut self, candidate: &str) {
@@ -482,12 +484,9 @@ impl Phase2Runner {
             });
             let stop_clean = self.stop_best_effort().await;
             let reply = self.capture_reply(fallback).await;
-            let rep = build_final_report(
-                &self.report_context(self.last_envelope.as_ref()),
-                TaskStatus::TimedOut,
-                Some(reply),
-                Some(reason.into()),
-            );
+            let rep = self
+                .report_context(self.last_envelope.as_ref())
+                .build_final_report(TaskStatus::TimedOut, Some(reply), Some(reason.into()));
             return Some(InnerOutcome {
                 report: rep,
                 dirty_tab: !stop_clean,
@@ -678,7 +677,9 @@ impl Phase2Runner {
         } else {
             None
         };
-        let rep = build_final_report(&self.report_context(Some(&env)), status, reply, None);
+        let rep = self
+            .report_context(Some(&env))
+            .build_final_report(status, reply, None);
         InnerOutcome {
             report: rep,
             dirty_tab: !stop_clean,
@@ -739,15 +740,20 @@ impl Phase2Runner {
         .to_owned();
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if self.budget_continues < MAX_BUDGET_CONTINUES && remaining >= MIN_CONTINUE_REMAINING {
-            match Box::pin(click_continue_button(
-                &self.ctx.cdp,
-                &self.ctx.selectors,
-                Some(continue_prompt.fingerprint),
-            ))
+            match Box::pin(
+                self.ctx
+                    .selectors
+                    .click_continue_button(&self.ctx.cdp, Some(continue_prompt.fingerprint)),
+            )
             .await
             {
                 Ok(_) => {
                     self.budget_continues = self.budget_continues.saturating_add(1);
+                    tracing::info!(
+                        task_id = %self.ctx.task_id,
+                        budget_continues = self.budget_continues,
+                        "clicked continue button after tool budget pause"
+                    );
                     let _ = self.bus.resume_task(&self.ctx.task_id);
                     self.stability.reset_idle();
                     self.ctx.baseline_replies = probe.reply_count;
@@ -999,7 +1005,7 @@ impl Phase2Runner {
 
         let (open, close) = crate::task_bus::result_delimiters(&nonce);
         let nudge = format!("Please resend the same result wrapped with {open} and {close}.");
-        match Box::pin(send_follow_up(&self.ctx.cdp, &self.ctx.selectors, &nudge)).await {
+        match Box::pin(self.ctx.selectors.send_follow_up(&self.ctx.cdp, &nudge)).await {
             Ok(()) => {
                 self.saved_partial_reply = Some(reply);
                 self.ctx.baseline_replies = latest.reply_count;
@@ -1059,7 +1065,7 @@ impl Phase2Runner {
         {
             let reply_text = self.capture_reply(fallback.clone()).await;
             let nudge = build_nudge_message(&self.ctx.task_id, &reply_text);
-            match Box::pin(send_follow_up(&self.ctx.cdp, &self.ctx.selectors, &nudge)).await {
+            match Box::pin(self.ctx.selectors.send_follow_up(&self.ctx.cdp, &nudge)).await {
                 Ok(()) => {
                     let (total_calls, acceptance_attempts) =
                         self.last_envelope.as_ref().map_or((0, 0), |e| {

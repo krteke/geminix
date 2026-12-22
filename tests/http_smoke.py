@@ -223,7 +223,7 @@ def main():
             assert result["protocolVersion"] == version, result
             instructions = result.get("instructions", "")
             assert instructions.startswith("This MCP server provides path-checked tools")
-            assert "verify='cargo_check'" in instructions and "rollback_last" in instructions
+            assert "verify='<preset>'" in instructions and "rollback_last" in instructions
             log(f"initialize requested={version} -> 200 negotiated={result['protocolVersion']}; instructions present ({len(instructions)} chars)")
         log("initialize.instructions = " + instructions)
         request("POST", endpoint, {"jsonrpc": "2.0", "method": "notifications/initialized"},

@@ -128,7 +128,7 @@ impl InstallRuleOptions {
             "--cross-review",
             "--mode continue",
             format!(
-                "geminix delegate --task-file \"$task_file\" --target-dir \"$PWD\" --mode new --template build --acceptance 'preset:cargo_check' --mention {mention} --auto-switch-workspace"
+                "geminix delegate --task-file \"$task_file\" --target-dir \"$PWD\" --mode new --template build --acceptance '<check-command>' --mention {mention} --auto-switch-workspace"
             ),
         );
         for (option, value) in [
@@ -213,7 +213,7 @@ GEMINIX_TASK
 | `14` | `review_rejected` | 根据审查意见返工 |
 | `15` | `rate_limited` | 按 `retry_after_sec` 等待模型冷却后再试 |
 
-禁止绕过 Allow/Deny 卡片或自动点击 Allow。登录、验证码及授权决定由用户本人处理。禁止打印 `secret.key` 或 `current-mcp-url.txt` 的内容。
+禁止绕过 Allow/Deny 卡片或自动点击 Allow。登录、验证码及授权决定由用户本人处理。禁止打印 `secret.key` 的内容。
 "#
             ),
             RuleLanguage::En => format!(
@@ -263,7 +263,7 @@ GEMINIX_TASK
 | `14` | `review_rejected` | Rework based on review findings |
 | `15` | `rate_limited` | Wait for the model cooldown indicated by `retry_after_sec` |
 
-Never bypass Allow/Deny cards or auto-click Allow. The user handles sign-in, CAPTCHA, and approval decisions. Never print the contents of `secret.key` or `current-mcp-url.txt`.
+Never bypass Allow/Deny cards or auto-click Allow. The user handles sign-in, CAPTCHA, and approval decisions. Never print the contents of `secret.key`.
 "#
             ),
         };
@@ -289,24 +289,39 @@ fn home_dir() -> io::Result<PathBuf> {
 }
 
 fn guard_runtime_credentials(path: &Path) -> io::Result<()> {
-    fn reserved(path: &Path) -> bool {
-        path.parent()
-            .and_then(Path::file_name)
+    fn is_reserved_control_file(path: &Path) -> bool {
+        path.file_name()
             .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case(".runtime"))
-            && path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| {
-                    ["secret.key", "current-mcp-url.txt"]
-                        .iter()
-                        .any(|reserved| name.eq_ignore_ascii_case(reserved))
-                })
+            .is_some_and(|name| {
+                ["secret.key", "allowlist.toml"]
+                    .iter()
+                    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+            })
     }
-    if reserved(path) || fs::canonicalize(path).is_ok_and(|path| reserved(&path)) {
+    let resolved = fs::canonicalize(path).ok();
+    let check_paths = [Some(path), resolved.as_deref()];
+    if check_paths
+        .into_iter()
+        .flatten()
+        .any(is_reserved_control_file)
+    {
         return Err(io::Error::other(
-            "runtime credential files cannot be used as rule paths",
+            "gateway control or credential files cannot be used as rule paths",
         ));
+    }
+    if let Ok(app_paths) = crate::paths::AppPaths::resolve() {
+        let protected = app_paths.protected_dirs();
+        if check_paths.into_iter().flatten().any(|candidate| {
+            protected.iter().any(|dir| {
+                candidate.starts_with(dir)
+                    || fs::canonicalize(dir)
+                        .is_ok_and(|canon_dir| candidate.starts_with(&canon_dir))
+            })
+        }) {
+            return Err(io::Error::other(
+                "gateway control or credential directories cannot be used as rule paths",
+            ));
+        }
     }
     Ok(())
 }
@@ -508,7 +523,6 @@ mod tests {
                     "STOP",
                     "Allow/Deny",
                     "`secret.key`",
-                    "`current-mcp-url.txt`",
                     "geminix mcp-control",
                     "delegate_wait",
                     "`can_resume`",

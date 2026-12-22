@@ -198,12 +198,20 @@ pub struct CdpClient {
 impl CdpClient {
     pub async fn connect(ws_url: &str, connect_timeout: Duration) -> Result<Self, CdpError> {
         validate_loopback_ws(ws_url)?;
+        tracing::debug!(ws_url, "connecting to Chrome DevTools Protocol target");
         let (ws_stream, _) =
             tokio::time::timeout(connect_timeout, tokio_tungstenite::connect_async(ws_url))
                 .await
-                .map_err(|_| CdpError::Timeout {
-                    method: "connect".into(),
-                    timeout_ms: connect_timeout.as_millis() as u64,
+                .map_err(|_| {
+                    tracing::warn!(
+                        ws_url,
+                        timeout_ms = connect_timeout.as_millis() as u64,
+                        "CDP WebSocket connect timed out"
+                    );
+                    CdpError::Timeout {
+                        method: "connect".into(),
+                        timeout_ms: connect_timeout.as_millis() as u64,
+                    }
                 })??;
 
         let (mut ws_sink, mut ws_source) = ws_stream.split();
@@ -296,6 +304,7 @@ impl CdpClient {
         &mut self,
         timeout: Duration,
     ) -> Result<(), CdpError> {
+        tracing::debug!(ws_url = %self.ws_url, "reconnecting CDP target for observation");
         // Reuse the original page endpoint. Pending calls and queued frames belong
         // to the old connection and never transfer to the replacement.
         *self = Box::pin(Self::connect(&self.ws_url, timeout)).await?;

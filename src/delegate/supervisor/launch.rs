@@ -6,22 +6,17 @@ use std::time::{Duration, Instant};
 use tokio::time::timeout;
 
 use crate::cdp::{CdpClient, CdpTarget, activate_tab, close_tab, list_targets};
-use crate::gemini_dom::{
-    ApprovalCardInfo, DomSelectors, probe_page, read_last_reply, stop_generation,
-};
+use crate::gemini_dom::{ApprovalCardInfo, DomSelectors};
 use crate::redact::{Redactor, TextKind};
 use crate::sandbox::{ReadRootSpec, strip_verbatim_prefix};
 use crate::task_bus::{FinalizeTaskRequest, SubmitTaskRequest, TaskStatus};
 
-use super::super::attach::{AttachmentPolicy, resolve_attachments_with_cwd};
+use super::super::attach::AttachmentPolicy;
 use super::super::notify::spawn_info_approval_notification;
-use super::super::report::{
-    DelegateReport, ReportContext, build_final_report, build_human_report, has_partial_output,
-    update_persisted_full_report,
-};
+use super::super::report::{DelegateReport, ReportContext, has_partial_output};
 use super::super::session::{
     DelegateSession, WebSessionMeta, ensure_model_not_cooling, filter_model_candidates_against,
-    is_specific_gemini_chat_url, preflight_workspace,
+    is_specific_gemini_chat_url,
 };
 use super::super::tab_lease::{TabAcquireParams, TabLeaseState};
 use super::super::watchdog::{
@@ -124,8 +119,7 @@ async fn launch_phase1_once(
             workspace_root = Some(sup.host.switch_workspace(canonical_target).await?);
         }
     } else if let Some(target_dir) = req.target_dir.clone() {
-        let plan = preflight_workspace(
-            &health,
+        let plan = health.preflight_workspace(
             Some(&target_dir),
             req.auto_switch_workspace,
             req.allow_cross_root,
@@ -170,12 +164,7 @@ async fn launch_phase1_once(
             unrestricted_fs: ws_info.unrestricted_fs,
             attach_any: req.attach_any,
         };
-        resolve_attachments_with_cwd(
-            &req.attachments,
-            &policy,
-            &redactor,
-            req.client_cwd.as_deref(),
-        )?
+        policy.resolve_with_cwd(&req.attachments, &redactor, req.client_cwd.as_deref())?
     };
 
     if sup.host.runtime().is_some() {
@@ -360,11 +349,19 @@ async fn launch_phase1_once(
                     );
                 }
                 sup.tab_leases.mark_suspended(&target.id, &task_id);
-                if let Ok(probe) = probe_page(&cdp, &selectors).await {
+                if let Ok(probe) = selectors.probe_page(&cdp).await {
                     initial_approval_card = probe.approval_card.clone();
                     sup.set_approval_card(&task_id, probe.approval_card);
                 }
             }
+            tracing::info!(
+                task_id = %task_id,
+                target_id = %target.id,
+                managed = is_managed,
+                approval_policy = ?req.approval_policy,
+                initial_approval_pending,
+                "delegated task launched; handing off to supervisor phase 2"
+            );
             Ok(LaunchOutcome::Spawn {
                 response: DelegateStartResponse {
                     task_id: task_id.clone(),
@@ -407,10 +404,16 @@ async fn launch_phase1_once(
             url,
             last_reply_preview,
         }) => {
+            tracing::warn!(
+                task_id = %task_id,
+                target_id = %target.id,
+                reason = block.reason(),
+                "delegated task blocked during phase 1 launch"
+            );
             if !url.is_empty() {
                 current_url = url;
             }
-            let capture = match read_last_reply(&cdp, &selectors).await {
+            let capture = match selectors.read_last_reply(&cdp).await {
                 Ok(reply) if !reply.is_empty() => reply,
                 _ => last_reply_preview,
             };
@@ -457,7 +460,14 @@ async fn launch_phase1_once(
             }))
         }
         Err(StartError::Delegate(err)) => {
-            let stop_ok = timeout(STOP_GENERATION_TIMEOUT, stop_generation(&cdp, &selectors))
+            tracing::warn!(
+                task_id = %task_id,
+                target_id = %target.id,
+                kind = ?err.kind,
+                error = %err.message,
+                "delegated task failed during phase 1 launch"
+            );
+            let stop_ok = timeout(STOP_GENERATION_TIMEOUT, selectors.stop_generation(&cdp))
                 .await
                 .is_ok_and(|res| res.is_ok());
             if opened_new_tab {
@@ -599,14 +609,13 @@ async fn finish_phase1_human(
             paths: paths.as_ref(),
             redactor: &input.redactor,
         };
-        let mut rep = build_final_report(
-            &ctx,
+        let mut rep = ctx.build_final_report(
             TaskStatus::RateLimited,
             Some(capture),
             Some(reason.to_owned()),
         );
         rep.retry_after_sec = Some(retry);
-        update_persisted_full_report(&mut rep);
+        rep.update_persisted_full();
         rep
     } else {
         let approval_card = matches!(input.block, HumanBlock::ApprovalCard);
@@ -635,7 +644,7 @@ async fn finish_phase1_human(
             paths: paths.as_ref(),
             redactor: &input.redactor,
         };
-        build_human_report(&ctx, reason, capture)
+        ctx.build_human_report(reason, capture)
     };
 
     let tab_state = if matches!(

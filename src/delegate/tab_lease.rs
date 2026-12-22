@@ -8,15 +8,12 @@ use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::cdp::{CdpClient, CdpTarget, open_tab};
-use crate::gemini_dom::{DomSelectors, probe_page};
+use crate::gemini_dom::DomSelectors;
 use crate::paths::AppPaths;
 use crate::runtime_state::RuntimeState;
 use crate::sandbox::strip_verbatim_prefix;
 
-use super::session::{
-    DelegateSession, is_fresh_gemini_app_url, is_specific_gemini_chat_url, load_session_with,
-    save_session_with,
-};
+use super::session::{DelegateSession, is_fresh_gemini_app_url, is_specific_gemini_chat_url};
 use super::{DelegateError, DelegateErrorKind, GEMINI_APP_URL};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,7 +128,7 @@ impl TabLeaseStore {
         let _select_guard = self.select_lock.lock().await;
         let canonical_ws = canonicalize_root(&params.workspace_root);
         let legacy_session = if params.continue_chat {
-            load_session_with(params.paths.as_ref(), &canonical_ws)
+            DelegateSession::load_for_workspace(params.paths.as_ref(), &canonical_ws)
         } else {
             None
         };
@@ -169,54 +166,53 @@ impl TabLeaseStore {
             }
         };
 
-        let (target, skip_mention, opened_new_tab, session_hint) =
-            if let Some((target, hint)) = continue_choice {
-                (target, true, false, hint)
-            } else {
-                let mut picked = None;
-                for candidate in fresh_candidates {
-                    let Some(ws_url) = candidate.web_socket_debugger_url.as_deref() else {
-                        continue;
-                    };
-                    let Ok(cdp) = CdpClient::connect(ws_url, Duration::from_secs(2)).await else {
-                        continue;
-                    };
-                    let Ok(Ok(probe)) = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        probe_page(&cdp, &params.selectors),
-                    )
-                    .await
-                    else {
-                        continue;
-                    };
-                    let url_ok = probe.url.is_empty() || is_fresh_gemini_app_url(&probe.url);
-                    if url_ok
-                        && probe.input_ready
-                        && probe.reply_count == 0
-                        && !probe.generating
-                        && !probe.approval_card_visible
-                        && !probe.login_redirect
-                        && !probe.captcha_required
-                        && !probe.rate_limited
-                    {
-                        picked = Some(candidate);
-                        break;
-                    }
-                }
-                if let Some(tab) = picked {
-                    (tab, false, false, None)
-                } else {
-                    let tab = open_tab(params.cdp_port, GEMINI_APP_URL, Duration::from_secs(5))
+        let (target, skip_mention, opened_new_tab, session_hint) = if let Some((target, hint)) =
+            continue_choice
+        {
+            (target, true, false, hint)
+        } else {
+            let mut picked = None;
+            for candidate in fresh_candidates {
+                let Some(ws_url) = candidate.web_socket_debugger_url.as_deref() else {
+                    continue;
+                };
+                let Ok(cdp) = CdpClient::connect(ws_url, Duration::from_secs(2)).await else {
+                    continue;
+                };
+                let Ok(Ok(probe)) =
+                    tokio::time::timeout(Duration::from_secs(2), params.selectors.probe_page(&cdp))
                         .await
-                        .map_err(|e| {
-                            DelegateError::new(
-                                DelegateErrorKind::CdpUnavailable,
-                                format!("failed to open Gemini tab via CDP: {e}"),
-                            )
-                        })?;
-                    (tab, false, true, None)
+                else {
+                    continue;
+                };
+                let url_ok = probe.url.is_empty() || is_fresh_gemini_app_url(&probe.url);
+                if url_ok
+                    && probe.input_ready
+                    && probe.reply_count == 0
+                    && !probe.generating
+                    && !probe.approval_card_visible
+                    && !probe.login_redirect
+                    && !probe.captcha_required
+                    && !probe.rate_limited
+                {
+                    picked = Some(candidate);
+                    break;
                 }
-            };
+            }
+            if let Some(tab) = picked {
+                (tab, false, false, None)
+            } else {
+                let tab = open_tab(params.cdp_port, GEMINI_APP_URL, Duration::from_secs(5))
+                    .await
+                    .map_err(|e| {
+                        DelegateError::new(
+                            DelegateErrorKind::CdpUnavailable,
+                            format!("failed to open Gemini tab via CDP: {e}"),
+                        )
+                    })?;
+                (tab, false, true, None)
+            }
+        };
 
         let now = now_rfc3339();
         let mut guard = self.leases.lock().expect("tab_leases mutex poisoned");
@@ -254,11 +250,8 @@ impl TabLeaseStore {
         drop(guard);
 
         if params.persist_legacy_session && is_specific_gemini_chat_url(&lease.chat_url) {
-            let _ = save_session_with(
-                params.paths.as_ref(),
-                &canonical_ws,
-                &session_from_lease(&lease),
-            );
+            let _ =
+                session_from_lease(&lease).save_for_workspace(params.paths.as_ref(), &canonical_ws);
         }
 
         Ok(AcquiredTab {
@@ -315,11 +308,8 @@ impl TabLeaseStore {
         drop(guard);
 
         if persist_legacy_session && is_specific_gemini_chat_url(&snapshot.chat_url) {
-            let _ = save_session_with(
-                paths,
-                &snapshot.workspace_root,
-                &session_from_lease(&snapshot),
-            );
+            let _ =
+                session_from_lease(&snapshot).save_for_workspace(paths, &snapshot.workspace_root);
         }
     }
 
@@ -387,11 +377,8 @@ impl TabLeaseStore {
             && final_state == TabLeaseState::Idle
             && is_specific_gemini_chat_url(&snapshot.chat_url)
         {
-            let _ = save_session_with(
-                paths,
-                &snapshot.workspace_root,
-                &session_from_lease(&snapshot),
-            );
+            let _ =
+                session_from_lease(&snapshot).save_for_workspace(paths, &snapshot.workspace_root);
         }
     }
 

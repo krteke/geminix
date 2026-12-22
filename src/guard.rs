@@ -8,6 +8,7 @@ use tokio_util::sync::CancellationToken;
 
 pub const HARD_TIMEOUT_MS: u64 = 20_000;
 pub const DEFAULT_TIMEOUT_MS: u64 = HARD_TIMEOUT_MS;
+pub const MAX_GUARD_TIMEOUT_MS: u64 = 305_000;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum GuardError {

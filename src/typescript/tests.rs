@@ -1,4 +1,11 @@
-use super::outline;
+use super::symbols;
+
+fn outline(source: &str) -> Vec<String> {
+    symbols(source)
+        .into_iter()
+        .map(|symbol| symbol.outline(false))
+        .collect()
+}
 
 #[test]
 fn top_level_types_functions_and_precise_keyword_lines() {

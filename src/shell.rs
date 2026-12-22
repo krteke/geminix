@@ -134,12 +134,6 @@ fn validate_arguments_with_limit(
     Ok(timeout_ms.min(max_timeout_ms))
 }
 
-#[cfg(test)]
-fn resolve_cwd(root: &Path, subpath: Option<&str>) -> io::Result<PathBuf> {
-    let sandbox = SandboxPath::new(root).map_err(sandbox_error)?;
-    resolve_cwd_with_sandbox(&sandbox, subpath)
-}
-
 pub(crate) fn resolve_cwd_with_sandbox(
     sandbox: &SandboxPath,
     subpath: Option<&str>,
@@ -199,6 +193,11 @@ fn sandbox_error(error: SandboxError) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn resolve_cwd(root: &Path, subpath: Option<&str>) -> io::Result<PathBuf> {
+        let sandbox = SandboxPath::new(root).map_err(sandbox_error)?;
+        resolve_cwd_with_sandbox(&sandbox, subpath)
+    }
 
     #[test]
     fn validates_commands_and_timeout_defaults_and_cap() {
