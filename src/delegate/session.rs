@@ -46,6 +46,8 @@ pub struct HealthResponse {
     pub redaction: Option<bool>,
     pub root: Option<String>,
     #[serde(default)]
+    pub workspaces: Vec<crate::workspace::WorkspaceEntry>,
+    #[serde(default)]
     pub fs_mode: Option<String>,
     #[serde(default)]
     pub unrestricted_fs: Option<bool>,
@@ -164,14 +166,45 @@ pub(super) fn preflight_workspace(
                 .filter(|s| !s.is_empty());
         }
         if !inside && !unrestricted_fs {
+            let matched_secondary = health
+                .workspaces
+                .iter()
+                .filter_map(|ws| {
+                    let ws_path = Path::new(&ws.root);
+                    let ws_real = fs::canonicalize(ws_path)
+                        .map(strip_verbatim_prefix)
+                        .unwrap_or_else(|_| strip_verbatim_prefix(ws_path));
+                    (target_real == ws_real || target_real.starts_with(&ws_real))
+                        .then_some((ws.name.as_str(), ws_real))
+                })
+                .max_by_key(|(_, ws_real)| ws_real.components().count());
             if auto_switch_workspace {
                 will_switch = true;
-                will_switch_to = Some(target_real.clone());
+                if let Some((_, ws_real)) = matched_secondary {
+                    if target_real != ws_real {
+                        is_subdir = true;
+                        auto_acceptance_cwd = target_real
+                            .strip_prefix(&ws_real)
+                            .ok()
+                            .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                            .filter(|s| !s.is_empty());
+                    }
+                    will_switch_to = Some(ws_real);
+                } else {
+                    will_switch_to = Some(target_real.clone());
+                }
             } else if !allow_cross_root {
+                let extra_hint = matched_secondary
+                    .map(|(alias, _)| {
+                        format!(
+                            " (registered as secondary workspace '{alias}'; run `geminix workspace default {alias}` or pass --auto-switch-workspace)"
+                        )
+                    })
+                    .unwrap_or_default();
                 return Err(DelegateError::new(
                     DelegateErrorKind::WorkspaceConflict,
                     format!(
-                        "TargetDir '{}' is outside gateway root '{}'. Pass --auto-switch-workspace or --allow-cross-root to override.",
+                        "TargetDir '{}' is outside gateway root '{}'. Pass --auto-switch-workspace or --allow-cross-root to override.{extra_hint}",
                         target_real.display(),
                         root_real.display()
                     ),

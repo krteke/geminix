@@ -218,6 +218,21 @@ pub async fn put_json<T: DeserializeOwned>(
     Ok(serde_json::from_str(&resp.body)?)
 }
 
+pub async fn delete_json<T: DeserializeOwned>(
+    port: u16,
+    path: &str,
+    timeout: Duration,
+) -> Result<T, LocalHttpError> {
+    let resp = request_raw(port, "DELETE", path, None, timeout).await?;
+    if !(200..300).contains(&resp.status) {
+        return Err(LocalHttpError::HttpStatus {
+            status: resp.status,
+            body: resp.body,
+        });
+    }
+    Ok(serde_json::from_str(&resp.body)?)
+}
+
 fn try_decode_chunked(mut input: &[u8]) -> Result<Option<String>, LocalHttpError> {
     let mut out = Vec::new();
     while let Some(pos) = input.windows(2).position(|w| w == b"\r\n") {

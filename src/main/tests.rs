@@ -9,7 +9,7 @@ use tempfile::tempdir;
 #[tokio::test]
 async fn explicit_empty_root_reaches_exit_one_validation() {
     let cli = Cli::try_parse_from(["geminix", "--root", ""]).unwrap();
-    assert!(cli.root.as_ref().unwrap().as_os_str().is_empty());
+    assert_eq!(cli.roots, vec![""]);
     assert!(run(cli).await.is_err());
 }
 
@@ -122,9 +122,9 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
         .with_delegate(false)
         .unwrap();
     let guard = ExecutionGuard::new();
-    let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let registry = WorkspaceRegistry::from_single(tools);
     let manager = Arc::new(WorkspaceManager {
-        current: shared.clone(),
+        registry: registry.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
@@ -146,7 +146,7 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
             runtime_dir: dir.path().join("run"),
         },
     });
-    let server = McpServer::from_shared(shared, guard, ToolOptions::default());
+    let server = McpServer::from_registry(registry, guard, ToolOptions::default());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -361,9 +361,9 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
     assert_eq!(tools.read_root_aliases(), vec!["@shots"]);
     assert!(tools.allow_read_image());
 
-    let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let registry = WorkspaceRegistry::from_single(tools);
     let manager = WorkspaceManager {
-        current: shared,
+        registry,
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
@@ -435,9 +435,9 @@ async fn suspended_tasks_block_workspace_switch() {
         .unwrap();
     bus.claim_pending_task(Some(&task.task_id)).unwrap();
 
-    let shared = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
+    let registry = WorkspaceRegistry::from_single(tools);
     let manager = WorkspaceManager {
-        current: shared,
+        registry,
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
@@ -460,4 +460,65 @@ async fn suspended_tasks_block_workspace_switch() {
         let (status, _) = manager.switch_root(&root2).await.unwrap_err();
         assert_eq!(status, axum::http::StatusCode::CONFLICT);
     }
+}
+
+#[test]
+fn cli_parses_repeatable_roots_and_workspace_subcommands() {
+    let cli =
+        Cli::try_parse_from(["geminix", "--root", "/tmp/main", "--root", "lib=/tmp/lib"]).unwrap();
+    assert_eq!(cli.roots, vec!["/tmp/main", "lib=/tmp/lib"]);
+
+    let add = Cli::try_parse_from([
+        "geminix",
+        "workspace",
+        "add",
+        "/tmp/extra",
+        "--name",
+        "extra",
+        "--default",
+        "--port",
+        "3010",
+    ])
+    .unwrap();
+    match add.command {
+        Some(Commands::Workspace {
+            action:
+                WorkspaceAction::Add {
+                    path,
+                    name,
+                    set_default,
+                    port,
+                },
+        }) => {
+            assert_eq!(path, PathBuf::from("/tmp/extra"));
+            assert_eq!(name.as_deref(), Some("extra"));
+            assert!(set_default);
+            assert_eq!(port, 3010);
+        }
+        _ => panic!("expected workspace add command"),
+    }
+
+    let list = Cli::try_parse_from(["geminix", "workspace", "list"]).unwrap();
+    assert!(matches!(
+        list.command,
+        Some(Commands::Workspace {
+            action: WorkspaceAction::List { port: 3006 }
+        })
+    ));
+
+    let rm = Cli::try_parse_from(["geminix", "workspace", "remove", "extra"]).unwrap();
+    assert!(matches!(
+        rm.command,
+        Some(Commands::Workspace {
+            action: WorkspaceAction::Remove { ref name, port: 3006 }
+        }) if name == "extra"
+    ));
+
+    let def = Cli::try_parse_from(["geminix", "workspace", "default", "lib"]).unwrap();
+    assert!(matches!(
+        def.command,
+        Some(Commands::Workspace {
+            action: WorkspaceAction::Default { ref name, port: 3006 }
+        }) if name == "lib"
+    ));
 }

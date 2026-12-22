@@ -493,11 +493,14 @@ impl AgentTools {
         // Validation failures are rejected calls, not a failed cargo check.
         self.executor
             .validate(&args.preset, args.args.as_deref().unwrap_or(&[]))?;
+        let workdir =
+            crate::shell::resolve_cwd_with_sandbox(&self.sandbox, args.subpath.as_deref())?;
         let result = self
             .executor
-            .execute(
+            .execute_in_dir(
                 &args.preset,
                 args.args.as_deref().unwrap_or(&[]),
+                &workdir,
                 args.timeout_ms,
                 cancel,
             )

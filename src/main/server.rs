@@ -5,7 +5,7 @@ use std::time::Duration;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::middleware;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use geminix::delegate::{
     ApproveRequest, DelegateError, DelegateErrorKind, DelegateStartRequest, DelegateSupervisor,
@@ -19,6 +19,7 @@ use geminix::task_bus::{
     CancelTaskRequest, FinalizeTaskRequest, SubmitTaskRequest, TaskBusError, TransitionTaskRequest,
 };
 use geminix::tools::{AgentTools, McpServer, tool_definitions_with_options};
+use geminix::workspace::WorkspaceRegistry;
 use rmcp::transport::streamable_http_server::{
     StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
 };
@@ -63,8 +64,22 @@ struct SwitchWorkspaceRequest {
     root: String,
 }
 
+#[derive(serde::Deserialize)]
+struct AddWorkspaceRequest {
+    root: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    set_default: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct SetDefaultWorkspaceRequest {
+    name: String,
+}
+
 pub(super) struct WorkspaceManager {
-    pub(super) current: Arc<std::sync::RwLock<Arc<AgentTools>>>,
+    pub(super) registry: WorkspaceRegistry,
     pub(super) switch_lock: tokio::sync::Mutex<()>,
     pub(super) allowlist_path: PathBuf,
     pub(super) key_file_path: PathBuf,
@@ -83,16 +98,11 @@ pub(super) struct WorkspaceManager {
 
 impl WorkspaceManager {
     pub(super) fn current_tools(&self) -> Arc<AgentTools> {
-        self.current
-            .read()
-            .expect("workspace RwLock poisoned")
-            .clone()
+        self.registry.default_tools()
     }
 
     pub(super) fn replace_tools(&self, tools: AgentTools) {
-        let mut slot = self.current.write().expect("workspace RwLock poisoned");
-        slot.retire();
-        *slot = Arc::new(tools);
+        self.registry.replace_default(tools);
     }
 
     pub(super) fn build_tools(&self, root: &Path) -> super::AppResult<AgentTools> {
@@ -117,25 +127,24 @@ impl WorkspaceManager {
         }
     }
 
-    pub(super) async fn switch_root(
+    fn ensure_workspace_idle(
         &self,
-        new_root: &Path,
-    ) -> Result<Value, (StatusCode, Json<Value>)> {
-        let _switch_guard = self.switch_lock.lock().await;
+        target: &AgentTools,
+        action: &str,
+    ) -> Result<(), (StatusCode, Json<Value>)> {
         if let Some(lease) = self.managed_lease()? {
             return Err(super::managed::workspace_conflict(format!(
                 "workspace is leased to task {}",
                 lease.task_id
             )));
         }
-        let current = self.current_tools();
-        if let Some(bus) = current.task_bus() {
+        if let Some(bus) = target.task_bus() {
             if let Some(active_id) = bus.active_task_id() {
                 return Err((
                     StatusCode::CONFLICT,
                     Json(json!({
                         "error": "workspace_busy",
-                        "message": format!("cannot switch workspace while task {active_id} is active"),
+                        "message": format!("cannot {action} while task {active_id} is active"),
                         "active_task_id": active_id,
                     })),
                 ));
@@ -145,23 +154,16 @@ impl WorkspaceManager {
                     StatusCode::CONFLICT,
                     Json(json!({
                         "error": "workspace_busy",
-                        "message": "cannot switch workspace while MCP tool calls are in flight",
+                        "message": format!("cannot {action} while MCP tool calls are in flight"),
                         "active_task_id": Value::Null,
                     })),
                 ));
             }
         }
-        let Ok(_mutation_guard) = current.mutation_lock().try_lock() else {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "error": "workspace_busy",
-                    "message": "cannot switch workspace while a tool operation is running",
-                    "active_task_id": current.task_bus().and_then(|b| b.active_task_id()),
-                })),
-            ));
-        };
+        Ok(())
+    }
 
+    fn validate_sandbox_root(&self, new_root: &Path) -> Result<PathBuf, (StatusCode, Json<Value>)> {
         if new_root.as_os_str().is_empty() || !new_root.is_dir() {
             return Err((
                 StatusCode::BAD_REQUEST,
@@ -171,9 +173,18 @@ impl WorkspaceManager {
                 })),
             ));
         }
+        let canonical = std::fs::canonicalize(new_root).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_root",
+                    "message": format!("cannot canonicalize root: {error}"),
+                })),
+            )
+        })?;
         if !self.unrestricted_fs {
             if let Err(error) =
-                AllowlistExecutor::ensure_outside_root(new_root, &self.allowlist_path)
+                AllowlistExecutor::ensure_outside_root(&canonical, &self.allowlist_path)
             {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -185,7 +196,7 @@ impl WorkspaceManager {
             }
             if self.key_file_path.exists()
                 && let Err(error) =
-                    AllowlistExecutor::ensure_outside_root(new_root, &self.key_file_path)
+                    AllowlistExecutor::ensure_outside_root(&canonical, &self.key_file_path)
             {
                 return Err((
                     StatusCode::BAD_REQUEST,
@@ -196,18 +207,51 @@ impl WorkspaceManager {
                 ));
             }
         }
+        Ok(canonical)
+    }
 
+    pub(super) async fn switch_root(
+        &self,
+        new_root: &Path,
+    ) -> Result<Value, (StatusCode, Json<Value>)> {
+        let _switch_guard = self.switch_lock.lock().await;
+        let current = self.current_tools();
+        self.ensure_workspace_idle(&current, "switch workspace")?;
+        let Ok(_mutation_guard) = current.mutation_lock().try_lock() else {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "workspace_busy",
+                    "message": "cannot switch workspace while a tool operation is running",
+                    "active_task_id": current.task_bus().and_then(|b| b.active_task_id()),
+                })),
+            ));
+        };
+
+        let canonical = self.validate_sandbox_root(new_root)?;
         let previous_root = strip_verbatim_prefix(current.root()).display().to_string();
-        let next_tools = self.build_tools(new_root).map_err(|error| {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "workspace_init_failed", "message": error.to_string() })),
-            )
-        })?;
-        let new_display = strip_verbatim_prefix(next_tools.root())
-            .display()
-            .to_string();
-        self.replace_tools(next_tools);
+
+        let new_display = if let Some((existing_name, _)) = self.registry.find_by_root(&canonical) {
+            let (_, entry) = self.registry.set_default(&existing_name).map_err(|msg| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "workspace_switch_failed", "message": msg })),
+                )
+            })?;
+            entry.root
+        } else {
+            let next_tools = self.build_tools(&canonical).map_err(|error| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "workspace_init_failed", "message": error.to_string() })),
+                )
+            })?;
+            let display = strip_verbatim_prefix(next_tools.root())
+                .display()
+                .to_string();
+            self.replace_tools(next_tools);
+            display
+        };
         let fs_mode = if self.unrestricted_fs {
             "unrestricted"
         } else {
@@ -217,8 +261,140 @@ impl WorkspaceManager {
             "status": "ok",
             "previous_root": previous_root,
             "root": new_display,
+            "default_workspace": self.registry.default_name(),
+            "workspaces": self.registry.list(),
             "fs_mode": fs_mode,
             "unrestricted_fs": self.unrestricted_fs,
+        }))
+    }
+
+    pub(super) async fn add_workspace(
+        &self,
+        new_root: &Path,
+        name: Option<&str>,
+        set_default: bool,
+    ) -> Result<Value, (StatusCode, Json<Value>)> {
+        let _switch_guard = self.switch_lock.lock().await;
+        let current = self.current_tools();
+        let _mutation_guard = if set_default {
+            self.ensure_workspace_idle(&current, "switch default workspace")?;
+            let Ok(guard) = current.mutation_lock().try_lock() else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "workspace_busy",
+                        "message": "cannot switch default workspace while a tool operation is running",
+                        "active_task_id": current.task_bus().and_then(|b| b.active_task_id()),
+                    })),
+                ));
+            };
+            Some(guard)
+        } else {
+            None
+        };
+
+        let canonical = self.validate_sandbox_root(new_root)?;
+        let next_tools = self.build_tools(&canonical).map_err(|error| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "workspace_init_failed", "message": error.to_string() })),
+            )
+        })?;
+        let mut entry = self.registry.add(name, next_tools).map_err(|message| {
+            let status = if message.contains("already registered") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(json!({ "error": "workspace_add_failed", "message": message })),
+            )
+        })?;
+        if set_default {
+            let (_, updated) = self.registry.set_default(&entry.name).map_err(|message| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "workspace_switch_failed", "message": message })),
+                )
+            })?;
+            entry = updated;
+        }
+        Ok(json!({
+            "status": "ok",
+            "workspace": entry,
+            "default_workspace": self.registry.default_name(),
+            "workspaces": self.registry.list(),
+        }))
+    }
+
+    pub(super) async fn set_default_workspace(
+        &self,
+        name: &str,
+    ) -> Result<Value, (StatusCode, Json<Value>)> {
+        let _switch_guard = self.switch_lock.lock().await;
+        let current = self.current_tools();
+        self.ensure_workspace_idle(&current, "switch default workspace")?;
+        let Ok(_mutation_guard) = current.mutation_lock().try_lock() else {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "workspace_busy",
+                    "message": "cannot switch default workspace while a tool operation is running",
+                    "active_task_id": current.task_bus().and_then(|b| b.active_task_id()),
+                })),
+            ));
+        };
+        let previous_root = strip_verbatim_prefix(current.root()).display().to_string();
+        let (previous_name, entry) = self.registry.set_default(name).map_err(|message| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "workspace_not_found", "message": message })),
+            )
+        })?;
+        Ok(json!({
+            "status": "ok",
+            "previous_workspace": previous_name,
+            "previous_root": previous_root,
+            "default_workspace": entry.name,
+            "root": entry.root,
+            "workspaces": self.registry.list(),
+        }))
+    }
+
+    pub(super) async fn remove_workspace(
+        &self,
+        name: &str,
+    ) -> Result<Value, (StatusCode, Json<Value>)> {
+        let _switch_guard = self.switch_lock.lock().await;
+        let (_, target) = self.registry.get(Some(name)).map_err(|message| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "workspace_not_found", "message": message })),
+            )
+        })?;
+        self.ensure_workspace_idle(&target, "remove workspace")?;
+        let Ok(_mutation_guard) = target.mutation_lock().try_lock() else {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "workspace_busy",
+                    "message": "cannot remove workspace while a tool operation is running",
+                    "active_task_id": target.task_bus().and_then(|b| b.active_task_id()),
+                })),
+            ));
+        };
+        let (removed, _, new_default) = self.registry.remove(name).map_err(|message| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "workspace_remove_failed", "message": message })),
+            )
+        })?;
+        Ok(json!({
+            "status": "ok",
+            "removed": removed,
+            "default_workspace": new_default,
+            "workspaces": self.registry.list(),
         }))
     }
 }
@@ -351,6 +527,8 @@ pub(super) fn app_with_max_mcp_body_and_supervisor(
                     }),
                     "extra_read_roots_count": tools.read_roots().len(),
                     "root": root_display,
+                    "default_workspace": state.manager.registry.default_name(),
+                    "workspaces": state.manager.registry.list(),
                     "fs_mode": fs_mode,
                     "unrestricted_fs": unrestricted_fs,
                     "active_task_id": bus.as_ref().and_then(|b| b.active_task_id()),
@@ -386,6 +564,8 @@ pub(super) fn app_with_max_mcp_body_and_supervisor(
                     .collect();
                 Json(json!({
                     "root": root_display,
+                    "default_workspace": state.manager.registry.default_name(),
+                    "workspaces": state.manager.registry.list(),
                     "fs_mode": fs_mode,
                     "unrestricted_fs": unrestricted_fs,
                     "read_roots": read_roots,
@@ -400,6 +580,44 @@ pub(super) fn app_with_max_mcp_body_and_supervisor(
                         Ok(payload) => Ok(Json(payload)),
                         Err(err) => Err(err),
                     }
+                },
+            ),
+        )
+        .route(
+            "/local/workspaces",
+            get(|State(state): State<LocalAppState>| async move {
+                Json(json!({
+                    "default_workspace": state.manager.registry.default_name(),
+                    "workspaces": state.manager.registry.list(),
+                }))
+            })
+            .post(
+                |State(state): State<LocalAppState>, Json(req): Json<AddWorkspaceRequest>| async move {
+                    state
+                        .manager
+                        .add_workspace(Path::new(&req.root), req.name.as_deref(), req.set_default)
+                        .await
+                        .map(Json)
+                },
+            ),
+        )
+        .route(
+            "/local/workspaces/default",
+            post(
+                |State(state): State<LocalAppState>, Json(req): Json<SetDefaultWorkspaceRequest>| async move {
+                    state
+                        .manager
+                        .set_default_workspace(&req.name)
+                        .await
+                        .map(Json)
+                },
+            ),
+        )
+        .route(
+            "/local/workspaces/{name}",
+            delete(
+                |State(state): State<LocalAppState>, AxumPath(name): AxumPath<String>| async move {
+                    state.manager.remove_workspace(&name).await.map(Json)
                 },
             ),
         )

@@ -824,3 +824,198 @@ fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
     assert_eq!(snap_ex["task"]["status"], "failed");
     assert_eq!(snap_ex["task"]["report"]["acceptance_passed"], false);
 }
+
+#[test]
+fn multi_workspace_startup_http_management_and_mcp_routing() {
+    let dir = tempdir().unwrap();
+    let ws_app = dir.path().join("app");
+    let ws_lib = dir.path().join("lib");
+    let ws_docs = dir.path().join("docs");
+    fs::create_dir_all(&ws_app).unwrap();
+    fs::create_dir_all(&ws_lib).unwrap();
+    fs::create_dir_all(&ws_docs).unwrap();
+    fs::write(ws_app.join("tag.txt"), "from-app\n").unwrap();
+    fs::write(ws_lib.join("tag.txt"), "from-lib\n").unwrap();
+    fs::write(ws_docs.join("tag.txt"), "from-docs\n").unwrap();
+
+    let allowlist = dir.path().join("allowlist.toml");
+    fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+    let key_file = dir.path().join("secret.key");
+    let paths = AppPaths::from_base(&dir.path().join("xdg"));
+    let port = free_port();
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_geminix"))
+        .args([
+            "--root",
+            &format!("app={}", ws_app.display()),
+            "--root",
+            &format!("lib={}", ws_lib.display()),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--allowlist",
+            allowlist.to_str().unwrap(),
+            "--key-file",
+            key_file.to_str().unwrap(),
+        ])
+        .env("GEMINIX_CONFIG_DIR", &paths.config_dir)
+        .env("GEMINIX_DATA_DIR", &paths.data_dir)
+        .env("GEMINIX_STATE_DIR", &paths.state_dir)
+        .env("GEMINIX_CACHE_DIR", &paths.cache_dir)
+        .env("GEMINIX_RUNTIME_DIR", &paths.runtime_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("geminix exited early with {status}");
+        }
+        if let Ok((200, _)) = http_request(port, "GET", "/health", &[], None) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "server did not become healthy");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let key = fs::read_to_string(&key_file).unwrap().trim().to_owned();
+    let srv = TestServer {
+        _dir: dir,
+        child,
+        port,
+        key,
+    };
+
+    // 1. /local/workspaces reports both startup workspaces.
+    let (st, list_body) = http_request(srv.port, "GET", "/local/workspaces", &[], None).unwrap();
+    assert_eq!(st, 200, "{list_body}");
+    let list_json: Value = serde_json::from_str(&list_body).unwrap();
+    assert_eq!(list_json["default_workspace"], "app");
+    assert_eq!(list_json["workspaces"].as_array().unwrap().len(), 2);
+
+    // 2. MCP tools/call routes to `app` by default and `lib` when workspace="lib".
+    let read_default = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "batch_read",
+            "arguments": { "items": [{ "path": "tag.txt" }] }
+        })),
+    );
+    assert!(
+        read_default["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("from-app"),
+        "{read_default}"
+    );
+    let read_lib = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "batch_read",
+            "arguments": { "workspace": "lib", "items": [{ "path": "tag.txt" }] }
+        })),
+    );
+    assert!(
+        read_lib["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("from-lib"),
+        "{read_lib}"
+    );
+
+    // 3. Dynamically add a third workspace (`docs`), reject duplicates, and read from it via MCP.
+    let add_payload = json!({
+        "root": ws_docs.display().to_string(),
+        "name": "docs"
+    })
+    .to_string();
+    let (st_add, add_body) = http_request(
+        srv.port,
+        "POST",
+        "/local/workspaces",
+        &[("Content-Type", "application/json")],
+        Some(&add_payload),
+    )
+    .unwrap();
+    assert_eq!(st_add, 200, "{add_body}");
+    let (st_dup, _) = http_request(
+        srv.port,
+        "POST",
+        "/local/workspaces",
+        &[("Content-Type", "application/json")],
+        Some(&add_payload),
+    )
+    .unwrap();
+    assert_eq!(st_dup, 409);
+
+    let read_docs = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "batch_read",
+            "arguments": { "workspace": "docs", "items": [{ "path": "tag.txt" }] }
+        })),
+    );
+    assert!(
+        read_docs["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("from-docs"),
+        "{read_docs}"
+    );
+
+    // 4. POST /local/workspace with an already-registered root promotes it without dropping others.
+    let switch_payload = json!({ "root": ws_lib.display().to_string() }).to_string();
+    let (st_sw, sw_body) = http_request(
+        srv.port,
+        "POST",
+        "/local/workspace",
+        &[("Content-Type", "application/json")],
+        Some(&switch_payload),
+    )
+    .unwrap();
+    assert_eq!(st_sw, 200, "{sw_body}");
+    let sw_json: Value = serde_json::from_str(&sw_body).unwrap();
+    assert_eq!(sw_json["default_workspace"], "lib");
+    assert_eq!(sw_json["workspaces"].as_array().unwrap().len(), 3);
+
+    // 5. Switch default via /local/workspaces/default and remove a workspace.
+    let (st_def, def_body) = http_request(
+        srv.port,
+        "POST",
+        "/local/workspaces/default",
+        &[("Content-Type", "application/json")],
+        Some(r#"{"name":"docs"}"#),
+    )
+    .unwrap();
+    assert_eq!(st_def, 200, "{def_body}");
+    let read_new_default = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "batch_read",
+            "arguments": { "items": [{ "path": "tag.txt" }] }
+        })),
+    );
+    assert!(
+        read_new_default["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("from-docs"),
+        "{read_new_default}"
+    );
+
+    let (st_rm, rm_body) =
+        http_request(srv.port, "DELETE", "/local/workspaces/docs", &[], None).unwrap();
+    assert_eq!(st_rm, 200, "{rm_body}");
+    let rm_json: Value = serde_json::from_str(&rm_body).unwrap();
+    assert_eq!(rm_json["default_workspace"], "app");
+    assert_eq!(rm_json["workspaces"].as_array().unwrap().len(), 2);
+
+    // Removing the last remaining workspace fails with 400.
+    let (st_rm2, _) = http_request(srv.port, "DELETE", "/local/workspaces/lib", &[], None).unwrap();
+    assert_eq!(st_rm2, 200);
+    let (st_rm_last, _) =
+        http_request(srv.port, "DELETE", "/local/workspaces/app", &[], None).unwrap();
+    assert_eq!(st_rm_last, 400);
+}

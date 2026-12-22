@@ -20,5 +20,6 @@ pub mod state;
 mod symbols;
 pub mod task_bus;
 pub mod tools;
-mod typescript;
+pub mod typescript;
+pub mod workspace;
 pub mod write_fence;

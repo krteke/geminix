@@ -467,6 +467,7 @@ impl GatewayHost for ManagedHost {
             delegate: Some(self.manager.enable_delegate),
             redaction: Some(tools.redactor().is_enabled()),
             root: Some(strip_verbatim_prefix(tools.root()).display().to_string()),
+            workspaces: self.manager.registry.list(),
             fs_mode: Some(if unrestricted_fs {
                 "unrestricted".to_owned()
             } else {

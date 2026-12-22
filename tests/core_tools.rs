@@ -891,6 +891,7 @@ async fn scoped_exec_rejects_unknown_commands_injection_and_updates_real_cargo_c
                 ScopedExecArgs {
                     preset: preset.into(),
                     args: Some(args.into_iter().map(str::to_owned).collect()),
+                    subpath: None,
                     timeout_ms: None,
                 },
                 CancellationToken::new(),
@@ -904,6 +905,7 @@ async fn scoped_exec_rejects_unknown_commands_injection_and_updates_real_cargo_c
             ScopedExecArgs {
                 preset: "cargo_check".into(),
                 args: None,
+                subpath: None,
                 timeout_ms: None,
             },
             CancellationToken::new(),
@@ -919,6 +921,85 @@ async fn scoped_exec_rejects_unknown_commands_injection_and_updates_real_cargo_c
             .status,
         CheckStatus::Pass
     );
+}
+
+#[tokio::test]
+async fn scoped_exec_supports_stateless_subpath_and_rejects_escapes() {
+    let temp = Workspace::new();
+    let sub = temp.path().join("sub_pkg");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("marker.txt"), "ok").unwrap();
+    let allowlist = temp._temp.path().join("allowlist_pwd.toml");
+    fs::write(
+        &allowlist,
+        r#"
+max_timeout_ms = 5000
+max_response_bytes = 98304
+[presets.pwd]
+program = "pwd"
+allow_extra_args = false
+read_only = true
+"#,
+    )
+    .unwrap();
+    let tools = AgentTools::new_with_paths(
+        temp.path(),
+        &allowlist,
+        false,
+        temp.paths.protected_dirs(),
+        Vec::new(),
+        false,
+        &temp.paths,
+    )
+    .unwrap();
+
+    let in_sub = tools
+        .scoped_exec(
+            ScopedExecArgs {
+                preset: "pwd".into(),
+                args: None,
+                subpath: Some("sub_pkg".into()),
+                timeout_ms: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(in_sub.contains("status: Pass"), "{in_sub}");
+    assert!(in_sub.contains("sub_pkg"), "{in_sub}");
+
+    // Next call without subpath runs back at workspace root (stateless).
+    let at_root = tools
+        .scoped_exec(
+            ScopedExecArgs {
+                preset: "pwd".into(),
+                args: None,
+                subpath: None,
+                timeout_ms: None,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(at_root.contains("status: Pass"), "{at_root}");
+    assert!(!at_root.contains("sub_pkg"), "{at_root}");
+
+    // Reject parent traversal, non-existent dir, and file-as-subpath.
+    for bad in ["../", "missing_dir", "sub_pkg/marker.txt"] {
+        let err = tools
+            .scoped_exec(
+                ScopedExecArgs {
+                    preset: "pwd".into(),
+                    args: None,
+                    subpath: Some(bad.into()),
+                    timeout_ms: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(
+            err.starts_with("[ERROR]"),
+            "expected error for {bad}: {err}"
+        );
+    }
 }
 
 #[test]

@@ -249,6 +249,7 @@ fn preflight_workspace_checks_containment_subdirs_and_switch_flags() {
         delegate: Some(true),
         redaction: Some(true),
         root: Some(root.path().display().to_string()),
+        workspaces: Vec::new(),
         fs_mode: Some("sandbox".into()),
         unrestricted_fs: Some(false),
     };
@@ -285,6 +286,38 @@ fn preflight_workspace_checks_containment_subdirs_and_switch_flags() {
         preflight_workspace(&unrestricted, Some(outside.path()), false, false).unwrap();
     assert!(!unrestricted_plan.preflight.will_switch);
     assert!(unrestricted_plan.preflight.unrestricted_fs);
+
+    // Secondary registered workspace subdir switches to the registered workspace root and sets auto_acceptance_cwd.
+    let sec_sub = outside.path().join("packages").join("web");
+    fs::create_dir_all(&sec_sub).unwrap();
+    let mut multi = health.clone();
+    multi.workspaces = vec![
+        crate::workspace::WorkspaceEntry {
+            name: "main".into(),
+            root: root.path().display().to_string(),
+            is_default: true,
+        },
+        crate::workspace::WorkspaceEntry {
+            name: "extra".into(),
+            root: outside.path().display().to_string(),
+            is_default: false,
+        },
+    ];
+    let sec_plan = preflight_workspace(&multi, Some(&sec_sub), true, false).unwrap();
+    assert!(sec_plan.preflight.will_switch);
+    assert!(sec_plan.preflight.is_subdir);
+    assert_eq!(
+        sec_plan.will_switch_to,
+        Some(fs::canonicalize(outside.path()).unwrap())
+    );
+    assert_eq!(
+        sec_plan.auto_acceptance_cwd.as_deref(),
+        Some("packages/web")
+    );
+
+    let sec_err = preflight_workspace(&multi, Some(&sec_sub), false, false).unwrap_err();
+    assert_eq!(sec_err.kind, DelegateErrorKind::WorkspaceConflict);
+    assert!(sec_err.message.contains("extra"), "{}", sec_err.message);
 }
 
 #[test]

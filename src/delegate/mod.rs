@@ -43,10 +43,11 @@ use serde_json::{Value, json};
 
 use crate::cdp::{CdpClient, CdpTarget, list_targets};
 use crate::gemini_dom::{DomSelectors, PageProbe, probe_page};
-use crate::local_http::{LocalHttpError, get_json, post_json};
+use crate::local_http::{LocalHttpError, delete_json, get_json, post_json};
 use crate::runtime_state::validate_task_id;
 use crate::sandbox::strip_verbatim_prefix;
 use crate::task_bus::{TaskStatus, TaskTemplate};
+use crate::workspace::validate_workspace_alias;
 
 use report::emit_report;
 use session::classify_http_error;
@@ -463,6 +464,109 @@ pub async fn run_workspace_set(port: u16, path: &Path) -> i32 {
         }
         Err(err) => {
             eprintln!("geminix workspace set: {err}");
+            1
+        }
+    }
+}
+
+pub async fn run_workspace_list(port: u16) -> i32 {
+    match get_json::<Value>(port, "/local/workspaces", Duration::from_secs(5)).await {
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            eprintln!("geminix workspace list: {err}");
+            1
+        }
+    }
+}
+
+pub async fn run_workspace_add(
+    port: u16,
+    path: &Path,
+    name: Option<&str>,
+    set_default: bool,
+) -> i32 {
+    if let Some(alias) = name
+        && let Err(err) = validate_workspace_alias(alias)
+    {
+        eprintln!("geminix workspace add: {err}");
+        return 1;
+    }
+    if path.as_os_str().is_empty() || !path.is_dir() {
+        eprintln!(
+            "geminix workspace add: path must be a non-empty existing directory: {}",
+            path.display()
+        );
+        return 1;
+    }
+    let canonical = match fs::canonicalize(path) {
+        Ok(p) => strip_verbatim_prefix(p),
+        Err(err) => {
+            eprintln!(
+                "geminix workspace add: cannot resolve {}: {err}",
+                path.display()
+            );
+            return 1;
+        }
+    };
+    let mut payload = json!({
+        "root": canonical.display().to_string(),
+        "set_default": set_default,
+    });
+    if let Some(alias) = name {
+        payload["name"] = json!(alias);
+    }
+    match post_json::<Value>(port, "/local/workspaces", &payload, Duration::from_secs(5)).await {
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            eprintln!("geminix workspace add: {err}");
+            1
+        }
+    }
+}
+
+pub async fn run_workspace_remove(port: u16, name: &str) -> i32 {
+    if let Err(err) = validate_workspace_alias(name) {
+        eprintln!("geminix workspace remove: {err}");
+        return 1;
+    }
+    let path = format!("/local/workspaces/{name}");
+    match delete_json::<Value>(port, &path, Duration::from_secs(5)).await {
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            eprintln!("geminix workspace remove: {err}");
+            1
+        }
+    }
+}
+
+pub async fn run_workspace_default(port: u16, name: &str) -> i32 {
+    if let Err(err) = validate_workspace_alias(name) {
+        eprintln!("geminix workspace default: {err}");
+        return 1;
+    }
+    match post_json::<Value>(
+        port,
+        "/local/workspaces/default",
+        &json!({ "name": name }),
+        Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(val) => {
+            println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            0
+        }
+        Err(err) => {
+            eprintln!("geminix workspace default: {err}");
             1
         }
     }

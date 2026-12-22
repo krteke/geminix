@@ -372,11 +372,35 @@ impl AllowlistExecutor {
         timeout_ms: Option<u64>,
         cancel_token: CancellationToken,
     ) -> Result<ExecResult, ExecError> {
-        let workdir = self.sandbox.resolve_existing(".")?;
+        self.execute_in(name, args, None, timeout_ms, cancel_token)
+            .await
+    }
+
+    pub async fn execute_in(
+        &self,
+        name: &str,
+        args: &[String],
+        subpath: Option<&str>,
+        timeout_ms: Option<u64>,
+        cancel_token: CancellationToken,
+    ) -> Result<ExecResult, ExecError> {
+        let workdir = crate::shell::resolve_cwd_with_sandbox(&self.sandbox, subpath)?;
+        self.execute_in_dir(name, args, &workdir, timeout_ms, cancel_token)
+            .await
+    }
+
+    pub(crate) async fn execute_in_dir(
+        &self,
+        name: &str,
+        args: &[String],
+        workdir: &Path,
+        timeout_ms: Option<u64>,
+        cancel_token: CancellationToken,
+    ) -> Result<ExecResult, ExecError> {
         let timeout_ms = timeout_ms
             .unwrap_or(self.max_timeout_ms)
             .min(self.max_timeout_ms);
-        self.execute_inner(name, args, &workdir, timeout_ms, cancel_token)
+        self.execute_inner(name, args, workdir, timeout_ms, cancel_token)
             .await
     }
 

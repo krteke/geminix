@@ -17,6 +17,7 @@ use crate::sandbox::{ReadRoot, ReadRootSpec, SandboxPath};
 use crate::snapshot::SnapshotManager;
 use crate::state::WorkspaceLedger;
 use crate::task_bus::{ReportStatus, TaskBus};
+use crate::workspace::{WorkspaceEntry, WorkspaceRegistry};
 use crate::write_fence::WriteFence;
 
 mod args;
@@ -38,7 +39,7 @@ const EXCLUDED: &[&str] = &[".git", "target", "node_modules"];
 type ToolError = Box<dyn std::error::Error + Send + Sync>;
 type ToolResult<T> = Result<T, ToolError>;
 
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for a local Rust/TypeScript workspace. Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist. shell_exec is unrestricted OS shell access (sh), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for local Rust/TypeScript workspace(s). Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). When multiple workspaces are registered, pass optional workspace=\"<name>\" on any workspace tool (omitted targets the default workspace). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with verify='cargo_check' for Rust; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist (with optional workspace-relative subpath). shell_exec is unrestricted OS shell access (sh), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
 pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task to read the active delegated task and follow its completion instructions.";
 
@@ -63,16 +64,24 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
         description: &'static str,
         read_only: bool,
     ) -> Tool {
-        let schema = schemars::schema_for!(A).to_value();
-        Tool::new(
-            name,
-            description,
-            schema
-                .as_object()
-                .expect("argument schema is an object")
-                .clone(),
-        )
-        .with_annotations(
+        let mut schema = schemars::schema_for!(A)
+            .to_value()
+            .as_object()
+            .expect("argument schema is an object")
+            .clone();
+        if let Some(props) = schema
+            .get_mut("properties")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            props.insert(
+                "workspace".to_owned(),
+                serde_json::json!({
+                    "description": "Optional registered workspace alias to target (defaults to the primary workspace).",
+                    "type": ["string", "null"]
+                }),
+            );
+        }
+        Tool::new(name, description, schema).with_annotations(
             ToolAnnotations::new()
                 .read_only(read_only)
                 .destructive(!read_only),
@@ -112,7 +121,7 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
             ),
             definition::<ScopedExecArgs>(
                 "scoped_exec",
-                "Run a configured allowlist preset without a shell; accepts only permitted arguments and bounded execution/output.",
+                "Run a configured allowlist preset without a shell; accepts only permitted arguments, optional workspace-relative subpath, and bounded execution/output.",
                 false,
             ),
             definition::<ShellExecArgs>(
@@ -155,14 +164,27 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
     }
     if options.allow_read_image {
         static READ_IMAGE_DEFINITION: LazyLock<Tool> = LazyLock::new(|| {
-            let schema = schemars::schema_for!(ReadImageArgs).to_value();
+            let mut schema = schemars::schema_for!(ReadImageArgs)
+                .to_value()
+                .as_object()
+                .expect("argument schema is an object")
+                .clone();
+            if let Some(props) = schema
+                .get_mut("properties")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                props.insert(
+                    "workspace".to_owned(),
+                    serde_json::json!({
+                        "description": "Optional registered workspace alias to target (defaults to the primary workspace).",
+                        "type": ["string", "null"]
+                    }),
+                );
+            }
             Tool::new(
                 "read_image",
                 "Read a local PNG, JPEG, WebP, or GIF image file (inside workspace root or configured @alias extra_read_roots) and return metadata plus image content. Bypasses max_response_bytes; capped by max_bytes (default 2 MiB, max 8 MiB).",
-                schema
-                    .as_object()
-                    .expect("argument schema is an object")
-                    .clone(),
+                schema,
             )
             .with_annotations(
                 ToolAnnotations::new()
@@ -177,10 +199,10 @@ pub fn tool_definitions_with_options(options: ToolOptions) -> Vec<Tool> {
     tools
 }
 
-/// Every stateless HTTP request shares the same workspace, mutation lock and guard.
+/// Every stateless HTTP request shares the same workspace registry, per-workspace mutation locks, and execution guard.
 #[derive(Clone)]
 pub struct McpServer {
-    workspace: Arc<std::sync::RwLock<Arc<AgentTools>>>,
+    registry: WorkspaceRegistry,
     guard: ExecutionGuard,
     next_call: Arc<AtomicU64>,
     allow_shell_exec: bool,
@@ -258,7 +280,7 @@ impl McpServer {
         let enable_delegate = core.enable_delegate();
         let allow_read_image = core.allow_read_image();
         Self {
-            workspace: Arc::new(std::sync::RwLock::new(Arc::new(core))),
+            registry: WorkspaceRegistry::from_single(core),
             guard,
             next_call: Arc::new(AtomicU64::new(1)),
             allow_shell_exec,
@@ -267,13 +289,13 @@ impl McpServer {
         }
     }
 
-    pub fn from_shared(
-        workspace: Arc<std::sync::RwLock<Arc<AgentTools>>>,
+    pub fn from_registry(
+        registry: WorkspaceRegistry,
         guard: ExecutionGuard,
         options: ToolOptions,
     ) -> Self {
         Self {
-            workspace,
+            registry,
             guard,
             next_call: Arc::new(AtomicU64::new(1)),
             allow_shell_exec: options.allow_shell_exec,
@@ -282,11 +304,12 @@ impl McpServer {
         }
     }
 
+    pub fn registry(&self) -> &WorkspaceRegistry {
+        &self.registry
+    }
+
     pub fn core(&self) -> Arc<AgentTools> {
-        self.workspace
-            .read()
-            .expect("workspace RwLock poisoned")
-            .clone()
+        self.registry.default_tools()
     }
 
     pub fn execution_guard(&self) -> ExecutionGuard {
@@ -373,8 +396,16 @@ impl McpServer {
             request.name.as_ref(),
             "shell_exec" | "get_pending_task" | "report_task_done"
         );
+        let requested_workspace = extract_workspace(&mut request)?;
         let binding = extract_task_binding(&mut request)?;
-        let core = self.core();
+        let (workspace_name, core) = match self.registry.get(requested_workspace.as_deref()) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let failure = ToolOutput::failure(&err, uses_json);
+                return Ok(CallToolResult::error(failure.content).into());
+            }
+        };
+        let workspaces_snapshot = self.registry.list();
         let heartbeat_task_id = match core.task_bus() {
             Some(bus) => {
                 if request.name == "get_pending_task" {
@@ -478,12 +509,12 @@ impl McpServer {
                         if is_shell {
                             // Let the supervised process handle cancellation and
                             // persist its final audit record even if HTTP drops.
-                            return dispatch_tool(core, request, binding, worker_cancel).await;
+                            return dispatch_tool(core, &workspace_name, &workspaces_snapshot, request, binding, worker_cancel).await;
                         }
                         tokio::select! {
                             biased;
                             _ = worker_cancel.cancelled() => Ok(ToolOutput::failure("execution was cancelled", uses_json)),
-                            output = dispatch_tool(core, request, binding, worker_cancel.clone()) => output,
+                            output = dispatch_tool(core, &workspace_name, &workspaces_snapshot, request, binding, worker_cancel.clone()) => output,
                         }
                     })).await.map_err(|_| McpError::internal_error("tool worker failed", None))?
                 } => output,
@@ -607,6 +638,13 @@ fn extract_optional_string(
     }
 }
 
+fn extract_workspace(request: &mut CallToolRequestParams) -> Result<Option<String>, McpError> {
+    let Some(map) = request.arguments.as_mut() else {
+        return Ok(None);
+    };
+    extract_optional_string(map, "workspace", true)
+}
+
 fn extract_task_binding(request: &mut CallToolRequestParams) -> Result<TaskBinding, McpError> {
     let Some(map) = request.arguments.as_mut() else {
         return Ok(TaskBinding::default());
@@ -638,18 +676,39 @@ fn arguments<A: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<A, Mc
 
 async fn dispatch_tool(
     core: Arc<AgentTools>,
+    workspace_name: &str,
+    workspaces: &[WorkspaceEntry],
     request: CallToolRequestParams,
     binding: TaskBinding,
     cancel: CancellationToken,
 ) -> Result<ToolOutput, McpError> {
     let args = request.arguments;
     Ok(match request.name.as_ref() {
-        "workspace_snapshot" => text_output(
-            core.bounded_text(
-                core.workspace_snapshot_inner(arguments(args)?, &cancel)
-                    .await,
-            ),
-        ),
+        "workspace_snapshot" => {
+            let mut result = core
+                .workspace_snapshot_inner(arguments(args)?, &cancel)
+                .await;
+            if workspaces.len() > 1
+                && let Ok(ref mut out) = result
+            {
+                let list = workspaces
+                    .iter()
+                    .map(|ws| {
+                        if ws.is_default {
+                            format!("{} (default)", ws.name)
+                        } else {
+                            ws.name.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.text = format!(
+                    "[WORKSPACES] active={workspace_name}; available: {list}\n{}",
+                    out.text
+                );
+            }
+            text_output(core.bounded_text(result))
+        }
         "code_outline" => {
             text_output(core.bounded_text(core.code_outline_inner(arguments(args)?, &cancel)))
         }
@@ -720,6 +779,23 @@ impl ServerHandler for McpServer {
             instructions.push_str(
                 " [secret redaction enabled: detected secrets are replaced by [REDACTED...] placeholders in tool output; never write those placeholders back with safe_patch]",
             );
+        }
+        let workspaces = self.registry.list();
+        if workspaces.len() > 1 {
+            let list = workspaces
+                .iter()
+                .map(|ws| {
+                    if ws.is_default {
+                        format!("{} (default)", ws.name)
+                    } else {
+                        ws.name.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            instructions.push_str(&format!(
+                " [workspaces (pass optional workspace=\"<name>\" to target any registered workspace): {list}]"
+            ));
         }
         let aliases = core.read_root_aliases();
         if !aliases.is_empty() {

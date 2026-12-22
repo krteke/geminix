@@ -20,8 +20,9 @@ use super::AppResult;
 pub(super) struct Cli {
     #[command(subcommand)]
     pub(super) command: Option<Commands>,
-    #[arg(long, value_parser = parse_root)]
-    pub(super) root: Option<PathBuf>,
+    /// Repeatable workspace root (`DIR` or `alias=DIR`). The first entry is the default workspace.
+    #[arg(long = "root", value_name = "DIR_OR_ALIAS_EQ_DIR", value_parser = parse_root)]
+    pub(super) roots: Vec<String>,
     #[arg(long, default_value = "127.0.0.1")]
     pub(super) host: String,
     #[arg(long, default_value_t = 3006)]
@@ -226,14 +227,43 @@ pub(super) struct DoctorArgs {
 
 #[derive(Subcommand)]
 pub(super) enum WorkspaceAction {
-    /// Show the current gateway workspace root and filesystem mode.
+    /// Show the current gateway workspace root, filesystem mode, and registered workspaces.
     Get {
         #[arg(long, default_value_t = 3006)]
         port: u16,
     },
-    /// Hot-switch the gateway workspace root when no task or write is active.
+    /// List all registered workspaces on a running local gateway.
+    List {
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+    },
+    /// Hot-switch the default gateway workspace root when no task or write is active.
     Set {
         path: PathBuf,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+    },
+    /// Register an additional workspace on a running local gateway.
+    Add {
+        path: PathBuf,
+        /// Optional alias ([A-Za-z0-9_-]+); defaults to the directory name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Also switch the default workspace to the newly registered one.
+        #[arg(long = "default")]
+        set_default: bool,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+    },
+    /// Unregister a workspace by alias from a running local gateway.
+    Remove {
+        name: String,
+        #[arg(long, default_value_t = 3006)]
+        port: u16,
+    },
+    /// Switch the default workspace to an already-registered alias.
+    Default {
+        name: String,
         #[arg(long, default_value_t = 3006)]
         port: u16,
     },
@@ -498,9 +528,9 @@ pub(super) enum TaskAction {
 }
 
 // Let an explicitly empty root reach run(), which reports it with exit(1)
-// instead of clap's default PathBuf parser rejecting it with exit(2).
-fn parse_root(value: &str) -> Result<PathBuf, std::convert::Infallible> {
-    Ok(PathBuf::from(value))
+// instead of clap's default parser rejecting it with exit(2).
+fn parse_root(value: &str) -> Result<String, std::convert::Infallible> {
+    Ok(value.to_owned())
 }
 
 pub(super) fn resolve_prompt(

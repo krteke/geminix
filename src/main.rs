@@ -9,12 +9,15 @@ use geminix::delegate::{
     DoctorFormat, DoctorOptions, OutputFormat, TaskSubmitOptions, emit_error_json,
     parse_web_model_candidates, run_delegate, run_delegate_batch, run_delegate_check_only,
     run_doctor, run_probe_cdp, run_task_cancel, run_task_status, run_task_submit, run_wait,
-    run_workspace_get, run_workspace_set,
+    run_workspace_add, run_workspace_default, run_workspace_get, run_workspace_list,
+    run_workspace_remove, run_workspace_set,
 };
+use geminix::exec::AllowlistExecutor;
 use geminix::guard::ExecutionGuard;
 use geminix::install_rule::{InstallRuleOptions, run_install_rule};
 use geminix::paths::{AppPathOverrides, AppPaths};
 use geminix::tools::{AgentTools, McpServer, ToolOptions, tool_definitions_with_options};
+use geminix::workspace::{WorkspaceRegistry, WorkspaceSpec};
 use tokio_util::sync::CancellationToken;
 
 #[path = "main/auth.rs"]
@@ -40,20 +43,31 @@ const KEY_LENGTH: usize = 43;
 const MAX_MCP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 async fn run(cli: Cli) -> AppResult<()> {
-    let root = match cli.root {
-        Some(path) => {
-            if path.as_os_str().is_empty() || !path.is_dir() {
-                return Err(
-                    io::Error::other("--root must be a non-empty existing directory").into(),
-                );
-            }
-            path
-        }
-        None if cli.unrestricted_fs => std::env::current_dir()?,
-        None => {
+    let workspace_specs: Vec<WorkspaceSpec> = if cli.roots.is_empty() {
+        if cli.unrestricted_fs {
+            vec![WorkspaceSpec {
+                alias: None,
+                path: std::env::current_dir()?,
+            }]
+        } else {
             return Err(io::Error::other("--root must be a non-empty existing directory").into());
         }
+    } else {
+        let mut specs = Vec::with_capacity(cli.roots.len());
+        for raw in &cli.roots {
+            let spec = WorkspaceSpec::parse(raw).map_err(io::Error::other)?;
+            if spec.path.as_os_str().is_empty() || !spec.path.is_dir() {
+                return Err(io::Error::other(format!(
+                    "--root must be a non-empty existing directory: {}",
+                    spec.path.display()
+                ))
+                .into());
+            }
+            specs.push(spec);
+        }
+        specs
     };
+    let root = workspace_specs[0].path.clone();
     if !matches!(cli.host.as_str(), "127.0.0.1" | "localhost") {
         return Err(io::Error::other("--host must be exactly 127.0.0.1 or localhost").into());
     }
@@ -129,11 +143,42 @@ async fn run(cli: Cli) -> AppResult<()> {
     } else {
         tools
     };
+    let shared_bus = tools.task_bus();
+    let registry = WorkspaceRegistry::new(workspace_specs[0].alias.as_deref(), tools)
+        .map_err(io::Error::other)?;
+    for spec in &workspace_specs[1..] {
+        if !unrestricted_fs && key_file.exists() {
+            AllowlistExecutor::ensure_outside_root(&spec.path, &key_file).map_err(|error| {
+                io::Error::other(format!(
+                    "secret.key cannot reside inside --root in sandbox mode: {error}"
+                ))
+            })?;
+        }
+        let extra = AgentTools::new_with_paths(
+            &spec.path,
+            &allowlist,
+            unrestricted_fs,
+            protected_paths.clone(),
+            cli_read_roots.clone(),
+            cli.allow_broad_read_root,
+            &paths,
+        )?
+        .with_shell_exec(allow_shell_exec)
+        .with_read_image(allow_read_image)
+        .with_redaction(cli.no_redact, Some(key.as_str()))?;
+        let extra = if let Some(bus) = &shared_bus {
+            extra.with_task_bus(Arc::clone(bus))
+        } else {
+            extra.with_delegate(false)?
+        };
+        registry
+            .add(spec.alias.as_deref(), extra)
+            .map_err(io::Error::other)?;
+    }
     let shutdown = CancellationToken::new();
     let guard = ExecutionGuard::new();
-    let shared_tools = Arc::new(std::sync::RwLock::new(Arc::new(tools)));
     let manager = Arc::new(WorkspaceManager {
-        current: shared_tools.clone(),
+        registry: registry.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
         allowlist_path: allowlist,
         key_file_path: key_file,
@@ -149,7 +194,7 @@ async fn run(cli: Cli) -> AppResult<()> {
         runtime,
         paths,
     });
-    let server = McpServer::from_shared(shared_tools, guard.clone(), tool_options);
+    let server = McpServer::from_registry(registry.clone(), guard.clone(), tool_options);
     let supervisor = enable_delegate.then(|| {
         Arc::new(DelegateSupervisor::new(Arc::new(managed::ManagedHost {
             manager: Arc::clone(&manager),
@@ -175,8 +220,9 @@ async fn run(cli: Cli) -> AppResult<()> {
         );
     }
     eprintln!(
-        "geminix listening on {address}; tools={}; shell_exec={}; delegate={}; fs_mode={}; stateless Streamable HTTP; private path redacted",
+        "geminix listening on {address}; tools={}; workspaces={}; shell_exec={}; delegate={}; fs_mode={}; stateless Streamable HTTP; private path redacted",
         tool_definitions_with_options(tool_options).len(),
+        registry.len(),
         if allow_shell_exec {
             "enabled"
         } else {
@@ -402,7 +448,16 @@ async fn main() {
         Some(Commands::Workspace { action }) => {
             let code = match action {
                 WorkspaceAction::Get { port } => run_workspace_get(port).await,
+                WorkspaceAction::List { port } => run_workspace_list(port).await,
                 WorkspaceAction::Set { path, port } => run_workspace_set(port, &path).await,
+                WorkspaceAction::Add {
+                    path,
+                    name,
+                    set_default,
+                    port,
+                } => run_workspace_add(port, &path, name.as_deref(), set_default).await,
+                WorkspaceAction::Remove { name, port } => run_workspace_remove(port, &name).await,
+                WorkspaceAction::Default { name, port } => run_workspace_default(port, &name).await,
             };
             std::process::exit(code);
         }

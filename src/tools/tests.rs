@@ -141,6 +141,7 @@ mod mcp_tests {
                     ScopedExecArgs {
                         preset: "cargo_check".into(),
                         args: None,
+                        subpath: None,
                         timeout_ms: None,
                     },
                     cancel.clone(),
@@ -1026,6 +1027,183 @@ mod mcp_tests {
         assert_eq!(
             bus.get_task(&task.task_id).unwrap().task.status,
             TaskStatus::Cancelled
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_workspace_mcp_routes_reads_patches_and_rollbacks_independently() {
+        use crate::workspace::WorkspaceRegistry;
+
+        let directory = tempdir().unwrap();
+        let ws_main = directory.path().join("main_repo");
+        let ws_lib = directory.path().join("lib_repo");
+        fs::create_dir_all(&ws_main).unwrap();
+        fs::create_dir_all(&ws_lib).unwrap();
+        fs::write(ws_main.join("hello.txt"), "main-v1\n").unwrap();
+        fs::write(ws_lib.join("hello.txt"), "lib-v1\n").unwrap();
+
+        let allowlist = directory.path().join("allowlist.toml");
+        fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+        let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
+        let main_tools = AgentTools::new_with_paths(
+            &ws_main,
+            &allowlist,
+            false,
+            Vec::new(),
+            Vec::new(),
+            false,
+            &paths,
+        )
+        .unwrap();
+        let lib_tools = AgentTools::new_with_paths(
+            &ws_lib,
+            &allowlist,
+            false,
+            Vec::new(),
+            Vec::new(),
+            false,
+            &paths,
+        )
+        .unwrap();
+
+        let registry = WorkspaceRegistry::new(Some("main"), main_tools).unwrap();
+        registry.add(Some("lib"), lib_tools).unwrap();
+        let mcp = McpServer::from_registry(
+            registry,
+            ExecutionGuard::new(),
+            crate::tools::ToolOptions::default(),
+        );
+
+        // Server info advertises registered workspaces, and schemas expose optional `workspace`.
+        let info = mcp.get_info();
+        let instructions = info.instructions.unwrap_or_default();
+        assert!(
+            instructions.contains("main (default)") && instructions.contains("lib"),
+            "{instructions}"
+        );
+        let defs = crate::tools::tool_definitions(true);
+        for name in [
+            "workspace_snapshot",
+            "batch_read",
+            "safe_patch",
+            "scoped_exec",
+        ] {
+            let tool = defs.iter().find(|t| t.name == name).unwrap();
+            let props = tool
+                .input_schema
+                .get("properties")
+                .unwrap()
+                .as_object()
+                .unwrap();
+            assert!(
+                props.contains_key("workspace"),
+                "{name} missing workspace schema"
+            );
+        }
+
+        // workspace_snapshot lists available workspaces and marks active one.
+        let snap = mcp
+            .guarded_call(
+                CallToolRequestParams::new("workspace_snapshot").with_arguments(
+                    serde_json::from_value(serde_json::json!({ "workspace": "lib" })).unwrap(),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let snap_text =
+            serde_json::to_value(ServerResult::from(snap)).unwrap()["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        assert!(
+            snap_text.contains("[WORKSPACES] active=lib; available: main (default), lib"),
+            "{snap_text}"
+        );
+
+        // Omitting workspace targets default (`main`); passing `workspace: "lib"` targets `lib`.
+        let read_main = mcp
+            .guarded_call(
+                CallToolRequestParams::new("batch_read").with_arguments(
+                    serde_json::from_value(serde_json::json!({
+                        "items": [{ "path": "hello.txt" }]
+                    }))
+                    .unwrap(),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let main_text = serde_json::to_value(ServerResult::from(read_main)).unwrap()["content"][0]
+            ["text"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(main_text.contains("main-v1"), "{main_text}");
+
+        let patch_lib = mcp
+            .guarded_call(
+                CallToolRequestParams::new("safe_patch").with_arguments(
+                    serde_json::from_value(serde_json::json!({
+                        "workspace": "lib",
+                        "edits": [{ "path": "hello.txt", "old_str": "lib-v1", "new_str": "lib-v2" }]
+                    }))
+                    .unwrap(),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let patch_wire = serde_json::to_value(ServerResult::from(patch_lib)).unwrap();
+        assert_ne!(patch_wire["isError"], true, "{patch_wire}");
+        assert_eq!(
+            fs::read_to_string(ws_lib.join("hello.txt")).unwrap(),
+            "lib-v2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ws_main.join("hello.txt")).unwrap(),
+            "main-v1\n"
+        );
+
+        // Rollback in `lib` restores only `lib`.
+        let rb = mcp
+            .guarded_call(
+                CallToolRequestParams::new("rollback_last").with_arguments(
+                    serde_json::from_value(serde_json::json!({ "workspace": "lib" })).unwrap(),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            serde_json::to_value(ServerResult::from(rb)).unwrap()["isError"],
+            true
+        );
+        assert_eq!(
+            fs::read_to_string(ws_lib.join("hello.txt")).unwrap(),
+            "lib-v1\n"
+        );
+
+        // Unknown workspace returns a helpful error listing available workspaces.
+        let bad = mcp
+            .guarded_call(
+                CallToolRequestParams::new("batch_read").with_arguments(
+                    serde_json::from_value(serde_json::json!({
+                        "workspace": "missing",
+                        "items": [{ "path": "hello.txt" }]
+                    }))
+                    .unwrap(),
+                ),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let bad_wire = serde_json::to_value(ServerResult::from(bad)).unwrap();
+        assert_eq!(bad_wire["isError"], true, "{bad_wire}");
+        let bad_text = bad_wire["content"][0]["text"].as_str().unwrap();
+        assert!(
+            bad_text.contains("main (default)") && bad_text.contains("lib"),
+            "{bad_text}"
         );
     }
 }

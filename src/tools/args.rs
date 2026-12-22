@@ -78,6 +78,9 @@ pub struct SafePatchArgs {
 pub struct ScopedExecArgs {
     pub preset: String,
     pub args: Option<Vec<String>>,
+    /// Optional workspace-relative working directory (default: workspace root).
+    #[serde(default)]
+    pub subpath: Option<String>,
     pub timeout_ms: Option<u64>,
 }
 

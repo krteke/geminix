@@ -527,6 +527,7 @@ mod tests {
             delegate: Some(delegate),
             redaction: None,
             root: Some("/home/user/repo".into()),
+            workspaces: Vec::new(),
             fs_mode: Some("sandbox".into()),
             unrestricted_fs: Some(false),
         })
