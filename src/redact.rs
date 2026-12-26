@@ -44,7 +44,7 @@ pub enum TextKind {
     Output,
 }
 
-#[derive(Clone, Debug, Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct RedactionConfig {
     pub enabled: bool,

@@ -29,8 +29,8 @@ impl TestServer {
         let dir = tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir(&root).unwrap();
-        let allowlist = dir.path().join("allowlist.toml");
-        fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+        let allowlist = dir.path().join("config.toml");
+        fs::write(&allowlist, include_str!("../config.toml")).unwrap();
         let key_file = dir.path().join("secret.key");
         let paths = AppPaths::from_base(&dir.path().join("xdg"));
         let port = free_port();
@@ -43,7 +43,7 @@ impl TestServer {
             "127.0.0.1",
             "--port",
             &port.to_string(),
-            "--allowlist",
+            "--config",
             allowlist.to_str().unwrap(),
             "--key-file",
             key_file.to_str().unwrap(),
@@ -435,9 +435,9 @@ fn allowlist_enable_delegate_true_exposes_ten_tools() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("root");
     fs::create_dir(&root).unwrap();
-    let allowlist = dir.path().join("allowlist.toml");
-    let src = include_str!("../allowlist.toml")
-        .replace("enable_delegate = false", "enable_delegate = true");
+    let allowlist = dir.path().join("config.toml");
+    let src =
+        include_str!("../config.toml").replace("enable_delegate = false", "enable_delegate = true");
     fs::write(&allowlist, src).unwrap();
     let tools = geminix::tools::AgentTools::new(&root, &allowlist).unwrap();
     assert!(tools.enable_delegate());
@@ -1067,8 +1067,8 @@ fn multi_workspace_startup_http_management_and_mcp_routing() {
     fs::write(ws_lib.join("tag.txt"), "from-lib\n").unwrap();
     fs::write(ws_docs.join("tag.txt"), "from-docs\n").unwrap();
 
-    let allowlist = dir.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+    let allowlist = dir.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../config.toml")).unwrap();
     let key_file = dir.path().join("secret.key");
     let paths = AppPaths::from_base(&dir.path().join("xdg"));
     let port = free_port();
@@ -1083,7 +1083,7 @@ fn multi_workspace_startup_http_management_and_mcp_routing() {
             "127.0.0.1",
             "--port",
             &port.to_string(),
-            "--allowlist",
+            "--config",
             allowlist.to_str().unwrap(),
             "--key-file",
             key_file.to_str().unwrap(),
@@ -1247,4 +1247,72 @@ fn multi_workspace_startup_http_management_and_mcp_routing() {
     let (st_rm_last, _) =
         http_request(srv.port, "DELETE", "/local/workspaces/app", &[], None).unwrap();
     assert_eq!(st_rm_last, 400);
+}
+
+#[test]
+fn gateway_starts_from_config_workspaces_and_port_without_root_flag() {
+    let dir = tempdir().unwrap();
+    let ws_app = dir.path().join("app");
+    let ws_docs = dir.path().join("docs");
+    fs::create_dir_all(&ws_app).unwrap();
+    fs::create_dir_all(&ws_docs).unwrap();
+    fs::write(ws_app.join("tag.txt"), "from-config-app\n").unwrap();
+    fs::write(ws_docs.join("tag.txt"), "from-config-docs\n").unwrap();
+
+    let port = free_port();
+    let cfg_path = dir.path().join("config.toml");
+    let cfg_src = format!(
+        r#"
+[gateway]
+host = "127.0.0.1"
+port = {port}
+workspaces = ["app={}", "docs={}"]
+"#,
+        ws_app.display(),
+        ws_docs.display()
+    );
+    fs::write(&cfg_path, cfg_src).unwrap();
+    let key_file = dir.path().join("secret.key");
+    let paths = AppPaths::from_base(&dir.path().join("xdg"));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_geminix"))
+        .args([
+            "--config",
+            &cfg_path.display().to_string(),
+            "--key-file",
+            &key_file.display().to_string(),
+            "--state-dir",
+            &paths.state_dir.display().to_string(),
+            "--cache-dir",
+            &paths.cache_dir.display().to_string(),
+            "--runtime-dir",
+            &paths.runtime_dir.display().to_string(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn geminix from config workspaces");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = None;
+    while Instant::now() < deadline {
+        if let Ok((200, body)) = http_request(port, "GET", "/health", &[], None) {
+            ready = Some(body);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let body = ready.expect("gateway started from config.toml should become healthy");
+    let health: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(health["default_workspace"], "app");
+    let names: Vec<&str> = health["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["name"].as_str())
+        .collect();
+    assert_eq!(names, vec!["app", "docs"]);
 }

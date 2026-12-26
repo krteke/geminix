@@ -65,7 +65,7 @@ impl GatewayGuard {
         read_roots: &[String],
     ) -> Child {
         let root = dir.join("root");
-        let allowlist = dir.join("allowlist.toml");
+        let allowlist = dir.join("config.toml");
         let key_file = dir.join("secret.key");
         let worktree_cache = dir.join("worktree-cache");
 
@@ -77,7 +77,7 @@ impl GatewayGuard {
             "127.0.0.1",
             "--port",
             &port.to_string(),
-            "--allowlist",
+            "--config",
             allowlist.to_str().unwrap(),
             "--key-file",
             key_file.to_str().unwrap(),
@@ -127,8 +127,8 @@ impl GatewayGuard {
         let dir = tempdir().unwrap();
         let root = dir.path().join("root");
         fs::create_dir(&root).unwrap();
-        let allowlist = dir.path().join("allowlist.toml");
-        fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+        let allowlist = dir.path().join("config.toml");
+        fs::write(&allowlist, include_str!("../config.toml")).unwrap();
         let key_file = dir.path().join("secret.key");
         let worktree_cache = dir.path().join("worktree-cache");
         fs::create_dir(&worktree_cache).unwrap();

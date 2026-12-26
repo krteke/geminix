@@ -293,7 +293,7 @@ fn guard_runtime_credentials(path: &Path) -> io::Result<()> {
         path.file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| {
-                ["secret.key", "allowlist.toml"]
+                ["secret.key", "config.toml"]
                     .iter()
                     .any(|reserved| name.eq_ignore_ascii_case(reserved))
             })

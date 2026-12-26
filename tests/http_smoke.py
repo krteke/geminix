@@ -28,17 +28,17 @@ def _free_port():
 def _repo_allowlist(exe):
     current = Path(exe).resolve().parent
     for _ in range(6):
-        candidate = current / "allowlist.toml"
+        candidate = current / "config.toml"
         if (current / "Cargo.toml").is_file() and candidate.is_file():
             return candidate
         current = current.parent
-    raise RuntimeError("repository allowlist.toml not found")
+    raise RuntimeError("repository config.toml not found")
 
 
 def _spawn_server(exe, root, allowlist, port, key_path, enable):
     arguments = [
         str(exe), "--root", str(root), "--host", "127.0.0.1", "--port", str(port),
-        "--key-file", str(key_path), "--allowlist", str(allowlist),
+        "--key-file", str(key_path), "--config", str(allowlist),
     ]
     if enable:
         arguments.append("--enable-shell-exec")
@@ -282,7 +282,7 @@ def main():
             log(f"CLI rejects {label} -> exit(1)")
         help_result = subprocess.run([str(args.exe), "--help"], capture_output=True, text=True, timeout=10)
         assert help_result.returncode == 0
-        for flag in ["--root", "--host", "--port", "--allowlist", "--key-file", "--enable-shell-exec", "--rotate-key"]:
+        for flag in ["--root", "--host", "--port", "--config", "--key-file", "--enable-shell-exec", "--rotate-key"]:
             assert flag in help_result.stdout
         log("CLI --help -> 0; all 7 flags present")
         _verify_dual_mode(args.exe, log)

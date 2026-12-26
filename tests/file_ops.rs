@@ -17,14 +17,14 @@ struct TestWorkspace {
 
 impl TestWorkspace {
     fn new() -> Self {
-        Self::with_allowlist(include_str!("../allowlist.toml"))
+        Self::with_allowlist(include_str!("../config.toml"))
     }
 
     fn with_allowlist(allowlist_toml: &str) -> Self {
         let temp = tempdir().unwrap();
         let root = temp.path().join("root");
         fs::create_dir_all(&root).unwrap();
-        let allowlist = temp.path().join("allowlist.toml");
+        let allowlist = temp.path().join("config.toml");
         fs::write(&allowlist, allowlist_toml).unwrap();
         let paths = AppPaths::from_base(&temp.path().join("xdg"));
         let tools = AgentTools::new_with_paths(
@@ -574,7 +574,7 @@ async fn file_ops_rejects_symlink_destination_even_with_overwrite_true() {
 
 #[tokio::test]
 async fn file_ops_enforces_write_fence_on_move_source_and_copy_destination() {
-    let allowlist = include_str!("../allowlist.toml").replace(
+    let allowlist = include_str!("../config.toml").replace(
         "allowed_write_globs = []",
         "allowed_write_globs = [\"docs/**\"]",
     );
@@ -639,4 +639,108 @@ async fn file_ops_rejects_copy_exceeding_file_count_budget() {
     assert!(output.starts_with("[ERROR]"), "{output}");
     assert!(output.contains("safety limit"), "{output}");
     assert!(!ws.path().join("copied_bulk").exists());
+}
+
+#[tokio::test]
+async fn file_ops_respects_configured_max_ops_and_bytesize_copy_limit() {
+    let ws = TestWorkspace::with_allowlist(
+        r#"
+[file_ops]
+max_ops = 1
+max_copy_files = 4
+max_copy_size = "1 KiB"
+"#,
+    );
+    fs::write(ws.path().join("big.bin"), vec![0xAB; 1500]).unwrap();
+    fs::write(ws.path().join("small.bin"), vec![0xCD; 512]).unwrap();
+
+    // Exceeding configured max_ops = 1 is rejected.
+    let too_many = ws
+        .tools
+        .file_ops(
+            FileOpsArgs {
+                ops: vec![mkdir_op("a"), mkdir_op("b")],
+                dry_run: false,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(too_many.starts_with("[ERROR]"), "{too_many}");
+    assert!(too_many.contains("at most 1 operations"), "{too_many}");
+    assert!(!ws.path().join("a").exists());
+
+    // Exceeding configured max_copy_size = "1 KiB" is rejected with zero side effects.
+    let too_big = ws
+        .tools
+        .file_ops(
+            FileOpsArgs {
+                ops: vec![copy_op("big.bin", "big_copy.bin", false)],
+                dry_run: false,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(too_big.starts_with("[ERROR]"), "{too_big}");
+    assert!(too_big.contains("safety limit"), "{too_big}");
+    assert!(!ws.path().join("big_copy.bin").exists());
+
+    // Within 1 KiB succeeds.
+    let ok = ws
+        .tools
+        .file_ops(
+            FileOpsArgs {
+                ops: vec![copy_op("small.bin", "small_copy.bin", false)],
+                dry_run: false,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!ok.starts_with("[ERROR]"), "{ok}");
+    assert_eq!(
+        fs::read(ws.path().join("small_copy.bin")).unwrap(),
+        vec![0xCD; 512]
+    );
+}
+
+#[tokio::test]
+async fn file_ops_respects_configured_max_copy_files_override() {
+    let ws = TestWorkspace::with_allowlist(
+        r#"
+[file_ops]
+max_copy_files = 3
+"#,
+    );
+    let src = ws.path().join("pack");
+    fs::create_dir_all(&src).unwrap();
+    for i in 0..4 {
+        fs::write(src.join(format!("f_{i}.txt")), "hi").unwrap();
+    }
+
+    let blocked = ws
+        .tools
+        .file_ops(
+            FileOpsArgs {
+                ops: vec![copy_op("pack", "pack_copy", false)],
+                dry_run: false,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(blocked.starts_with("[ERROR]"), "{blocked}");
+    assert!(blocked.contains("3 files"), "{blocked}");
+    assert!(!ws.path().join("pack_copy").exists());
+
+    fs::remove_file(src.join("f_3.txt")).unwrap();
+    let allowed = ws
+        .tools
+        .file_ops(
+            FileOpsArgs {
+                ops: vec![copy_op("pack", "pack_copy", false)],
+                dry_run: false,
+            },
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!allowed.starts_with("[ERROR]"), "{allowed}");
+    assert!(ws.path().join("pack_copy/f_2.txt").exists());
 }

@@ -1,0 +1,102 @@
+# GemiNix unified configuration (~/.config/geminix/config.toml).
+# Precedence: CLI flags > environment variables > config.toml > built-in defaults.
+# Size values accept human-readable units ("96 KiB", "128 MiB", "1 GiB") or raw byte integers.
+
+[gateway]
+host = "127.0.0.1"
+port = 3006
+# Optional default workspaces (`DIR` or `alias=DIR`). CLI `--root` overrides this list.
+# workspaces = ["app=/path/to/app", "docs=/path/to/docs"]
+
+# Safe-by-default: shell_exec is hidden and rejected unless enabled here or via --enable-shell-exec.
+# Enabling it is NOT an OS sandbox and is not covered by rollback_last.
+allow_shell_exec = false
+# Opt-in delegation task bus tools (get_pending_task, report_task_done).
+# Off by default so safe mode exposes 9 tools (or 10 with shell_exec).
+enable_delegate = false
+# Opt-in unrestricted filesystem mode (allows absolute/cross-directory paths;
+# config.toml and secret.key remain protected). Off by default.
+allow_unrestricted_fs = false
+# Opt-in read_image tool for inspecting PNG/JPEG/WebP/GIF images. Off by default.
+allow_read_image = false
+# Optional extra read-only directories for read tools (array or table mapping aliases to paths).
+extra_read_roots = []
+# Write scopes apply to safe_patch and file_ops. An empty allowlist does not narrow the workspace.
+allowed_write_globs = []
+forbidden_paths = []
+
+[limits]
+# scoped_exec single-command timeout ceiling (ms).
+max_timeout_ms = 18000
+# Read-only tool response budget; shell_exec has a separate per-stream cap below.
+max_response_size = "96 KiB"
+# Maximum single text file size for batch_read, code_search, and safe_patch.
+max_file_size = "8 MiB"
+# Maximum single image size for read_image.
+max_image_size = "8 MiB"
+# Default timeout (ms) for shell_exec when omitted by the caller.
+shell_timeout_ms = 60000
+# Per-stream retained output cap for shell_exec (head + tail).
+shell_max_output_size = "64 KiB"
+# Number of rollback_last recovery snapshots retained per workspace.
+snapshot_retention = 20
+
+[file_ops]
+# Maximum operations in one file_ops call.
+max_ops = 100
+# Maximum files copied in one file_ops call (recursive directory walk cap scales automatically).
+max_copy_files = 256
+# Maximum total bytes copied in one file_ops call.
+max_copy_size = "128 MiB"
+
+[redaction]
+enabled = true
+block_sensitive_files = true
+# extra_patterns = []
+# allow_paths = []
+
+[browser]
+# cdp_port = 9222
+# binary = "chromium"
+# profile_dir = "/path/to/chrome-profile"
+# url = "https://gemini.google.com/app"
+# wait_timeout_sec = 15
+
+[delegate]
+# cdp_port = 9222 # defaults to browser.cdp_port when omitted
+# mention = "geminix"
+# ui_mode = "task"
+# web_model = ["Helium"]
+# no_notify = false
+# ready_timeout_sec = 60
+# attach_timeout_sec = 30
+# connecting_stall_sec = 45
+
+# The shipped presets cannot change tracked files: cargo_check and git_readonly
+# are read_only = true (also the only valid safe_patch `verify` targets), and
+# cargo_test can only run tests, never build/run/install.
+#
+# Need `cargo run`, `git commit`, Python/Node/Go presets, etc.? See
+# examples/presets.example.toml and copy the `[presets.*]` sections you need
+# into this file. Writable presets are not snapshotted and cannot be rolled back.
+
+[presets.cargo_check]
+read_only = true
+program = "cargo"
+fixed_args = ["check", "--message-format=short"]
+allow_extra_args = false
+
+# Not a verifier: tests can write files and hang, so read_only stays false and
+# safe_patch refuses verify="cargo_test".
+[presets.cargo_test]
+program = "cargo"
+fixed_args = ["test"]
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_:\\-]+$"
+
+[presets.git_readonly]
+read_only = true
+program = "git"
+# Verify-on-write supplies no arguments; explicit scoped_exec args override these.
+default_args = ["status", "--short"]
+allowed_subcommands = ["status", "diff", "log", "branch"]

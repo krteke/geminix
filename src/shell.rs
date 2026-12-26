@@ -72,6 +72,23 @@ pub async fn execute_with_sandbox(
     .await
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ShellExecLimits {
+    pub(crate) default_timeout_ms: u64,
+    pub(crate) max_timeout_ms: u64,
+    pub(crate) max_output_bytes: usize,
+}
+
+impl Default for ShellExecLimits {
+    fn default() -> Self {
+        Self {
+            default_timeout_ms: DEFAULT_TIMEOUT_MS,
+            max_timeout_ms: MAX_TIMEOUT_MS,
+            max_output_bytes: MAX_OUTPUT_BYTES,
+        }
+    }
+}
+
 pub async fn execute_with_sandbox_limit(
     sandbox: &SandboxPath,
     command: &str,
@@ -86,39 +103,51 @@ pub async fn execute_with_sandbox_limit(
         command,
         subpath,
         shell,
-        (Some(timeout_ms), max_timeout_ms),
+        Some(timeout_ms),
+        ShellExecLimits {
+            max_timeout_ms,
+            ..ShellExecLimits::default()
+        },
         cancel,
         None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_configured(
     sandbox: &SandboxPath,
     command: &str,
     subpath: Option<&str>,
     shell: Shell,
-    (timeout_ms, max_timeout_ms): (Option<u64>, u64),
+    timeout_ms: Option<u64>,
+    limits: ShellExecLimits,
     cancel: CancellationToken,
     cargo_target_dir: Option<&Path>,
 ) -> io::Result<ProcessResult> {
-    let timeout_ms = validate_arguments_with_limit(command, timeout_ms, max_timeout_ms)?;
+    let timeout_ms = validate_arguments_with_limits(
+        command,
+        timeout_ms,
+        limits.default_timeout_ms,
+        limits.max_timeout_ms,
+    )?;
     let cwd = resolve_cwd_with_sandbox(sandbox, subpath)?;
     let mut invocation = build_command(command, shell);
     invocation.current_dir(strip_verbatim_prefix(cwd));
     if let Some(path) = cargo_target_dir {
         invocation.env("CARGO_TARGET_DIR", strip_verbatim_prefix(path));
     }
-    process::run(invocation, timeout_ms, MAX_OUTPUT_BYTES, cancel).await
+    process::run(invocation, timeout_ms, limits.max_output_bytes, cancel).await
 }
 
 fn validate_arguments(command: &str, timeout_ms: Option<u64>) -> io::Result<u64> {
-    validate_arguments_with_limit(command, timeout_ms, MAX_TIMEOUT_MS)
+    validate_arguments_with_limits(command, timeout_ms, DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS)
 }
 
-fn validate_arguments_with_limit(
+fn validate_arguments_with_limits(
     command: &str,
     timeout_ms: Option<u64>,
+    default_timeout_ms: u64,
     max_timeout_ms: u64,
 ) -> io::Result<u64> {
     if command.trim().is_empty() {
@@ -127,7 +156,7 @@ fn validate_arguments_with_limit(
     if command.contains('\0') {
         return Err(invalid("command must not contain NUL"));
     }
-    let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+    let timeout_ms = timeout_ms.unwrap_or(default_timeout_ms);
     if timeout_ms == 0 {
         return Err(invalid("timeout_ms must be positive"));
     }

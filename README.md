@@ -26,7 +26,7 @@ Google also requires a **public HTTPS Streamable HTTP** endpoint (MCP `2025-03-2
 Download the archive for your platform from [GitHub Releases](https://github.com/krteke/geminix/releases/latest), extract it, and run:
 
 ```bash
-# Linux — auto-creates ~/.config/geminix/allowlist.toml and ~/.local/share/geminix/secret.key (0600) on first run
+# Linux — auto-creates ~/.config/geminix/config.toml and ~/.local/share/geminix/secret.key (0600) on first run
 ./geminix --root /path/to/your/project
 ```
 
@@ -54,7 +54,7 @@ For building from source (`Rust 1.96+`) and tunnel setup, see [docs/setup.md](do
 
 Chat with Gemini Web about your local repo over official Streamable HTTP MCP with zero browser automation. The default mode exposes **9 sandboxed tools** under `--root`, including file creation with `safe_patch` (`create: true`), batch binary-safe `mkdir`/`move`/`copy` (including across registered workspaces) with `file_ops`, allowlisted commands with `scoped_exec`, and atomic snapshot restoration with `rollback_last`. Use `geminix workspace set <dir>` to switch projects without a restart. See [docs/reference.md](docs/reference.md).
 
-- **Protocol-safe secret redaction** runs by default in v0.6.0 and is configured under `[redaction]` in `allowlist.toml`. Read tools refuse to open sensitive files such as `.env*`, `id_rsa*`, `*.pem`, and `*.key` by default. `safe_patch` rejects writes that introduce `[REDACTED` placeholders.
+- **Protocol-safe secret redaction** runs by default and is configured under `[redaction]` in `config.toml`. Read tools refuse to open sensitive files such as `.env*`, `id_rsa*`, `*.pem`, and `*.key` by default. `safe_patch` rejects writes that introduce `[REDACTED` placeholders.
 - **Write fences** in `safe_patch` enforce `allowed_write_globs` and `forbidden_paths`. For **optimistic concurrency**, pass the 16 hex digits from a `batch_read` `sha256:<16hex>` header as `expected_sha256` to reject stale edits before the batch writes.
 - **External read-only roots** configured with `--read-root <alias=DIR>` now cover `workspace_snapshot`, `code_outline`, `code_search`, and `batch_read`. Clients that render MCP `ImageContent` can also use `--enable-read-image` to opt in to `read_image` for these roots.
 - **Declaration ranges** in `code_outline` show 1-based `Lstart-Lend` lines for Rust and TS/TSX using pure Rust parsers with zero C dependencies. `git_diff` adds a budgeted **`[SYMBOL SUMMARY]`** that flags public API changes.
@@ -74,10 +74,10 @@ This mode adds `get_pending_task`, `report_task_done`, and loopback Chrome CDP f
 | Document                                                       | Description                                                                                                                                                                            |
 | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [docs/setup.md](docs/setup.md)                                 | Prebuilt archives, source builds, ngrok/cloudflared, Gemini Web connection, testing, and troubleshooting                                                                               |
-| [docs/reference.md](docs/reference.md)                         | Dual-mode architecture, 8 default and 4 opt-in tools, `allowlist.toml` and `extra_read_roots`, secret redaction, write fences, compare-and-swap (CAS), symbol summaries, and preflight |
+| [docs/reference.md](docs/reference.md)                         | Dual-mode architecture, 9 default and 4 opt-in tools, unified `config.toml` (`[gateway]`, `[limits]`, `[file_ops]`, `[browser]`, `[delegate]`, `[presets]`), secret redaction, write fences, CAS, symbol summaries, and preflight |
 | [docs/delegate-guide.md](docs/delegate-guide.md)               | Chrome 136 CDP setup, `--ui-mode` and `--web-model` gates, acceptance, cross-review, batch queues, `--isolate`, `--detach` and `wait`, exit codes including `15`, and `selectors.toml` |
 | [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | Internal developer reference: Chrome CDP contract and DOM selector baseline                                                                                                            |
-| [examples/README.md](examples/README.md)                       | Multi-language `allowlist` variants, host-agent rules, and dispatch script templates                                                                                                   |
+| [examples/README.md](examples/README.md)                       | Reference multi-language `[presets.*]` snippets (`presets.example.toml`) and host-agent delegation rule templates                                                                  |
 | [CHANGELOG.md](CHANGELOG.md)                                   | Release history and version-by-version changes                                                                                                                                         |
 
 ## Ecosystem

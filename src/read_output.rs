@@ -115,7 +115,7 @@ pub(crate) fn render(
         }
     }
     Err(io::Error::other(
-        "max_response_bytes is too small for batch_read continuation metadata; increase the limit or shorten the request",
+        "limits.max_response_size is too small for batch_read continuation metadata; increase the limit or shorten the request",
     ))
 }
 

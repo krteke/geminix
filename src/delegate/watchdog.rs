@@ -59,6 +59,18 @@ pub(super) struct ConnectingStallTracker {
 }
 
 impl ConnectingStallTracker {
+    pub(super) fn from_config_or_env(configured: Option<u64>) -> Self {
+        if let Some(secs) = configured {
+            let threshold = if secs == 0 {
+                None
+            } else {
+                Some(Duration::from_secs(secs.clamp(2, 300)))
+            };
+            return Self::with_threshold(threshold);
+        }
+        Self::from_env()
+    }
+
     pub(super) fn from_env() -> Self {
         let threshold = match std::env::var("GEMINIX_CONNECTING_STALL_SEC") {
             Ok(raw) => match raw.trim().parse::<u64>() {

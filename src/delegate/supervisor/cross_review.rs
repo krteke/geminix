@@ -79,6 +79,7 @@ pub(super) async fn run_cross_review_in_supervisor(
         client_cwd: None,
         ready_timeout_sec: None,
         attach_timeout_sec: None,
+        connecting_stall_sec: None,
         no_notify: input.no_notify,
     };
 

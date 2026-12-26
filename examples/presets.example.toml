@@ -1,0 +1,103 @@
+# Reference `[presets.*]` snippets for scoped_exec — NOT loaded automatically.
+#
+# Copy any `[presets.<name>]` sections you need into `~/.config/geminix/config.toml`.
+# Preset names across languages do not collide, so you can keep Rust, Python, Node/TS,
+# and Go presets side by side in your single global config.toml.
+#
+# Notes:
+# - `read_only = true` presets are valid `safe_patch` `verify` targets (operator assertion,
+#   not an OS sandbox).
+# - `read_only = false` presets (test runners and writable presets) are rejected as
+#   `safe_patch` `verify` targets and are NOT snapshotted or undone by `rollback_last`.
+# - `git_readonly` is already included in the default `config.toml`.
+
+# ---------------------------------------------------------------------------
+# Python (`ruff_check` & `mypy_check` disallow leading `-` flags such as `--fix`)
+# ---------------------------------------------------------------------------
+
+[presets.ruff_check]
+read_only = true
+program = "ruff"
+fixed_args = ["check"]
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_.][a-zA-Z0-9_./\\-]*$"
+
+[presets.mypy_check]
+read_only = true
+program = "mypy"
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_.][a-zA-Z0-9_./\\-]*$"
+
+[presets.pytest_run]
+read_only = false
+program = "pytest"
+default_args = ["-q"]
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_./:\\-=]+$"
+
+# ---------------------------------------------------------------------------
+# Node.js / TypeScript / JavaScript
+# ---------------------------------------------------------------------------
+
+[presets.tsc_check]
+read_only = true
+program = "tsc"
+fixed_args = ["--noEmit"]
+allow_extra_args = false
+
+[presets.eslint_check]
+read_only = true
+program = "eslint"
+default_args = ["."]
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_./\\-]+$"
+
+[presets.vitest_run]
+read_only = false
+program = "vitest"
+fixed_args = ["run"]
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_./\\-]+$"
+
+[presets.npm_test]
+read_only = false
+program = "npm"
+fixed_args = ["test"]
+allow_extra_args = false
+
+# ---------------------------------------------------------------------------
+# Go
+# ---------------------------------------------------------------------------
+
+[presets.go_vet]
+read_only = true
+program = "go"
+fixed_args = ["vet", "./..."]
+allow_extra_args = false
+
+[presets.go_test]
+read_only = false
+program = "go"
+fixed_args = ["test"]
+default_args = ["./..."]
+allow_extra_args = true
+allowed_arg_pattern = "^[a-zA-Z0-9_./\\-=]+$"
+
+# ---------------------------------------------------------------------------
+# Opt-in writable Rust / Git presets (local development only; not snapshotted)
+# ---------------------------------------------------------------------------
+
+[presets.cargo_any]
+read_only = false
+program = "cargo"
+default_args = ["check", "--message-format=short"]
+allow_extra_args = true
+allowed_subcommands = ["build", "check", "clippy", "fmt", "run", "test"]
+
+# Destructive cleanup and network commands (push/pull/fetch/reset/clean/config) stay excluded.
+[presets.git_any]
+read_only = false
+program = "git"
+default_args = ["status", "--short"]
+allow_extra_args = true
+allowed_subcommands = ["status", "diff", "log", "show", "branch", "add", "commit", "switch", "checkout", "restore", "stash", "merge", "rebase", "rev-parse", "ls-files", "ls-tree", "blame", "describe", "tag"]

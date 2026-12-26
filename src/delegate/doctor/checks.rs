@@ -220,15 +220,15 @@ fn delegate_mode_check(
             None,
         )
     } else {
-        let allowlist = crate::paths::AppPaths::resolve()
-            .map(|paths| paths.allowlist_file().display().to_string())
-            .unwrap_or_else(|_| "$XDG_CONFIG_HOME/geminix/allowlist.toml".to_owned());
+        let config_path = crate::paths::AppPaths::resolve()
+            .map(|paths| paths.config_file().display().to_string())
+            .unwrap_or_else(|_| "$XDG_CONFIG_HOME/geminix/config.toml".to_owned());
         check(
             "delegate_mode",
             Fail,
             "delegate mode is disabled on the running gateway",
             Some(format!(
-                "Restart the gateway with --enable-delegate (or set enable_delegate = true in {allowlist}), or pass --skip-cdp to check Mode 1 only."
+                "Restart the gateway with --enable-delegate (or set [gateway] enable_delegate = true in {config_path}), or pass --skip-cdp to check Mode 1 only."
             )),
         )
     }

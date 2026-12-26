@@ -114,14 +114,15 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
     let dir = tempdir().unwrap();
     let root = dir.path().join("root");
     fs::create_dir(&root).unwrap();
-    let allowlist = dir.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let config_path = dir.path().join("config.toml");
+    fs::write(&config_path, include_str!("../../config.toml")).unwrap();
+    let config = AppConfig::load(&config_path).unwrap();
     let key_file = dir.path().join("secret.key");
     let key = load_key(&key_file, false).unwrap();
     let key_str = std::str::from_utf8(&key.0).unwrap().to_owned();
-    let protected = vec![allowlist.clone(), key_file.clone()];
+    let protected = vec![config_path.clone(), key_file.clone()];
 
-    let tools = AgentTools::new_with_options(&root, &allowlist, false, protected.clone())
+    let tools = AgentTools::new_with_options(&root, &config_path, false, protected.clone())
         .unwrap()
         .with_shell_exec(false)
         .with_delegate(false)
@@ -131,7 +132,8 @@ async fn http_auth_body_limit_and_local_isolation_enforce_policies() {
     let manager = Arc::new(WorkspaceManager {
         registry: registry.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
-        allowlist_path: allowlist,
+        config_path,
+        config,
         key_file_path: key_file,
         allow_shell_exec: false,
         enable_delegate: false,
@@ -327,11 +329,11 @@ fn cli_parses_browser_start_options() {
     else {
         panic!("expected browser start subcommand");
     };
-    assert_eq!(args.cdp_port, 9333);
+    assert_eq!(args.cdp_port, Some(9333));
     assert_eq!(args.profile_dir, Some(PathBuf::from("/tmp/custom-profile")));
     assert_eq!(args.browser, Some(PathBuf::from("/usr/bin/chromium")));
-    assert_eq!(args.url, "https://gemini.google.com/app");
-    assert_eq!(args.wait_timeout_sec, 20);
+    assert_eq!(args.url.as_deref(), Some("https://gemini.google.com/app"));
+    assert_eq!(args.wait_timeout_sec, Some(20));
     assert!(matches!(args.format, BrowserCliFormat::Json));
 }
 
@@ -344,10 +346,11 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
     fs::create_dir_all(&root1).unwrap();
     fs::create_dir_all(&root2).unwrap();
     fs::create_dir_all(&shots).unwrap();
-    let allowlist = dir.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let config_path = dir.path().join("config.toml");
+    fs::write(&config_path, include_str!("../../config.toml")).unwrap();
+    let config = AppConfig::load(&config_path).unwrap();
     let key_file = dir.path().join("secret.key");
-    let protected = vec![allowlist.clone(), key_file.clone()];
+    let protected = vec![config_path.clone(), key_file.clone()];
     let cli_read_roots = vec![geminix::sandbox::ReadRootSpec {
         alias: Some("shots".into()),
         path: shots,
@@ -355,7 +358,7 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
 
     let tools = AgentTools::new_with_read_options(
         &root1,
-        &allowlist,
+        &config_path,
         false,
         protected.clone(),
         cli_read_roots.clone(),
@@ -370,7 +373,8 @@ async fn workspace_hot_switch_preserves_cli_read_roots_and_read_image_flags() {
     let manager = WorkspaceManager {
         registry,
         switch_lock: tokio::sync::Mutex::new(()),
-        allowlist_path: allowlist,
+        config_path,
+        config,
         key_file_path: key_file,
         allow_shell_exec: false,
         enable_delegate: false,
@@ -406,10 +410,11 @@ async fn suspended_tasks_block_workspace_switch() {
     let root2 = dir.path().join("root2");
     fs::create_dir_all(&root1).unwrap();
     fs::create_dir_all(&root2).unwrap();
-    let allowlist = dir.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let config_path = dir.path().join("config.toml");
+    fs::write(&config_path, include_str!("../../config.toml")).unwrap();
+    let config = AppConfig::load(&config_path).unwrap();
     let key_file = dir.path().join("secret.key");
-    let protected = vec![allowlist.clone(), key_file.clone()];
+    let protected = vec![config_path.clone(), key_file.clone()];
     let paths = AppPaths {
         config_dir: dir.path().join("cfg"),
         data_dir: dir.path().join("data"),
@@ -419,7 +424,7 @@ async fn suspended_tasks_block_workspace_switch() {
     };
     let tools = AgentTools::new_with_paths(
         &root1,
-        &allowlist,
+        &config_path,
         false,
         protected.clone(),
         Vec::new(),
@@ -444,7 +449,8 @@ async fn suspended_tasks_block_workspace_switch() {
     let manager = WorkspaceManager {
         registry,
         switch_lock: tokio::sync::Mutex::new(()),
-        allowlist_path: allowlist,
+        config_path,
+        config,
         key_file_path: key_file,
         allow_shell_exec: false,
         enable_delegate: true,
@@ -498,7 +504,7 @@ fn cli_parses_repeatable_roots_and_workspace_subcommands() {
             assert_eq!(path, PathBuf::from("/tmp/extra"));
             assert_eq!(name.as_deref(), Some("extra"));
             assert!(set_default);
-            assert_eq!(port, 3010);
+            assert_eq!(port, Some(3010));
         }
         _ => panic!("expected workspace add command"),
     }
@@ -507,7 +513,7 @@ fn cli_parses_repeatable_roots_and_workspace_subcommands() {
     assert!(matches!(
         list.command,
         Some(Commands::Workspace {
-            action: WorkspaceAction::List { port: 3006 }
+            action: WorkspaceAction::List { port: None }
         })
     ));
 
@@ -515,7 +521,7 @@ fn cli_parses_repeatable_roots_and_workspace_subcommands() {
     assert!(matches!(
         rm.command,
         Some(Commands::Workspace {
-            action: WorkspaceAction::Remove { ref name, port: 3006 }
+            action: WorkspaceAction::Remove { ref name, port: None }
         }) if name == "extra"
     ));
 
@@ -523,9 +529,20 @@ fn cli_parses_repeatable_roots_and_workspace_subcommands() {
     assert!(matches!(
         def.command,
         Some(Commands::Workspace {
-            action: WorkspaceAction::Default { ref name, port: 3006 }
+            action: WorkspaceAction::Default { ref name, port: None }
         }) if name == "lib"
     ));
+
+    let with_cfg = Cli::try_parse_from([
+        "geminix",
+        "delegate",
+        "--config",
+        "/tmp/custom.toml",
+        "--prompt",
+        "hi",
+    ])
+    .unwrap();
+    assert_eq!(with_cfg.config, Some(PathBuf::from("/tmp/custom.toml")));
 }
 
 #[tokio::test]

@@ -2,11 +2,11 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
+use bytesize::ByteSize;
 use ignore::WalkBuilder;
 
 use super::{
-    AgentTools, EXCLUDED, MAX_FILE_BYTES, MUTATION_RESPONSE_BYTES, TRUNCATED, ToolError,
-    ToolResult, ToolText,
+    AgentTools, EXCLUDED, MUTATION_RESPONSE_BYTES, TRUNCATED, ToolError, ToolResult, ToolText,
 };
 use crate::guard::truncate_utf8;
 use crate::redact::TextKind;
@@ -144,16 +144,19 @@ pub(super) fn bounded(result: ToolResult<String>) -> String {
 
 /// Text read for line search: invalid UTF-8 is replaced lossily (line
 /// numbers are unaffected); binary files are reported like `read_text` does.
-pub(super) fn read_lossy(path: &Path) -> ToolResult<Option<String>> {
+pub(super) fn read_lossy(path: &Path, max_file_bytes: u64) -> ToolResult<Option<String>> {
     if !path.is_file() {
         return Err(problem(format!("not a regular file: {}", path.display())));
     }
     let mut bytes = Vec::new();
     File::open(path)?
-        .take(MAX_FILE_BYTES + 1)
+        .take(max_file_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(problem("file exceeds 8MiB safety limit; narrow the input"));
+    if bytes.len() as u64 > max_file_bytes {
+        return Err(problem(format!(
+            "file exceeds {} safety limit; narrow the input",
+            ByteSize::b(max_file_bytes)
+        )));
     }
     if bytes.contains(&0) {
         return Ok(None);
@@ -289,16 +292,19 @@ pub(super) fn walk(path: &Path, sandbox: &SandboxPath) -> WalkBuilder {
     builder
 }
 
-pub(super) fn read_text(path: &Path) -> ToolResult<String> {
+pub(super) fn read_text(path: &Path, max_file_bytes: u64) -> ToolResult<String> {
     if !path.is_file() {
         return Err(problem(format!("not a regular file: {}", path.display())));
     }
     let mut bytes = Vec::new();
     File::open(path)?
-        .take(MAX_FILE_BYTES + 1)
+        .take(max_file_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err(problem("file exceeds 8MiB safety limit; narrow the input"));
+    if bytes.len() as u64 > max_file_bytes {
+        return Err(problem(format!(
+            "file exceeds {} safety limit; narrow the input",
+            ByteSize::b(max_file_bytes)
+        )));
     }
     if bytes.contains(&0) {
         return Err(problem(

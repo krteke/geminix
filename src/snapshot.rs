@@ -12,7 +12,7 @@ use thiserror::Error;
 use crate::paths::AppPaths;
 use crate::sandbox::{SandboxError, SandboxPath};
 
-const SNAPSHOT_RETENTION: usize = 20;
+pub const SNAPSHOT_RETENTION: usize = 20;
 const MANIFEST_FILE: &str = "manifest.json";
 const CONTENT_DIR: &str = "content";
 
@@ -54,6 +54,7 @@ struct SnapshotEntry {
 pub struct SnapshotManager {
     sandbox: SandboxPath,
     snapshots_dir: PathBuf,
+    retention: usize,
 }
 
 impl SnapshotManager {
@@ -76,6 +77,7 @@ impl SnapshotManager {
         Ok(Self {
             sandbox,
             snapshots_dir,
+            retention: SNAPSHOT_RETENTION,
         })
     }
 
@@ -83,7 +85,18 @@ impl SnapshotManager {
         Self {
             sandbox,
             snapshots_dir,
+            retention: SNAPSHOT_RETENTION,
         }
+    }
+
+    #[must_use]
+    pub fn with_retention(mut self, retention: usize) -> Self {
+        self.retention = retention.max(1);
+        self
+    }
+
+    pub fn retention(&self) -> usize {
+        self.retention
     }
 
     pub fn snapshots_dir(&self) -> &Path {
@@ -297,7 +310,7 @@ impl SnapshotManager {
             }
         }
         snapshots.sort_by(|left, right| left.0.cmp(&right.0));
-        let excess = snapshots.len().saturating_sub(SNAPSHOT_RETENTION);
+        let excess = snapshots.len().saturating_sub(self.retention);
         for (_, old_snapshot) in snapshots.into_iter().take(excess) {
             fs::remove_dir_all(old_snapshot)?;
         }

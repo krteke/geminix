@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use clap::Parser;
 use geminix::browser::{BrowserOutputFormat, BrowserStartOptions, run_browser_start};
+use geminix::config::AppConfig;
 use geminix::delegate::{
     BatchCliOptions, DelegateError, DelegateErrorKind, DelegateOptions, DelegateSupervisor,
     DoctorFormat, DoctorOptions, OutputFormat, TaskSubmitOptions, parse_web_model_candidates,
@@ -13,7 +14,6 @@ use geminix::delegate::{
     run_workspace_add, run_workspace_default, run_workspace_get, run_workspace_list,
     run_workspace_remove, run_workspace_set,
 };
-use geminix::exec::AllowlistExecutor;
 use geminix::guard::ExecutionGuard;
 use geminix::install_rule::{InstallRuleOptions, run_install_rule};
 use geminix::logging::{self, LogMode};
@@ -78,18 +78,47 @@ async fn bind_loopback_listener(host: &str, port: u16) -> io::Result<tokio::net:
 }
 
 async fn run(cli: Cli) -> AppResult<()> {
-    let workspace_specs: Vec<WorkspaceSpec> = if cli.roots.is_empty() {
-        if cli.unrestricted_fs {
+    let paths = AppPaths::resolve_with(&AppPathOverrides {
+        state_dir: cli.state_dir,
+        cache_dir: cli.cache_dir,
+        runtime_dir: cli.runtime_dir,
+        ..Default::default()
+    })?;
+    let config_path = match cli.config {
+        Some(path) => std::fs::canonicalize(path)?,
+        None => {
+            let path = paths.config_file();
+            AppPaths::ensure_default_config(&path)?;
+            std::fs::canonicalize(path)?
+        }
+    };
+    let config = AppConfig::load(&config_path)?;
+    let host = config.effective_host(cli.host.as_deref()).to_owned();
+    let port = config.effective_port(cli.port);
+    if geminix::local_http::validate_loopback_host(&host).is_err() {
+        return Err(io::Error::other("--host must be 127.0.0.1, ::1, or localhost").into());
+    }
+    let unrestricted_fs = cli.unrestricted_fs || config.gateway.allow_unrestricted_fs;
+    let raw_roots: Vec<String> = if !cli.roots.is_empty() {
+        cli.roots
+    } else {
+        config.gateway.workspaces.clone()
+    };
+    let workspace_specs: Vec<WorkspaceSpec> = if raw_roots.is_empty() {
+        if unrestricted_fs {
             vec![WorkspaceSpec {
                 alias: None,
                 path: std::env::current_dir()?,
             }]
         } else {
-            return Err(io::Error::other("--root must be a non-empty existing directory").into());
+            return Err(io::Error::other(
+                "--root must be a non-empty existing directory (or configure [gateway] workspaces in config.toml)",
+            )
+            .into());
         }
     } else {
-        let mut specs = Vec::with_capacity(cli.roots.len());
-        for raw in &cli.roots {
+        let mut specs = Vec::with_capacity(raw_roots.len());
+        for raw in &raw_roots {
             let spec = WorkspaceSpec::parse(raw).map_err(io::Error::other)?;
             if spec.path.as_os_str().is_empty() || !spec.path.is_dir() {
                 return Err(io::Error::other(format!(
@@ -102,40 +131,35 @@ async fn run(cli: Cli) -> AppResult<()> {
         }
         specs
     };
-    let root = workspace_specs[0].path.clone();
-    if geminix::local_http::validate_loopback_host(&cli.host).is_err() {
-        return Err(io::Error::other("--host must be 127.0.0.1, ::1, or localhost").into());
-    }
-    let paths = AppPaths::resolve_with(&AppPathOverrides {
-        state_dir: cli.state_dir,
-        cache_dir: cli.cache_dir,
-        runtime_dir: cli.runtime_dir,
-        ..Default::default()
-    })?;
-    let allowlist = match cli.allowlist {
-        Some(path) => std::fs::canonicalize(path)?,
-        None => {
-            let path = paths.allowlist_file();
-            AppPaths::ensure_default_allowlist(&path)?;
-            std::fs::canonicalize(path)?
-        }
-    };
     let key_file = std::path::absolute(match cli.key_file {
         Some(path) => path,
         None => paths.key_file(),
     })?;
+    if !unrestricted_fs {
+        for spec in &workspace_specs {
+            AppConfig::ensure_outside_root(&spec.path, &config_path)?;
+            if key_file.exists() {
+                AppConfig::ensure_outside_root(&spec.path, &key_file).map_err(|error| {
+                    io::Error::other(format!(
+                        "secret.key cannot reside inside --root in sandbox mode: {error}"
+                    ))
+                })?;
+            }
+        }
+    }
+    let root = workspace_specs[0].path.clone();
     let cli_read_roots = cli
         .read_roots
         .iter()
         .map(|raw| parse_read_root_arg(raw))
         .collect::<Result<Vec<_>, _>>()
         .map_err(io::Error::other)?;
-    let mut protected_paths = vec![allowlist.clone(), key_file.clone()];
+    let mut protected_paths = vec![config_path.clone(), key_file.clone()];
     protected_paths.extend(paths.protected_dirs());
-    // Safe-by-default: shell_exec, delegate, read_image, and unrestricted_fs are on only when allowlist or CLI opts in.
-    let tools = AgentTools::new_with_paths(
+    // Safe-by-default: shell_exec, delegate, read_image, and unrestricted_fs are on only when config.toml or CLI opts in.
+    let tools = AgentTools::new_with_config(
         &root,
-        &allowlist,
+        &config,
         cli.unrestricted_fs,
         protected_paths.clone(),
         cli_read_roots.clone(),
@@ -155,7 +179,7 @@ async fn run(cli: Cli) -> AppResult<()> {
         enable_delegate,
         allow_read_image,
     };
-    let listener = bind_loopback_listener(&cli.host, cli.port).await?;
+    let listener = bind_loopback_listener(&host, port).await?;
     let address = listener.local_addr()?;
     let log_file = logging::init(
         LogMode::Gateway,
@@ -180,16 +204,9 @@ async fn run(cli: Cli) -> AppResult<()> {
     let registry = WorkspaceRegistry::new(workspace_specs[0].alias.as_deref(), tools)
         .map_err(io::Error::other)?;
     for spec in &workspace_specs[1..] {
-        if !unrestricted_fs && key_file.exists() {
-            AllowlistExecutor::ensure_outside_root(&spec.path, &key_file).map_err(|error| {
-                io::Error::other(format!(
-                    "secret.key cannot reside inside --root in sandbox mode: {error}"
-                ))
-            })?;
-        }
-        let extra = AgentTools::new_with_paths(
+        let extra = AgentTools::new_with_config(
             &spec.path,
-            &allowlist,
+            &config,
             unrestricted_fs,
             protected_paths.clone(),
             cli_read_roots.clone(),
@@ -210,10 +227,12 @@ async fn run(cli: Cli) -> AppResult<()> {
     }
     let shutdown = CancellationToken::new();
     let guard = ExecutionGuard::new();
+    let delegate_config = config.delegate.clone();
     let manager = Arc::new(WorkspaceManager {
         registry: registry.clone(),
         switch_lock: tokio::sync::Mutex::new(()),
-        allowlist_path: allowlist,
+        config_path,
+        config,
         key_file_path: key_file,
         allow_shell_exec,
         enable_delegate,
@@ -229,10 +248,13 @@ async fn run(cli: Cli) -> AppResult<()> {
     });
     let server = McpServer::from_registry(registry.clone(), guard.clone(), tool_options);
     let supervisor = enable_delegate.then(|| {
-        Arc::new(DelegateSupervisor::new(Arc::new(managed::ManagedHost {
-            manager: Arc::clone(&manager),
-            server: server.clone(),
-        })))
+        Arc::new(DelegateSupervisor::new_with_config(
+            Arc::new(managed::ManagedHost {
+                manager: Arc::clone(&manager),
+                server: server.clone(),
+            }),
+            delegate_config,
+        ))
     });
     if let Some(sup) = &supervisor {
         sup.reconcile_startup().await?;
@@ -249,7 +271,7 @@ async fn run(cli: Cli) -> AppResult<()> {
     );
     if unrestricted_fs {
         tracing::warn!(
-            "geminix --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; allowlist.toml and secret.key remain protected)"
+            "geminix --unrestricted-fs is ENABLED (absolute/cross-directory filesystem access; config.toml and secret.key remain protected)"
         );
     }
     tracing::info!(
@@ -276,6 +298,23 @@ async fn run(cli: Cli) -> AppResult<()> {
     Ok(())
 }
 
+fn load_subcommand_config(explicit: Option<&std::path::Path>) -> AppConfig {
+    let paths = match AppPaths::resolve() {
+        Ok(paths) => paths,
+        Err(error) => {
+            eprintln!("geminix: failed to resolve paths: {error}");
+            std::process::exit(1);
+        }
+    };
+    match AppConfig::load_optional(explicit, &paths) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("geminix: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -288,6 +327,7 @@ async fn main() {
         }
         None => {}
     }
+    let config_override = cli.config.clone();
     match cli.command {
         Some(Commands::Wait {
             task_id,
@@ -295,6 +335,8 @@ async fn main() {
             timeout,
             format,
         }) => {
+            let config = load_subcommand_config(config_override.as_deref());
+            let port = config.effective_port(port);
             let format = match format {
                 CliFormat::Json => OutputFormat::Json,
                 CliFormat::Markdown => OutputFormat::Markdown,
@@ -303,13 +345,16 @@ async fn main() {
         }
         Some(Commands::Delegate(args)) => {
             let args = *args;
+            let config = load_subcommand_config(config_override.as_deref());
+            let port = config.effective_port(args.port);
+            let cdp_port = config.effective_delegate_cdp_port(args.cdp_port);
             let format = match args.format {
                 CliFormat::Json => OutputFormat::Json,
                 CliFormat::Markdown => OutputFormat::Markdown,
             };
             if args.check_only {
                 let code = run_delegate_check_only(
-                    args.port,
+                    port,
                     args.target_dir,
                     args.auto_switch_workspace,
                     args.allow_cross_root,
@@ -331,21 +376,10 @@ async fn main() {
             };
             let continue_chat =
                 args.continue_chat || matches!(args.mode, Some(CliChatMode::Continue));
-            let mention = args
-                .mention
-                .or_else(|| std::env::var("GEMINIX_MENTION").ok());
-            let ui_mode = args
-                .ui_mode
-                .or_else(|| std::env::var("GEMINIX_UI_MODE").ok())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-            let web_model_candidates = if !args.web_models.is_empty() {
-                parse_web_model_candidates(&args.web_models)
-            } else if let Ok(env_val) = std::env::var("GEMINIX_WEB_MODEL") {
-                parse_web_model_candidates(&[env_val])
-            } else {
-                Vec::new()
-            };
+            let mention = config.effective_mention(args.mention);
+            let ui_mode = config.effective_ui_mode(args.ui_mode);
+            let web_model_candidates =
+                parse_web_model_candidates(&config.effective_web_models(&args.web_models));
             let review_model_candidates = parse_web_model_candidates(&args.review_models);
             if args.isolate {
                 tracing::info!(
@@ -382,8 +416,8 @@ async fn main() {
                 attachments: args.attachments,
                 attach_any: args.attach_any,
                 review_feedback: args.review_feedback,
-                port: args.port,
-                cdp_port: args.cdp_port,
+                port,
+                cdp_port,
                 mention,
                 ui_mode,
                 task_reasoning: args.task_reasoning,
@@ -420,13 +454,16 @@ async fn main() {
             std::process::exit(code);
         }
         Some(Commands::DelegateBatch(args)) => {
+            let config = load_subcommand_config(config_override.as_deref());
+            let port = config.effective_port(args.port);
+            let cdp_port = config.effective_delegate_cdp_port(args.cdp_port);
             let format = match args.format {
                 CliFormat::Json => OutputFormat::Json,
                 CliFormat::Markdown => OutputFormat::Markdown,
             };
             if args.check_only {
                 let code = run_delegate_check_only(
-                    args.port,
+                    port,
                     args.target_dir,
                     args.auto_switch_workspace,
                     args.allow_cross_root,
@@ -446,25 +483,14 @@ async fn main() {
                 }
                 std::process::exit(1);
             };
-            let mention = args
-                .mention
-                .or_else(|| std::env::var("GEMINIX_MENTION").ok());
-            let ui_mode = args
-                .ui_mode
-                .or_else(|| std::env::var("GEMINIX_UI_MODE").ok())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
-            let web_model_candidates = if !args.web_models.is_empty() {
-                parse_web_model_candidates(&args.web_models)
-            } else if let Ok(env_val) = std::env::var("GEMINIX_WEB_MODEL") {
-                parse_web_model_candidates(&[env_val])
-            } else {
-                Vec::new()
-            };
+            let mention = config.effective_mention(args.mention);
+            let ui_mode = config.effective_ui_mode(args.ui_mode);
+            let web_model_candidates =
+                parse_web_model_candidates(&config.effective_web_models(&args.web_models));
             let code = BatchCliOptions {
                 batch_file,
-                port: args.port,
-                cdp_port: args.cdp_port,
+                port,
+                cdp_port,
                 mention,
                 ui_mode,
                 task_reasoning: args.task_reasoning,
@@ -483,29 +509,49 @@ async fn main() {
             std::process::exit(code);
         }
         Some(Commands::Workspace { action }) => {
+            let config = load_subcommand_config(config_override.as_deref());
             let code = match action {
-                WorkspaceAction::Get { port } => run_workspace_get(port).await,
-                WorkspaceAction::List { port } => run_workspace_list(port).await,
-                WorkspaceAction::Set { path, port } => run_workspace_set(port, &path).await,
+                WorkspaceAction::Get { port } => {
+                    run_workspace_get(config.effective_port(port)).await
+                }
+                WorkspaceAction::List { port } => {
+                    run_workspace_list(config.effective_port(port)).await
+                }
+                WorkspaceAction::Set { path, port } => {
+                    run_workspace_set(config.effective_port(port), &path).await
+                }
                 WorkspaceAction::Add {
                     path,
                     name,
                     set_default,
                     port,
-                } => run_workspace_add(port, &path, name.as_deref(), set_default).await,
-                WorkspaceAction::Remove { name, port } => run_workspace_remove(port, &name).await,
-                WorkspaceAction::Default { name, port } => run_workspace_default(port, &name).await,
+                } => {
+                    run_workspace_add(
+                        config.effective_port(port),
+                        &path,
+                        name.as_deref(),
+                        set_default,
+                    )
+                    .await
+                }
+                WorkspaceAction::Remove { name, port } => {
+                    run_workspace_remove(config.effective_port(port), &name).await
+                }
+                WorkspaceAction::Default { name, port } => {
+                    run_workspace_default(config.effective_port(port), &name).await
+                }
             };
             std::process::exit(code);
         }
         Some(Commands::Doctor(args)) => {
+            let config = load_subcommand_config(config_override.as_deref());
             let format = match args.format {
                 DoctorCliFormat::Text => DoctorFormat::Text,
                 DoctorCliFormat::Json => DoctorFormat::Json,
             };
             let code = DoctorOptions {
-                port: args.port,
-                cdp_port: args.cdp_port,
+                port: config.effective_port(args.port),
+                cdp_port: config.effective_delegate_cdp_port(args.cdp_port),
                 selectors_path: args.selectors,
                 format,
                 skip_cdp: args.skip_cdp,
@@ -515,6 +561,7 @@ async fn main() {
             std::process::exit(code);
         }
         Some(Commands::Browser { action }) => {
+            let config = load_subcommand_config(config_override.as_deref());
             let code = match action {
                 BrowserAction::Start(args) => {
                     let format = match args.format {
@@ -523,11 +570,15 @@ async fn main() {
                     };
                     run_browser_start(
                         BrowserStartOptions::new()
-                            .with_cdp_port(args.cdp_port)
-                            .with_profile_dir(args.profile_dir)
-                            .with_browser(args.browser)
-                            .with_url(args.url)
-                            .with_wait_timeout_sec(args.wait_timeout_sec)
+                            .with_cdp_port(config.effective_browser_cdp_port(args.cdp_port))
+                            .with_profile_dir(
+                                config.effective_browser_profile_dir(args.profile_dir),
+                            )
+                            .with_browser(config.effective_browser_binary(args.browser))
+                            .with_url(config.effective_browser_url(args.url))
+                            .with_wait_timeout_sec(
+                                config.effective_browser_wait_timeout_sec(args.wait_timeout_sec),
+                            )
                             .with_format(format),
                     )
                     .await
@@ -551,23 +602,32 @@ async fn main() {
             std::process::exit(code);
         }
         Some(Commands::McpControl { port }) => {
-            let code = mcp_control::run_mcp_control(port).await;
+            let config = load_subcommand_config(config_override.as_deref());
+            let port = config.effective_port(port);
+            let code = mcp_control::run_mcp_control(port, config).await;
             std::process::exit(code);
         }
         Some(Commands::Task { action }) => {
+            let config = load_subcommand_config(config_override.as_deref());
             let code = match action {
                 TaskAction::ProbeCdp {
                     cdp_port,
                     selectors,
-                } => run_probe_cdp(cdp_port, selectors.as_deref()).await,
+                } => {
+                    run_probe_cdp(
+                        config.effective_delegate_cdp_port(cdp_port),
+                        selectors.as_deref(),
+                    )
+                    .await
+                }
                 TaskAction::Status { port, task_id } => {
-                    run_task_status(port, task_id.as_deref()).await
+                    run_task_status(config.effective_port(port), task_id.as_deref()).await
                 }
                 TaskAction::Cancel {
                     port,
                     task_id,
                     abort_inflight,
-                } => run_task_cancel(port, &task_id, abort_inflight).await,
+                } => run_task_cancel(config.effective_port(port), &task_id, abort_inflight).await,
                 TaskAction::Submit {
                     port,
                     task_file,
@@ -597,7 +657,7 @@ async fn main() {
                             review_feedback,
                             force,
                         }
-                        .submit(port)
+                        .submit(config.effective_port(port))
                         .await
                     }
                     Err(error) => {

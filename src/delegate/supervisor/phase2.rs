@@ -300,6 +300,7 @@ impl Phase2Runner {
         let deadline = Instant::now() + Duration::from_secs(ctx.opts.timeout_sec.max(5));
         let read_only = ctx.opts.template.is_some_and(TaskTemplate::is_read_only);
         let approval_suspended_since = ctx.initial_approval_pending.then(Instant::now);
+        let connecting_stall = ConnectingStallTracker::from_config_or_env(ctx.connecting_stall_sec);
         Self {
             sup,
             bus,
@@ -309,7 +310,7 @@ impl Phase2Runner {
             stability: ReplyStability::default(),
             saved_partial_reply: None,
             nudge_tracker: NudgeTracker::default(),
-            connecting_stall: ConnectingStallTracker::from_env(),
+            connecting_stall,
             budget_continues: 0,
             last_envelope: None,
             approval_suspended_since,

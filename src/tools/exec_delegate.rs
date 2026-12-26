@@ -153,16 +153,17 @@ impl AgentTools {
                     continue;
                 }
             };
-            let raw_text = match super::helpers::read_text(&resolved.path) {
-                Ok(text) => text,
-                Err(_) => {
-                    omitted.push(serde_json::json!({
-                        "path": safe_entry,
-                        "reason": "unreadable",
-                    }));
-                    continue;
-                }
-            };
+            let raw_text =
+                match super::helpers::read_text(&resolved.path, self.limits.max_file_bytes()) {
+                    Ok(text) => text,
+                    Err(_) => {
+                        omitted.push(serde_json::json!({
+                            "path": safe_entry,
+                            "reason": "unreadable",
+                        }));
+                        continue;
+                    }
+                };
             let digest = crate::read_output::sha256_hex(raw_text.as_bytes());
             let (safe_text, hits) = self
                 .redactor
@@ -478,7 +479,12 @@ impl AgentTools {
                             cmd,
                             task.acceptance_cwd.as_deref(),
                             Shell::default(),
-                            (Some(timeout_ms), crate::shell::MAX_ACCEPTANCE_TIMEOUT_MS),
+                            Some(timeout_ms),
+                            crate::shell::ShellExecLimits {
+                                default_timeout_ms: self.limits.shell_timeout_ms,
+                                max_timeout_ms: crate::shell::MAX_ACCEPTANCE_TIMEOUT_MS,
+                                max_output_bytes: self.limits.shell_max_output_bytes(),
+                            },
                             cancel.clone(),
                             self.cargo_target_dir.as_deref(),
                         )
@@ -724,7 +730,12 @@ impl AgentTools {
             &args.command,
             args.subpath.as_deref(),
             shell,
-            (args.timeout_ms, crate::shell::MAX_TIMEOUT_MS),
+            args.timeout_ms,
+            crate::shell::ShellExecLimits {
+                default_timeout_ms: self.limits.shell_timeout_ms,
+                max_timeout_ms: crate::shell::MAX_TIMEOUT_MS,
+                max_output_bytes: self.limits.shell_max_output_bytes(),
+            },
             cancel,
             self.cargo_target_dir.as_deref(),
         )
@@ -777,7 +788,7 @@ impl AgentTools {
                 let parsed = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
                 let count = parsed["redacted_secrets"].as_u64().unwrap_or(0) as usize;
                 let error = parsed["error"].as_str().unwrap_or(
-                    "task response exceeds the configured budget; shorten the task or increase max_response_bytes",
+                    "task response exceeds the configured budget; shorten the task or increase [limits] max_response_size",
                 );
                 return json_with_count(
                     serde_json::json!({

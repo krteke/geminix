@@ -32,7 +32,7 @@ pub struct GitDiffArgs {
     pub base_ref: Option<String>,
     /// Unified context lines per hunk, default 3 (maximum 1000).
     pub context_lines: Option<u32>,
-    /// Response byte budget, default from max_response_bytes (96 KiB).
+    /// Response byte budget, default from [limits] max_response_size (96 KiB).
     pub max_bytes: Option<usize>,
 }
 

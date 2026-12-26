@@ -9,7 +9,7 @@ use tempfile::NamedTempFile;
 use crate::read_output::sha256_hex;
 
 const APP_DIR: &str = "geminix";
-const DEFAULT_ALLOWLIST_TOML: &str = include_str!("../allowlist.toml");
+const DEFAULT_CONFIG_TOML: &str = include_str!("../config.toml");
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AppPathOverrides {
@@ -97,8 +97,8 @@ impl AppPaths {
         })
     }
 
-    pub fn allowlist_file(&self) -> PathBuf {
-        self.config_dir.join("allowlist.toml")
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.toml")
     }
 
     pub fn key_file(&self) -> PathBuf {
@@ -193,7 +193,7 @@ impl AppPaths {
         ]
     }
 
-    pub fn ensure_default_allowlist(path: &Path) -> io::Result<()> {
+    pub fn ensure_default_config(path: &Path) -> io::Result<()> {
         if path.exists() {
             return Ok(());
         }
@@ -203,7 +203,7 @@ impl AppPaths {
             .unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
         let mut temp = NamedTempFile::new_in(parent)?;
-        temp.write_all(DEFAULT_ALLOWLIST_TOML.as_bytes())?;
+        temp.write_all(DEFAULT_CONFIG_TOML.as_bytes())?;
         temp.as_file().sync_all()?;
         match temp.persist_noclobber(path) {
             Ok(_) => Ok(()),
@@ -291,7 +291,7 @@ mod tests {
         assert_eq!(paths.state_dir, state);
         assert_eq!(paths.cache_dir, cache);
         assert_eq!(paths.runtime_dir, runtime);
-        assert_eq!(paths.allowlist_file(), cfg.join("allowlist.toml"));
+        assert_eq!(paths.config_file(), cfg.join("config.toml"));
         assert_eq!(paths.key_file(), data.join("secret.key"));
         assert_eq!(paths.port_state_dir(3006), state.join("ports").join("3006"));
         assert_eq!(paths.logs_dir(), state.join("logs"));
@@ -414,15 +414,15 @@ mod tests {
     }
 
     #[test]
-    fn ensure_default_allowlist_creates_without_overwriting() {
+    fn ensure_default_config_creates_without_overwriting() {
         let temp = tempdir().unwrap();
-        let path = temp.path().join("nested").join("allowlist.toml");
+        let path = temp.path().join("nested").join("config.toml");
         assert!(!path.exists());
-        AppPaths::ensure_default_allowlist(&path).unwrap();
-        assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_ALLOWLIST_TOML);
+        AppPaths::ensure_default_config(&path).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG_TOML);
 
         fs::write(&path, "custom = true\n").unwrap();
-        AppPaths::ensure_default_allowlist(&path).unwrap();
+        AppPaths::ensure_default_config(&path).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "custom = true\n");
     }
 }

@@ -1,12 +1,11 @@
 # Examples & Templates
 
-The repository root [`allowlist.toml`](../allowlist.toml) is the **ready-to-use default** (Rust-focused, non-mutating: `cargo_check`, `cargo_test`, `git_readonly`, with `allow_shell_exec = false` and `enable_delegate = false`). Keep `--allowlist` outside `--root`. The files here are opt-in templates:
+The repository root [`config.toml`](../config.toml) is the **ready-to-use default** global config (auto-initialized to `~/.config/geminix/config.toml` on first gateway run, with non-mutating Rust/Git presets: `cargo_check`, `cargo_test`, `git_readonly`, and `allow_shell_exec = false`, `enable_delegate = false`).
 
-| File | Purpose | Difference vs Root `allowlist.toml` |
+The files in this directory are reference templates and are **not** loaded automatically:
+
+| File | Purpose | How to Use |
 |---|---|---|
-| [`allowlist.python.toml`](allowlist.python.toml) | Python workspace allowlist | Replaces Rust presets with `ruff_check` (`read_only`), `mypy_check` (`read_only`), `pytest_run`, plus `git_readonly` |
-| [`allowlist.node.toml`](allowlist.node.toml) | Node.js / TS / JS workspace allowlist | Replaces Rust presets with `tsc_check` (`read_only`), `eslint_check` (`read_only`), `vitest_run`, `npm_test`, plus `git_readonly` |
-| [`allowlist.go.toml`](allowlist.go.toml) | Go workspace allowlist | Replaces Rust presets with `go_vet` (`read_only`), `go_test`, plus `git_readonly` |
-| [`allowlist.writable.toml`](allowlist.writable.toml) | Opt-in writable Rust/Git presets | Adds mutating `cargo_any` (`build`/`check`/`clippy`/`fmt`/`run`/`test`) and `git_any` (19 local subcommands); neither is snapshotted or valid for `verify` |
+| [`presets.example.toml`](presets.example.toml) | Reference `[presets.*]` snippets for Python, Node.js/TS, Go, and opt-in writable Rust/Git (`cargo_any`, `git_any`) | Copy any `[presets.*]` sections you need into `~/.config/geminix/config.toml` |
 | [`delegation-rule.md`](delegation-rule.md) | Host-agent delegation rule (中文) | Global/project rule for Antigravity, Claude Code, or Cursor (or install via `geminix install-rule`) |
 | [`delegation-rule.en.md`](delegation-rule.en.md) | Host-agent delegation rule (English) | English equivalent of `delegation-rule.md` |

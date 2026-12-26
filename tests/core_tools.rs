@@ -63,8 +63,8 @@ impl std::ops::Deref for Workspace {
 
 fn workspace() -> (Workspace, AgentTools) {
     let temp = Workspace::new();
-    let allowlist = temp._temp.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+    let allowlist = temp._temp.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../config.toml")).unwrap();
     let tools = AgentTools::new_with_paths(
         temp.path(),
         allowlist,
@@ -79,7 +79,7 @@ fn workspace() -> (Workspace, AgentTools) {
 }
 
 fn allowlist_path(temp: &Workspace) -> PathBuf {
-    temp._temp.path().join("allowlist.toml")
+    temp._temp.path().join("config.toml")
 }
 
 #[test]
@@ -119,8 +119,8 @@ async fn shell_exec_disabled_by_default_returns_error_without_executing() {
 #[tokio::test]
 async fn shell_exec_opted_in_via_allowlist_config() {
     let temp = Workspace::new();
-    let allowlist = temp._temp.path().join("allowlist.toml");
-    let source = include_str!("../allowlist.toml")
+    let allowlist = temp._temp.path().join("config.toml");
+    let source = include_str!("../config.toml")
         .replace("allow_shell_exec = false", "allow_shell_exec = true");
     fs::write(&allowlist, source).unwrap();
     let tools = AgentTools::new_with_paths(
@@ -940,8 +940,9 @@ async fn scoped_exec_supports_stateless_subpath_and_rejects_escapes() {
     fs::write(
         &allowlist,
         r#"
+[limits]
 max_timeout_ms = 5000
-max_response_bytes = 98304
+max_response_size = "96 KiB"
 [presets.pwd]
 program = "pwd"
 allow_extra_args = false
@@ -1019,7 +1020,7 @@ fn binary_startup_fails_closed_for_missing_malformed_or_in_root_allowlist() {
         Command::new(binary)
             .arg("--root")
             .arg(&root)
-            .arg("--allowlist")
+            .arg("--config")
             .arg(allowlist)
             .output()
             .unwrap()
@@ -1035,11 +1036,11 @@ fn binary_startup_fails_closed_for_missing_malformed_or_in_root_allowlist() {
     fs::write(&malformed_path, "bad = [").unwrap();
     let malformed = run(&malformed_path);
     assert!(!malformed.status.success());
-    assert!(String::from_utf8_lossy(&malformed.stderr).contains("invalid allowlist"));
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("failed to parse config.toml"));
 
     // A valid allowlist inside --root is rejected so the model cannot edit it.
-    let inside_path = root.join("allowlist.toml");
-    fs::write(&inside_path, include_str!("../allowlist.toml")).unwrap();
+    let inside_path = root.join("config.toml");
+    fs::write(&inside_path, include_str!("../config.toml")).unwrap();
     let inside = run(&inside_path);
     assert!(!inside.status.success());
     assert!(String::from_utf8_lossy(&inside.stderr).contains("inside --root"));
@@ -1064,8 +1065,8 @@ async fn nested_git_workspace_does_not_leak_sibling_status() {
     .unwrap();
     let root = repo.path().join("workspace");
     fs::create_dir(&root).unwrap();
-    let config = repo.path().join("allowlist.toml");
-    fs::write(&config, include_str!("../allowlist.toml")).unwrap();
+    let config = repo.path().join("config.toml");
+    fs::write(&config, include_str!("../config.toml")).unwrap();
     let paths = AppPaths::from_base(&repo.path().join("xdg"));
     let tools = AgentTools::new_with_paths(
         &root,
@@ -1113,11 +1114,11 @@ impl NativeFixture {
 
     fn executor(&self, temp: &Workspace, mode: &str) -> AllowlistExecutor {
         let source = format!(
-            "max_timeout_ms=60000\n[presets.native]\nprogram={}\nfixed_args=['{}']\n",
+            "[limits]\nmax_timeout_ms = 60000\n[presets.native]\nprogram={}\nfixed_args=['{}']\n",
             serde_json::to_string(&self.program.to_string_lossy()).unwrap(),
             mode
         );
-        let path = temp._temp.path().join("allowlist.toml");
+        let path = temp._temp.path().join("config.toml");
         fs::write(&path, source).unwrap();
         AllowlistExecutor::load(temp.path(), path).unwrap()
     }

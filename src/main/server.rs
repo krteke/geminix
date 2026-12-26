@@ -7,11 +7,11 @@ use axum::http::StatusCode;
 use axum::middleware;
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use geminix::config::AppConfig;
 use geminix::delegate::{
     ApproveRequest, DelegateError, DelegateErrorKind, DelegateStartRequest, DelegateSupervisor,
     NudgeRequest,
 };
-use geminix::exec::AllowlistExecutor;
 use geminix::paths::AppPaths;
 use geminix::runtime_state::RuntimeState;
 use geminix::sandbox::{ReadRootSpec, strip_verbatim_prefix};
@@ -78,7 +78,8 @@ struct SetDefaultWorkspaceRequest {
 pub(super) struct WorkspaceManager {
     pub(super) registry: WorkspaceRegistry,
     pub(super) switch_lock: tokio::sync::Mutex<()>,
-    pub(super) allowlist_path: PathBuf,
+    pub(super) config_path: PathBuf,
+    pub(super) config: AppConfig,
     pub(super) key_file_path: PathBuf,
     pub(super) allow_shell_exec: bool,
     pub(super) enable_delegate: bool,
@@ -103,9 +104,9 @@ impl WorkspaceManager {
     }
 
     pub(super) fn build_tools(&self, root: &Path) -> super::AppResult<AgentTools> {
-        let tools = AgentTools::new_with_paths(
+        let tools = AgentTools::new_with_config(
             root,
-            &self.allowlist_path,
+            &self.config,
             self.unrestricted_fs,
             self.protected_paths.clone(),
             self.cli_read_roots.clone(),
@@ -180,20 +181,17 @@ impl WorkspaceManager {
             )
         })?;
         if !self.unrestricted_fs {
-            if let Err(error) =
-                AllowlistExecutor::ensure_outside_root(&canonical, &self.allowlist_path)
-            {
+            if let Err(error) = AppConfig::ensure_outside_root(&canonical, &self.config_path) {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     Json(json!({
-                        "error": "allowlist_inside_root",
+                        "error": "config_inside_root",
                         "message": error.to_string(),
                     })),
                 ));
             }
             if self.key_file_path.exists()
-                && let Err(error) =
-                    AllowlistExecutor::ensure_outside_root(&canonical, &self.key_file_path)
+                && let Err(error) = AppConfig::ensure_outside_root(&canonical, &self.key_file_path)
             {
                 return Err((
                     StatusCode::BAD_REQUEST,

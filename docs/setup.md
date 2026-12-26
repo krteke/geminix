@@ -20,8 +20,8 @@ Download the matching archive from [GitHub Releases](https://github.com/krteke/g
 | Linux x86_64 (glibc / gnu) | `geminix-<version>-linux-x86_64-gnu.tar.gz` | `./geminix --root <project>` |
 | Linux x86_64 (static / musl) | `geminix-<version>-linux-x86_64-musl.tar.gz` | `./geminix --root <project>` |
 
-XDG directory defaults on Linux (all overridable via `--allowlist`, `--key-file`, `--state-dir`, `--cache-dir`, `--runtime-dir` or `GEMINIX_*_DIR`):
-- **Config** (`$XDG_CONFIG_HOME/geminix/`, default `~/.config/geminix/`): `allowlist.toml` (auto-initialized from the safe read-only default template on first run if omitted).
+XDG directory defaults on Linux (all overridable via `--config`, `--key-file`, `--state-dir`, `--cache-dir`, `--runtime-dir` or `GEMINIX_*_DIR`):
+- **Config** (`$XDG_CONFIG_HOME/geminix/`, default `~/.config/geminix/`): `config.toml` (auto-initialized from the safe default template on first gateway run if omitted).
 - **Data** (`$XDG_DATA_HOME/geminix/`, default `~/.local/share/geminix/`): `secret.key` (`0600` permissions, auto-generated on first run).
 - **State** (`$XDG_STATE_HOME/geminix/`, default `~/.local/state/geminix/`): per-port runtime bus & reports (`ports/<port>/`) and per-workspace ledger, snapshots, sessions & reports (`workspaces/<hash>/` — no files are written inside target repos).
 - **Cache** (`$XDG_CACHE_HOME/geminix/`, default `~/.cache/geminix/`): isolated git worktrees (`worktrees/`) and Chrome CDP profile (`chrome-profile/`).
@@ -45,7 +45,7 @@ Produces `target/release/geminix` (Linux).
 
 | Directory | Audience & Role | Files |
 |---|---|---|
-| `examples/` | **Opt-in delegation & allowlist templates** — copied/adapted for host agents (Claude Code / Cursor / Antigravity) | `delegation-rule*.md`, `allowlist.*.toml` (see [examples/README.md](../examples/README.md)) |
+| `examples/` | **Reference preset & delegation rule templates** — copy snippets into `~/.config/geminix/config.toml` or install host-agent rules | `presets.example.toml`, `delegation-rule*.md` (see [examples/README.md](../examples/README.md)) |
 
 ```bash
 ./target/release/geminix --root /path/to/your/project --host 127.0.0.1 --port 3006
@@ -56,7 +56,7 @@ Produces `target/release/geminix` (Linux).
 ./target/release/geminix doctor --port 3006 --cdp-port 9222                                                                   # One-command health check (add --skip-cdp for Mode 1 only)
 ```
 
-Keep any custom `--allowlist` outside `--root` (the default `~/.config/geminix/allowlist.toml` is already outside every project). If the key file does not exist yet, `geminix` auto-creates `~/.local/share/geminix/secret.key` on first run with `0600` permissions. In a second terminal, run `ngrok http 127.0.0.1:3006` (recommended) or `cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate`, then combine `https://<your-domain>` with the 43-char key in `secret.key`: `https://<your-domain>/mcp/<43-char-key>`.
+Keep any custom `--config` outside `--root` (the default `~/.config/geminix/config.toml` is already outside every project). If the key file does not exist yet, `geminix` auto-creates `~/.local/share/geminix/secret.key` on first run with `0600` permissions. In a second terminal, run `ngrok http 127.0.0.1:3006` (recommended) or `cloudflared tunnel --url http://127.0.0.1:3006 --no-autoupdate`, then combine `https://<your-domain>` with the 43-char key in `secret.key`: `https://<your-domain>/mcp/<43-char-key>`.
 
 To launch Chrome 136+ with CDP 9222 and a dedicated profile, run `geminix browser start` (auto-discovers Chrome/Chromium/Brave on Linux, validates `SingletonLock` conflicts, and polls CDP readiness) or start Chromium manually:
 

@@ -379,8 +379,8 @@ mod tests {
     #[test]
     fn registry_adds_switches_dedupes_and_removes_workspaces() {
         let temp = tempdir().unwrap();
-        let allowlist = temp.path().join("allowlist.toml");
-        fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+        let allowlist = temp.path().join("config.toml");
+        fs::write(&allowlist, include_str!("../config.toml")).unwrap();
         let ws_a = temp.path().join("app");
         let ws_b = temp.path().join("nested").join("app");
         let ws_c = temp.path().join("lib");

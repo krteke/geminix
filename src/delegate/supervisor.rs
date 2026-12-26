@@ -205,6 +205,8 @@ pub struct DelegateStartRequest {
     #[serde(default)]
     pub attach_timeout_sec: Option<u64>,
     #[serde(default)]
+    pub connecting_stall_sec: Option<u64>,
+    #[serde(default)]
     pub no_notify: bool,
 }
 
@@ -242,6 +244,9 @@ impl DelegateStartRequest {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .map(|v| v.clamp(1, 120));
+        let connecting_stall_sec = std::env::var("GEMINIX_CONNECTING_STALL_SEC")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
         let no_notify = std::env::var("GEMINIX_NO_NOTIFY")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
@@ -323,6 +328,7 @@ impl DelegateStartRequest {
             client_cwd,
             ready_timeout_sec,
             attach_timeout_sec,
+            connecting_stall_sec,
             no_notify,
         })
     }
@@ -431,10 +437,18 @@ pub struct DelegateSupervisor {
     runs: Mutex<HashMap<String, SupervisedRunHandle>>,
     approval_cards: Mutex<HashMap<String, ApprovalCardInfo>>,
     report_ready: Notify,
+    delegate_config: crate::config::DelegateConfig,
 }
 
 impl DelegateSupervisor {
     pub fn new(host: Arc<dyn GatewayHost>) -> Self {
+        Self::new_with_config(host, crate::config::DelegateConfig::default())
+    }
+
+    pub fn new_with_config(
+        host: Arc<dyn GatewayHost>,
+        delegate_config: crate::config::DelegateConfig,
+    ) -> Self {
         let tab_leases = Arc::new(TabLeaseStore::new(host.runtime()));
         Self {
             host,
@@ -442,6 +456,7 @@ impl DelegateSupervisor {
             runs: Mutex::new(HashMap::new()),
             approval_cards: Mutex::new(HashMap::new()),
             report_ready: Notify::new(),
+            delegate_config,
         }
     }
 
@@ -511,8 +526,20 @@ impl DelegateSupervisor {
 
     pub async fn start_delegate(
         self: &Arc<Self>,
-        req: DelegateStartRequest,
+        mut req: DelegateStartRequest,
     ) -> Result<DelegateStartResponse, DelegateError> {
+        if req.ready_timeout_sec.is_none() {
+            req.ready_timeout_sec = self.delegate_config.ready_timeout_sec;
+        }
+        if req.attach_timeout_sec.is_none() {
+            req.attach_timeout_sec = self.delegate_config.attach_timeout_sec;
+        }
+        if req.connecting_stall_sec.is_none() {
+            req.connecting_stall_sec = self.delegate_config.connecting_stall_sec;
+        }
+        if !req.no_notify && self.delegate_config.no_notify == Some(true) {
+            req.no_notify = true;
+        }
         match launch::launch_phase1(Arc::clone(self), req, None).await? {
             launch::LaunchOutcome::Immediate(resp) => Ok(resp),
             launch::LaunchOutcome::Spawn { response, context } => {

@@ -4,21 +4,22 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use bytesize::ByteSize;
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 
 use super::args::{FileOp, FileOpKind, FileOpsArgs};
 use super::helpers::{poisoned, problem, reject_reserved_with_mode};
 use super::{AgentTools, MUTATION_RESPONSE_BYTES, TaskBinding, ToolResult, ToolText};
+use crate::config::FileOpsConfig;
 use crate::guard::truncate_utf8;
 use crate::redact::TextKind;
 use crate::workspace::WorkspaceRegistry;
 use crate::write_fence::WriteFence;
 
-pub const MAX_OPS_PER_CALL: usize = 100;
-pub const MAX_COPY_FILES: usize = 256;
-pub const MAX_COPY_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_WALK_ENTRIES: usize = 2048;
+pub const MAX_OPS_PER_CALL: usize = crate::config::DEFAULT_FILE_OPS_MAX_OPS;
+pub const MAX_COPY_FILES: usize = crate::config::DEFAULT_FILE_OPS_MAX_COPY_FILES;
+pub const MAX_COPY_BYTES: u64 = crate::config::DEFAULT_FILE_OPS_MAX_COPY_BYTES;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum VNode {
@@ -87,7 +88,11 @@ impl VirtualFs {
 
     /// Collect all live descendant entries under directory `dir` (relative to `dir`),
     /// merging real disk contents (minus virtually removed paths) with virtually created paths.
-    fn collect_dir_entries(&self, dir: &Path) -> ToolResult<BTreeMap<PathBuf, VNode>> {
+    fn collect_dir_entries(
+        &self,
+        dir: &Path,
+        max_walk_entries: usize,
+    ) -> ToolResult<BTreeMap<PathBuf, VNode>> {
         let mut entries = BTreeMap::new();
         let disk_removed_at_or_above = dir.ancestors().any(|ancestor| {
             self.removed_disk_dirs.contains(ancestor)
@@ -121,9 +126,9 @@ impl VirtualFs {
                         .strip_prefix(dir)
                         .map_err(|_| problem("failed to compute relative directory path"))?
                         .to_path_buf();
-                    if entries.len() >= MAX_WALK_ENTRIES {
+                    if entries.len() >= max_walk_entries {
                         return Err(problem(format!(
-                            "directory exceeds {MAX_WALK_ENTRIES}-entry safety limit in file_ops"
+                            "directory exceeds {max_walk_entries}-entry safety limit in file_ops"
                         )));
                     }
                     if state == VNode::Dir {
@@ -143,9 +148,9 @@ impl VirtualFs {
                         entries.remove(rel);
                     }
                     other => {
-                        if !entries.contains_key(rel) && entries.len() >= MAX_WALK_ENTRIES {
+                        if !entries.contains_key(rel) && entries.len() >= max_walk_entries {
                             return Err(problem(format!(
-                                "directory exceeds {MAX_WALK_ENTRIES}-entry safety limit in file_ops"
+                                "directory exceeds {max_walk_entries}-entry safety limit in file_ops"
                             )));
                         }
                         entries.insert(rel.to_path_buf(), other.clone());
@@ -206,21 +211,32 @@ struct PlannedOp {
 struct CopyBudget {
     files: usize,
     bytes: u64,
+    limits: FileOpsConfig,
 }
 
 impl CopyBudget {
+    fn new(limits: FileOpsConfig) -> Self {
+        Self {
+            files: 0,
+            bytes: 0,
+            limits,
+        }
+    }
+
     fn record_file(&mut self, bytes: u64) -> ToolResult<()> {
+        let max_files = self.limits.max_copy_files;
+        let max_bytes = self.limits.max_copy_bytes();
         let next_files = self.files.saturating_add(1);
-        if next_files > MAX_COPY_FILES {
+        if next_files > max_files {
             return Err(problem(format!(
-                "copy exceeds safety limit of {MAX_COPY_FILES} files per file_ops call; no files changed"
+                "copy exceeds safety limit of {max_files} files per file_ops call; no files changed"
             )));
         }
         let next_bytes = self.bytes.saturating_add(bytes);
-        if next_bytes > MAX_COPY_BYTES {
+        if next_bytes > max_bytes {
             return Err(problem(format!(
-                "copy exceeds safety limit of {} MiB per file_ops call; no files changed",
-                MAX_COPY_BYTES / (1024 * 1024)
+                "copy exceeds safety limit of {} per file_ops call; no files changed",
+                ByteSize::b(max_bytes)
             )));
         }
         self.files = next_files;
@@ -273,7 +289,7 @@ impl AgentTools {
         binding: &TaskBinding,
         cancel: CancellationToken,
     ) -> ToolResult<ToolText> {
-        validate_batch_bounds(&args)?;
+        validate_batch_bounds(&args, self.file_ops)?;
         for (index, op) in args.ops.iter().enumerate() {
             if op.from_workspace.is_some() || op.to_workspace.is_some() {
                 return Err(problem(format!(
@@ -320,7 +336,9 @@ pub(super) async fn execute_file_ops(
     binding: &TaskBinding,
     cancel: CancellationToken,
 ) -> ToolResult<ToolText> {
-    validate_batch_bounds(&args)?;
+    let (_, active_tools) = registry.get(Some(active_workspace)).map_err(problem)?;
+    let limits = active_tools.file_ops_config();
+    validate_batch_bounds(&args, limits)?;
 
     // Resolve all referenced workspaces up front and store them in deterministic
     // canonical-name order so concurrent cross-workspace calls never deadlock.
@@ -373,8 +391,14 @@ pub(super) async fn execute_file_ops(
 
     let active_key = active_workspace.to_ascii_lowercase();
     let multi_workspace = handles.len() > 1;
-    let (planned, budget) =
-        plan_multi_workspace(&handles, &active_key, multi_workspace, &args.ops, &cancel)?;
+    let (planned, budget) = plan_multi_workspace(
+        &handles,
+        &active_key,
+        multi_workspace,
+        limits,
+        &args.ops,
+        &cancel,
+    )?;
 
     if args.dry_run {
         let text = render_summary(&planned, &budget, true);
@@ -424,13 +448,14 @@ pub(super) async fn execute_file_ops(
     Ok(redact_across_workspaces(&handles, &text))
 }
 
-fn validate_batch_bounds(args: &FileOpsArgs) -> ToolResult<()> {
+fn validate_batch_bounds(args: &FileOpsArgs, limits: FileOpsConfig) -> ToolResult<()> {
     if args.ops.is_empty() {
         return Err(problem("file_ops requires at least one operation"));
     }
-    if args.ops.len() > MAX_OPS_PER_CALL {
+    if args.ops.len() > limits.max_ops {
         return Err(problem(format!(
-            "file_ops supports at most {MAX_OPS_PER_CALL} operations per call"
+            "file_ops supports at most {} operations per call",
+            limits.max_ops
         )));
     }
     Ok(())
@@ -498,7 +523,7 @@ fn plan_single_workspace(
     cancel: &CancellationToken,
 ) -> ToolResult<(Vec<PlannedOp>, CopyBudget)> {
     let mut vfs = VirtualFs::default();
-    let mut budget = CopyBudget { files: 0, bytes: 0 };
+    let mut budget = CopyBudget::new(ws.tools.file_ops_config());
     let mut planned = Vec::with_capacity(ops.len());
     for (index, op) in ops.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -526,11 +551,12 @@ fn plan_multi_workspace(
     handles: &BTreeMap<String, WorkspaceHandle>,
     active_key: &str,
     multi_workspace: bool,
+    limits: FileOpsConfig,
     ops: &[FileOp],
     cancel: &CancellationToken,
 ) -> ToolResult<(Vec<PlannedOp>, CopyBudget)> {
     let mut vfs = VirtualFs::default();
-    let mut budget = CopyBudget { files: 0, bytes: 0 };
+    let mut budget = CopyBudget::new(limits);
     let mut planned = Vec::with_capacity(ops.len());
     for (index, op) in ops.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -758,7 +784,8 @@ fn plan_one(
                     }
                     dst_tools.check_write_fence(&dst, dst_fences)?;
 
-                    let entries = vfs.collect_dir_entries(&src)?;
+                    let entries =
+                        vfs.collect_dir_entries(&src, budget.limits.max_walk_entries())?;
                     let src_unrestricted = src_tools.sandbox.is_unrestricted();
                     let dst_unrestricted = dst_tools.sandbox.is_unrestricted();
                     let mut dir_files = 0usize;

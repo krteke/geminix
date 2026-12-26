@@ -2,6 +2,7 @@
 
 pub mod browser;
 pub mod cdp;
+pub mod config;
 pub mod delegate;
 pub mod exec;
 pub mod gemini_dom;

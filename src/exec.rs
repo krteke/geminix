@@ -1,23 +1,20 @@
 use std::collections::BTreeMap;
-use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use regex::Regex;
-use serde::Deserialize;
-use serde::de::{MapAccess, SeqAccess, Visitor};
 use thiserror::Error;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::{AppConfig, ConfigError, PresetConfig};
 use crate::process::{Capture, CaptureMode, run_with_capture};
-use crate::redact::{RedactionConfig, Redactor};
-use crate::sandbox::{ReadRootSpec, SandboxError, SandboxPath, strip_verbatim_prefix};
-use crate::write_fence::WriteFence;
+use crate::redact::Redactor;
+use crate::sandbox::{SandboxError, SandboxPath, strip_verbatim_prefix};
 
-pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 18_000;
-pub const MAX_EXEC_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = crate::config::DEFAULT_EXEC_TIMEOUT_MS;
+pub const MAX_EXEC_TIMEOUT_MS: u64 = crate::config::MAX_EXEC_TIMEOUT_MS;
 const HEAD_BYTES: usize = 4096;
 const TAIL_BYTES: usize = 12 * 1024;
 
@@ -27,117 +24,18 @@ pub enum ExecError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
-    #[error("invalid allowlist: {0}")]
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("invalid config: {0}")]
     InvalidConfig(String),
     #[error("unknown preset: {0}")]
     UnknownPreset(String),
     #[error("execution rejected: {0}")]
     Rejected(String),
     #[error(
-        "allowlist {0} is inside --root; the model could edit it, so keep it outside the exposed workspace"
+        "config file {0} is inside --root; the model could edit it, so keep it outside the exposed workspace"
     )]
-    AllowlistInsideRoot(String),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AllowlistConfig {
-    #[serde(default = "default_timeout")]
-    max_timeout_ms: u64,
-    #[serde(default = "default_response_bytes")]
-    max_response_bytes: usize,
-    /// Safe-by-default: unrestricted shell execution stays off unless an
-    /// operator explicitly opts in here or via the CLI `--enable-shell-exec`.
-    #[serde(default)]
-    allow_shell_exec: bool,
-    /// Opt-in delegation task bus tools (`get_pending_task`, `report_task_done`).
-    #[serde(default)]
-    enable_delegate: bool,
-    /// Opt-in unrestricted filesystem mode (cross-directory/absolute access).
-    #[serde(default)]
-    allow_unrestricted_fs: bool,
-    /// Opt-in `read_image` MCP tool for inspecting PNG/JPEG/WebP/GIF images.
-    #[serde(default)]
-    allow_read_image: bool,
-    /// Optional extra read-only directories for `read_image` (array or `[extra_read_roots]` table).
-    #[serde(default, deserialize_with = "deserialize_extra_read_roots")]
-    extra_read_roots: Vec<ReadRootSpec>,
-    /// Secret redaction of tool output and local ledgers. On by default.
-    #[serde(default)]
-    redaction: RedactionConfig,
-    /// Code-level write fence for `safe_patch`. Both empty (the default) keeps
-    /// the v0.5.x behaviour where every workspace path is writable.
-    #[serde(default)]
-    allowed_write_globs: Vec<String>,
-    #[serde(default)]
-    forbidden_paths: Vec<String>,
-    presets: BTreeMap<String, PresetConfig>,
-}
-
-fn deserialize_extra_read_roots<'de, D>(deserializer: D) -> Result<Vec<ReadRootSpec>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    struct ExtraReadRootsVisitor;
-
-    impl<'de> Visitor<'de> for ExtraReadRootsVisitor {
-        type Value = Vec<ReadRootSpec>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("an array of directory paths or a table mapping aliases to paths")
-        }
-
-        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-        where
-            A: SeqAccess<'de>,
-        {
-            let mut roots = Vec::new();
-            while let Some(path) = seq.next_element::<String>()? {
-                roots.push(ReadRootSpec {
-                    alias: None,
-                    path: PathBuf::from(path),
-                });
-            }
-            Ok(roots)
-        }
-
-        fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-        where
-            A: MapAccess<'de>,
-        {
-            let mut entries = BTreeMap::new();
-            while let Some((alias, path)) = map.next_entry::<String, String>()? {
-                entries.insert(alias, path);
-            }
-            Ok(entries
-                .into_iter()
-                .map(|(alias, path)| ReadRootSpec {
-                    alias: Some(alias),
-                    path: PathBuf::from(path),
-                })
-                .collect())
-        }
-    }
-
-    deserializer.deserialize_any(ExtraReadRootsVisitor)
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PresetConfig {
-    program: String,
-    #[serde(default)]
-    fixed_args: Vec<String>,
-    /// Appended after fixed_args only when the caller supplies no arguments.
-    #[serde(default)]
-    default_args: Vec<String>,
-    allow_extra_args: Option<bool>,
-    #[serde(default)]
-    allowed_subcommands: Vec<String>,
-    allowed_arg_pattern: Option<String>,
-    /// Operator assertion, not an OS-level sandbox. E.g. cargo check runs build.rs.
-    #[serde(default)]
-    read_only: bool,
+    ConfigInsideRoot(String),
 }
 
 #[derive(Clone, Debug)]
@@ -151,15 +49,7 @@ pub struct AllowlistExecutor {
     sandbox: SandboxPath,
     presets: BTreeMap<String, Preset>,
     max_timeout_ms: u64,
-    max_response_bytes: usize,
-    allow_shell_exec: bool,
-    enable_delegate: bool,
-    allow_unrestricted_fs: bool,
-    allow_read_image: bool,
-    extra_read_roots: Vec<ReadRootSpec>,
-    redaction: RedactionConfig,
-    redactor: std::sync::Arc<Redactor>,
-    write_fence: WriteFence,
+    redactor: Arc<Redactor>,
     cargo_target_dir: Option<PathBuf>,
 }
 
@@ -193,70 +83,39 @@ impl ExecResult {
     }
 }
 
-fn default_timeout() -> u64 {
-    DEFAULT_EXEC_TIMEOUT_MS
-}
-fn default_response_bytes() -> usize {
-    crate::tools::TOOL_RESPONSE_BYTES
-}
-
 impl AllowlistExecutor {
-    /// Reject an allowlist that lives inside the sandboxed workspace: `safe_patch`
+    /// Reject a config file that lives inside the sandboxed workspace: `safe_patch`
     /// could otherwise rewrite it and grant itself new commands.
     pub fn ensure_outside_root(
         root: impl AsRef<Path>,
         config_path: impl AsRef<Path>,
     ) -> Result<(), ExecError> {
-        let root = fs::canonicalize(root)?;
-        let config = fs::canonicalize(config_path)?;
-        if config.starts_with(&root) {
-            return Err(ExecError::AllowlistInsideRoot(config.display().to_string()));
-        }
-        Ok(())
+        AppConfig::ensure_outside_root(root, config_path).map_err(|error| match error {
+            ConfigError::InsideRoot(path) => ExecError::ConfigInsideRoot(path),
+            other => ExecError::Config(other),
+        })
     }
 
-    /// Missing files, malformed patterns and shell presets are all startup errors.
-    pub fn load(root: impl AsRef<Path>, config_path: impl AsRef<Path>) -> Result<Self, ExecError> {
-        Self::load_with_unrestricted(root, config_path, false)
-    }
-
-    /// Load allowlist with optional CLI `--unrestricted-fs` override.
-    pub fn load_with_unrestricted(
+    /// Build a preset executor directly from a parsed [`AppConfig`].
+    pub fn from_config(
         root: impl AsRef<Path>,
-        config_path: impl AsRef<Path>,
+        config: &AppConfig,
         cli_unrestricted: bool,
+        redactor: Arc<Redactor>,
     ) -> Result<Self, ExecError> {
-        let source = fs::read_to_string(&config_path)?;
-        let config: AllowlistConfig =
-            toml::from_str(&source).map_err(|error| ExecError::InvalidConfig(error.to_string()))?;
-        let unrestricted = cli_unrestricted || config.allow_unrestricted_fs;
-        if !unrestricted {
-            Self::ensure_outside_root(root.as_ref(), config_path.as_ref())?;
-        }
-        if config.max_timeout_ms == 0 || config.max_response_bytes == 0 || config.presets.is_empty()
-        {
-            return Err(ExecError::InvalidConfig(
-                "positive limits and at least one preset are required".into(),
-            ));
-        }
-        // Invalid fence patterns and redaction rules are startup errors.
-        let write_fence = WriteFence::new(config.allowed_write_globs, config.forbidden_paths)
-            .map_err(|error| ExecError::InvalidConfig(error.to_string()))?;
-        let redactor = Redactor::new(&config.redaction, Some(root.as_ref()))
-            .map_err(|error| ExecError::InvalidConfig(error.to_string()))?;
-        let redaction = config.redaction;
+        let unrestricted = cli_unrestricted || config.gateway.allow_unrestricted_fs;
         let mut presets = BTreeMap::new();
-        for (name, config) in config.presets {
-            validate_program(&config.program)?;
-            for argument in config
+        for (name, preset_cfg) in &config.presets {
+            validate_program(&preset_cfg.program)?;
+            for argument in preset_cfg
                 .fixed_args
                 .iter()
-                .chain(&config.default_args)
-                .chain(&config.allowed_subcommands)
+                .chain(&preset_cfg.default_args)
+                .chain(&preset_cfg.allowed_subcommands)
             {
                 validate_argument(argument)?;
             }
-            let arg_pattern = config
+            let arg_pattern = preset_cfg
                 .allowed_arg_pattern
                 .as_ref()
                 .map(|pattern| {
@@ -265,86 +124,58 @@ impl AllowlistExecutor {
                 })
                 .transpose()?;
             let preset = Preset {
-                config,
+                config: preset_cfg.clone(),
                 arg_pattern,
             };
-            // Validate the complete default invocation through the same argument,
-            // subcommand and read-only restrictions as explicit calls. Presets
-            // without fixed/default args may still require caller arguments.
             if !preset.config.fixed_args.is_empty() || !preset.config.default_args.is_empty() {
                 let mut default_invocation = preset.config.fixed_args.clone();
                 default_invocation.extend_from_slice(&preset.config.default_args);
                 validate_final_args(&preset, &default_invocation)?;
             }
-            presets.insert(name, preset);
+            presets.insert(name.clone(), preset);
         }
         Ok(Self {
             sandbox: SandboxPath::new(root)?.with_unrestricted(unrestricted),
             presets,
-            max_timeout_ms: config.max_timeout_ms.min(MAX_EXEC_TIMEOUT_MS),
-            max_response_bytes: config.max_response_bytes,
-            allow_shell_exec: config.allow_shell_exec,
-            enable_delegate: config.enable_delegate,
-            allow_unrestricted_fs: config.allow_unrestricted_fs,
-            allow_read_image: config.allow_read_image,
-            extra_read_roots: config.extra_read_roots,
-            redaction,
-            redactor: std::sync::Arc::new(redactor),
-            write_fence,
+            max_timeout_ms: config.limits.max_timeout_ms.min(MAX_EXEC_TIMEOUT_MS),
+            redactor,
             cargo_target_dir: None,
         })
+    }
+
+    /// Missing files, malformed patterns and shell presets are all startup errors.
+    pub fn load(root: impl AsRef<Path>, config_path: impl AsRef<Path>) -> Result<Self, ExecError> {
+        Self::load_with_unrestricted(root, config_path, false)
+    }
+
+    /// Load presets from a config.toml path with optional CLI `--unrestricted-fs` override.
+    pub fn load_with_unrestricted(
+        root: impl AsRef<Path>,
+        config_path: impl AsRef<Path>,
+        cli_unrestricted: bool,
+    ) -> Result<Self, ExecError> {
+        let config = AppConfig::load(&config_path)?;
+        let unrestricted = cli_unrestricted || config.gateway.allow_unrestricted_fs;
+        if !unrestricted {
+            Self::ensure_outside_root(root.as_ref(), config_path.as_ref())?;
+        }
+        let redactor = Arc::new(
+            Redactor::new(&config.redaction, Some(root.as_ref()))
+                .map_err(|error| ExecError::InvalidConfig(error.to_string()))?,
+        );
+        Self::from_config(root, &config, cli_unrestricted, redactor)
     }
 
     pub fn max_timeout_ms(&self) -> u64 {
         self.max_timeout_ms
     }
 
-    pub fn max_response_bytes(&self) -> usize {
-        self.max_response_bytes
-    }
-
-    /// Redaction settings from `[redaction]` in allowlist.toml.
-    pub fn redaction_config(&self) -> &RedactionConfig {
-        &self.redaction
-    }
-
-    pub(crate) fn set_redactor(&mut self, redactor: std::sync::Arc<Redactor>) {
+    pub(crate) fn set_redactor(&mut self, redactor: Arc<Redactor>) {
         self.redactor = redactor;
     }
 
     pub(crate) fn set_cargo_target_dir(&mut self, directory: Option<PathBuf>) {
         self.cargo_target_dir = directory;
-    }
-
-    /// Static `safe_patch` write fence from allowlist.toml.
-    pub fn write_fence(&self) -> WriteFence {
-        self.write_fence.clone()
-    }
-
-    /// Whether unrestricted shell execution was explicitly allowed by the
-    /// operator's allowlist configuration. Defaults to false.
-    pub fn allow_shell_exec(&self) -> bool {
-        self.allow_shell_exec
-    }
-
-    /// Whether delegation task bus tools were explicitly allowed in allowlist.toml.
-    pub fn enable_delegate(&self) -> bool {
-        self.enable_delegate
-    }
-
-    /// Whether unrestricted filesystem mode was enabled in allowlist.toml.
-    pub fn allow_unrestricted_fs(&self) -> bool {
-        self.allow_unrestricted_fs
-    }
-
-    /// Whether `read_image` was explicitly enabled in allowlist.toml.
-    pub fn allow_read_image(&self) -> bool {
-        self.allow_read_image
-    }
-
-    /// Extra read-only root specs configured in allowlist.toml.
-    pub fn extra_read_roots(&self) -> &[ReadRootSpec] {
-        &self.extra_read_roots
     }
 
     pub fn validate(&self, preset: &str, args: &[String]) -> Result<(), ExecError> {
@@ -688,15 +519,16 @@ fn validate_readonly_git(args: &[String]) -> Result<(), ExecError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::path::PathBuf;
     use tempfile::tempdir;
 
-    // Tests keep the allowlist outside the sandbox root, as the loader now enforces.
+    // Tests keep the config outside the sandbox root, as the loader enforces.
     fn config(source: &str) -> (tempfile::TempDir, PathBuf, PathBuf) {
         let temp = tempdir().unwrap();
         let root = temp.path().join("root");
         fs::create_dir(&root).unwrap();
-        let path = temp.path().join("allowlist.toml");
+        let path = temp.path().join("config.toml");
         fs::write(&path, source).unwrap();
         (temp, root, path)
     }
@@ -721,27 +553,27 @@ mod tests {
     }
 
     #[test]
-    fn rejects_allowlist_inside_the_sandboxed_root() {
+    fn rejects_config_inside_the_sandboxed_root() {
         let temp = tempdir().unwrap();
         let root = temp.path().join("root");
         fs::create_dir_all(root.join("nested")).unwrap();
-        let inside = root.join("nested").join("allowlist.toml");
-        fs::write(&inside, include_str!("../allowlist.toml")).unwrap();
+        let inside = root.join("nested").join("config.toml");
+        fs::write(&inside, include_str!("../config.toml")).unwrap();
         assert!(matches!(
             AllowlistExecutor::load(&root, &inside),
-            Err(ExecError::AllowlistInsideRoot(_))
+            Err(ExecError::ConfigInsideRoot(_))
         ));
         // The root itself is canonicalized, so a non-canonical --root is not a bypass.
         let non_canonical_root = root.join("nested").join("..");
         assert!(AllowlistExecutor::load(non_canonical_root, &inside).is_err());
-        let outside = temp.path().join("allowlist.toml");
-        fs::write(&outside, include_str!("../allowlist.toml")).unwrap();
+        let outside = temp.path().join("config.toml");
+        fs::write(&outside, include_str!("../config.toml")).unwrap();
         assert!(AllowlistExecutor::load(&root, &outside).is_ok());
     }
 
     #[test]
     fn rejects_unknown_presets_subcommands_injection_and_git_mutations() {
-        let (_temp, root, path) = config(include_str!("../allowlist.toml"));
+        let (_temp, root, path) = config(include_str!("../config.toml"));
         let executor = AllowlistExecutor::load(&root, path).unwrap();
         assert!(executor.validate("cmd", &[]).is_err());
         assert!(
@@ -792,8 +624,8 @@ mod tests {
     }
 
     #[test]
-    fn shipped_allowlist_is_read_only_and_omits_writable_presets() {
-        let (_temp, root, path) = config(include_str!("../allowlist.toml"));
+    fn shipped_config_is_read_only_and_omits_writable_presets() {
+        let (_temp, root, path) = config(include_str!("../config.toml"));
         let executor = AllowlistExecutor::load(&root, path).unwrap();
         for name in ["cargo_any", "git_any"] {
             assert!(
@@ -814,7 +646,7 @@ mod tests {
 
     #[test]
     fn writable_development_presets_keep_subcommand_and_verifier_boundaries() {
-        let (_temp, root, path) = config(include_str!("../examples/allowlist.writable.toml"));
+        let (_temp, root, path) = config(include_str!("../examples/presets.example.toml"));
         let executor = AllowlistExecutor::load(&root, path).unwrap();
         assert_eq!(executor.max_timeout_ms, 18_000);
         for (name, defaults) in [
@@ -911,7 +743,7 @@ mod tests {
 
     #[test]
     fn git_readonly_defaults_preserve_explicit_commands() {
-        let (_temp, root, path) = config(include_str!("../allowlist.toml"));
+        let (_temp, root, path) = config(include_str!("../config.toml"));
         let executor = AllowlistExecutor::load(&root, path).unwrap();
         assert!(executor.validate_verify("git_readonly").is_ok());
         assert_eq!(
@@ -985,18 +817,17 @@ mod tests {
     }
 
     #[test]
-    fn config_respects_custom_timeout_and_clamps_to_max_limit() {
+    fn config_respects_custom_timeout_and_rejects_above_max_limit() {
         let (_temp, root, path) = config(
-            "max_timeout_ms=60000\n[presets.version]\nprogram='rustc'\nfixed_args=['--version']\n",
+            "[limits]\nmax_timeout_ms = 60000\n[presets.version]\nprogram='rustc'\nfixed_args=['--version']\n",
         );
         let executor = AllowlistExecutor::load(&root, path).unwrap();
         assert_eq!(executor.max_timeout_ms(), 60_000);
 
         let (_temp2, root2, path2) = config(
-            "max_timeout_ms=999999\n[presets.version]\nprogram='rustc'\nfixed_args=['--version']\n",
+            "[limits]\nmax_timeout_ms = 999999\n[presets.version]\nprogram='rustc'\nfixed_args=['--version']\n",
         );
-        let clamped = AllowlistExecutor::load(&root2, path2).unwrap();
-        assert_eq!(clamped.max_timeout_ms(), MAX_EXEC_TIMEOUT_MS);
+        assert!(AllowlistExecutor::load(&root2, path2).is_err());
     }
 
     #[test]
@@ -1013,7 +844,7 @@ mod tests {
     }
 
     #[test]
-    fn bundled_allowlist_examples_load_cleanly() {
+    fn bundled_config_examples_load_cleanly() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let temp = tempdir().unwrap();
         let root = temp.path().join("workspace");
@@ -1021,35 +852,33 @@ mod tests {
 
         let cases: &[(&str, &[&str], &[&str])] = &[
             (
-                "allowlist.toml",
+                "config.toml",
                 &["cargo_check", "git_readonly"],
                 &["cargo_test"],
             ),
             (
-                "examples/allowlist.writable.toml",
-                &[],
-                &["cargo_any", "git_any"],
-            ),
-            (
-                "examples/allowlist.python.toml",
-                &["ruff_check", "mypy_check", "git_readonly"],
-                &["pytest_run"],
-            ),
-            (
-                "examples/allowlist.node.toml",
-                &["tsc_check", "eslint_check", "git_readonly"],
-                &["vitest_run", "npm_test"],
-            ),
-            (
-                "examples/allowlist.go.toml",
-                &["go_vet", "git_readonly"],
-                &["go_test"],
+                "examples/presets.example.toml",
+                &[
+                    "ruff_check",
+                    "mypy_check",
+                    "tsc_check",
+                    "eslint_check",
+                    "go_vet",
+                ],
+                &[
+                    "pytest_run",
+                    "vitest_run",
+                    "npm_test",
+                    "go_test",
+                    "cargo_any",
+                    "git_any",
+                ],
             ),
         ];
 
         for (rel_path, readonly_presets, writable_presets) in cases {
-            let allowlist_path = manifest_dir.join(rel_path);
-            let executor = AllowlistExecutor::load(&root, &allowlist_path)
+            let config_path = manifest_dir.join(rel_path);
+            let executor = AllowlistExecutor::load(&root, &config_path)
                 .unwrap_or_else(|err| panic!("failed to load {rel_path}: {err}"));
             for preset in *readonly_presets {
                 assert!(
@@ -1098,8 +927,8 @@ mod tests {
     }
 
     #[test]
-    fn python_allowlist_blocks_mutating_flags_and_allows_source_paths() {
-        let (_temp, root, path) = config(include_str!("../examples/allowlist.python.toml"));
+    fn python_config_blocks_mutating_flags_and_allows_source_paths() {
+        let (_temp, root, path) = config(include_str!("../examples/presets.example.toml"));
         let executor = AllowlistExecutor::load(&root, path).unwrap();
 
         assert!(executor.validate("ruff_check", &["--fix".into()]).is_err());
@@ -1127,42 +956,46 @@ mod tests {
     }
 
     #[test]
-    fn allowlist_parses_read_image_and_extra_read_roots_array_and_table() {
-        let base = include_str!("../allowlist.toml");
-        let array_src = format!(
-            "allow_read_image = true\nextra_read_roots = [\"D:/Shots\", \"E:/Refs\"]\n{base}"
-        );
-        let (_t1, r1, p1) = config(&array_src);
-        let ex1 = AllowlistExecutor::load(&r1, p1).unwrap();
-        assert!(ex1.allow_read_image());
+    fn config_parses_read_image_and_extra_read_roots_array_and_table() {
+        let array_src = r#"
+[gateway]
+allow_read_image = true
+extra_read_roots = ["D:/Shots", "E:/Refs"]
+"#;
+        let cfg1 = AppConfig::parse(array_src).unwrap();
+        assert!(cfg1.gateway.allow_read_image);
         assert_eq!(
-            ex1.extra_read_roots(),
-            &[
-                ReadRootSpec {
+            cfg1.gateway.extra_read_roots,
+            vec![
+                crate::sandbox::ReadRootSpec {
                     alias: None,
                     path: PathBuf::from("D:/Shots"),
                 },
-                ReadRootSpec {
+                crate::sandbox::ReadRootSpec {
                     alias: None,
                     path: PathBuf::from("E:/Refs"),
                 },
             ]
         );
 
-        let table_src = format!(
-            "allow_read_image = false\n{base}\n[extra_read_roots]\nshots = \"D:/Shots\"\nrefs = \"E:/Refs\"\n"
-        );
-        let (_t2, r2, p2) = config(&table_src);
-        let ex2 = AllowlistExecutor::load(&r2, p2).unwrap();
-        assert!(!ex2.allow_read_image());
+        let table_src = r#"
+[gateway]
+allow_read_image = false
+
+[gateway.extra_read_roots]
+shots = "D:/Shots"
+refs = "E:/Refs"
+"#;
+        let cfg2 = AppConfig::parse(table_src).unwrap();
+        assert!(!cfg2.gateway.allow_read_image);
         assert_eq!(
-            ex2.extra_read_roots(),
-            &[
-                ReadRootSpec {
+            cfg2.gateway.extra_read_roots,
+            vec![
+                crate::sandbox::ReadRootSpec {
                     alias: Some("refs".into()),
                     path: PathBuf::from("E:/Refs"),
                 },
-                ReadRootSpec {
+                crate::sandbox::ReadRootSpec {
                     alias: Some("shots".into()),
                     path: PathBuf::from("D:/Shots"),
                 },

@@ -17,8 +17,8 @@ fn server() -> (TempDir, McpServer) {
     // The allowlist must live outside --root; the sandbox root is a subdirectory.
     let root = directory.path().join("root");
     fs::create_dir(&root).unwrap();
-    let allowlist = directory.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let allowlist = directory.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../../config.toml")).unwrap();
     let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
     let core = AgentTools::new_with_paths(
         &root,
@@ -37,8 +37,8 @@ fn server_with_shell() -> (TempDir, McpServer) {
     let directory = tempdir().unwrap();
     let root = directory.path().join("root");
     fs::create_dir(&root).unwrap();
-    let allowlist = directory.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let allowlist = directory.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../../config.toml")).unwrap();
     let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
     let core = AgentTools::new_with_paths(
         &root,
@@ -63,8 +63,8 @@ async fn non_isolated_readonly_task_blocks_mutation_tools_but_keeps_reads_availa
     let root = directory.path().join("root");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("note.txt"), "Inspect this read-only content").unwrap();
-    let allowlist = directory.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let allowlist = directory.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../../config.toml")).unwrap();
     let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
     let bus = std::sync::Arc::new(
         TaskBus::load_at(&root, directory.path().join("xdg/state/tasks.json")).unwrap(),
@@ -439,8 +439,8 @@ fn code_search_unrestricted_applies_relative_glob_outside_sandbox_root() {
     )
     .unwrap();
 
-    let allowlist = directory.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let allowlist = directory.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../../config.toml")).unwrap();
     let core = AgentTools::new_with_options(&root, allowlist, true, Vec::new()).unwrap();
 
     let output = core.code_search(CodeSearchArgs {
@@ -534,8 +534,8 @@ async fn read_image_gating_formats_limits_and_isolation() {
     let shots = directory.path().join("shots");
     fs::create_dir_all(&root).unwrap();
     fs::create_dir_all(&shots).unwrap();
-    let allowlist = directory.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let allowlist = directory.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../../config.toml")).unwrap();
 
     // Disabled by default -> omitted from list_tools and rejected with -32601
     assert!(
@@ -795,8 +795,8 @@ async fn task_binding_exec_token_and_revocation_barrier_fail_closed_in_guarded_c
     let root = directory.path().join("root");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("file.txt"), "hello world\n").unwrap();
-    let allowlist = directory.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let allowlist = directory.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../../config.toml")).unwrap();
     let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
     let bus = std::sync::Arc::new(
         TaskBus::load_at(&root, directory.path().join("xdg/state/tasks.json")).unwrap(),
@@ -971,8 +971,8 @@ async fn report_task_done_stops_acceptance_commands_if_task_is_cancelled_between
     let directory = tempdir().unwrap();
     let root = directory.path().join("root");
     fs::create_dir(&root).unwrap();
-    let allowlist = directory.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let allowlist = directory.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../../config.toml")).unwrap();
     let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
     let bus = std::sync::Arc::new(
         TaskBus::load_at(&root, directory.path().join("xdg/state/tasks.json")).unwrap(),
@@ -1041,8 +1041,8 @@ async fn multi_workspace_mcp_routes_reads_patches_and_rollbacks_independently() 
     fs::write(ws_main.join("hello.txt"), "main-v1\n").unwrap();
     fs::write(ws_lib.join("hello.txt"), "lib-v1\n").unwrap();
 
-    let allowlist = directory.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let allowlist = directory.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../../config.toml")).unwrap();
     let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
     let main_tools = AgentTools::new_with_paths(
         &ws_main,
@@ -1210,8 +1210,8 @@ fn walk_entry_removed_after_listing_warns_and_leaves_other_entries_readable() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
     fs::create_dir(&root).unwrap();
-    let allowlist = temp.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let allowlist = temp.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../../config.toml")).unwrap();
     let tools = AgentTools::new(&root, &allowlist).unwrap();
     let removed = root.join("a_removed.rs");
     fs::write(&removed, "fn removed() {}\n").unwrap();
@@ -1244,8 +1244,8 @@ fn walk_allows_in_root_symlinks_and_colons_while_blocking_escapes_and_loops() {
     let outside = temp.path().join("outside");
     fs::create_dir(&root).unwrap();
     fs::create_dir(&outside).unwrap();
-    let allowlist = temp.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let allowlist = temp.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../../config.toml")).unwrap();
 
     fs::create_dir(root.join("real_dir")).unwrap();
     fs::write(root.join("real_dir/inside.rs"), "fn inside() {}\n").unwrap();
@@ -1534,8 +1534,8 @@ fn get_pending_task_inlines_line_range_and_symbol_anchors_with_sha256() {
     fs::write(root.join("src/lib.rs"), sample_rs).unwrap();
     fs::write(root.join("notes.txt"), "line1\nline2\nline3\nline4\n").unwrap();
 
-    let allowlist = directory.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let allowlist = directory.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../../config.toml")).unwrap();
     let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
     let bus = std::sync::Arc::new(
         TaskBus::load_at(&root, directory.path().join("xdg/state/tasks.json")).unwrap(),
@@ -1611,8 +1611,8 @@ fn get_pending_task_allows_up_to_24kib_context_budget_and_truncates_by_line() {
         .collect();
     fs::write(root.join("large.txt"), &large).unwrap();
 
-    let allowlist = directory.path().join("allowlist.toml");
-    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let allowlist = directory.path().join("config.toml");
+    fs::write(&allowlist, include_str!("../../config.toml")).unwrap();
     let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
     let bus = std::sync::Arc::new(
         TaskBus::load_at(&root, directory.path().join("xdg/state/tasks.json")).unwrap(),
@@ -1743,7 +1743,7 @@ fn file_ops_schema_is_flat_without_oneof_anyof_or_refs() {
 
 #[tokio::test]
 async fn file_ops_moves_and_copies_binary_files_across_registered_workspaces() {
-    let base_allowlist = include_str!("../../allowlist.toml");
+    let base_allowlist = include_str!("../../config.toml");
     let (_dir, inbox, docs, reg) = two_workspace_registry(base_allowlist, base_allowlist);
     let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0x00];
     let pdf_bytes: Vec<u8> = b"%PDF-1.7\n\xE2\xE3\xCF\xD3\n".to_vec();
@@ -1813,7 +1813,7 @@ async fn file_ops_moves_and_copies_binary_files_across_registered_workspaces() {
 
 #[tokio::test]
 async fn file_ops_cross_workspace_enforces_destination_write_fence_and_sensitive_source() {
-    let base_allowlist = include_str!("../../allowlist.toml");
+    let base_allowlist = include_str!("../../config.toml");
     let fenced_docs =
         base_allowlist.replace("forbidden_paths = []", "forbidden_paths = [\"locked/**\"]");
     let (_dir, inbox, docs, reg) = two_workspace_registry(base_allowlist, &fenced_docs);
@@ -1875,7 +1875,7 @@ async fn file_ops_cross_workspace_enforces_destination_write_fence_and_sensitive
 
 #[tokio::test]
 async fn file_ops_cross_workspace_rejects_unknown_workspace_alias() {
-    let base_allowlist = include_str!("../../allowlist.toml");
+    let base_allowlist = include_str!("../../config.toml");
     let (_dir, inbox, _docs, reg) = two_workspace_registry(base_allowlist, base_allowlist);
     fs::write(inbox.join("a.txt"), "hello").unwrap();
 
@@ -1905,7 +1905,7 @@ async fn file_ops_cross_workspace_rejects_unknown_workspace_alias() {
 
 #[tokio::test]
 async fn file_ops_cross_workspace_concurrent_opposite_directions_do_not_deadlock() {
-    let base_allowlist = include_str!("../../allowlist.toml");
+    let base_allowlist = include_str!("../../config.toml");
     let (_dir, inbox, docs, reg) = two_workspace_registry(base_allowlist, base_allowlist);
     fs::write(inbox.join("from_inbox.bin"), b"inbox-payload").unwrap();
     fs::write(docs.join("from_docs.bin"), b"docs-payload").unwrap();

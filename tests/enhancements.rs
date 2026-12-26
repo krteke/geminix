@@ -19,8 +19,8 @@ impl Workspace {
         let temp = tempdir().unwrap();
         let root = temp.path().join("root");
         fs::create_dir(&root).unwrap();
-        let path = temp.path().join("allowlist.toml");
-        fs::write(&path, config.unwrap_or(include_str!("../allowlist.toml"))).unwrap();
+        let path = temp.path().join("config.toml");
+        fs::write(&path, config.unwrap_or(include_str!("../config.toml"))).unwrap();
         let paths = AppPaths::from_base(&temp.path().join("xdg"));
         let tools = AgentTools::new_with_paths(
             &root,
@@ -55,7 +55,7 @@ impl Workspace {
         WorkspaceLedger::load_at(&self.root, self.ledger_path()).unwrap()
     }
     fn with_shell() -> (Self, AgentTools) {
-        let config = include_str!("../allowlist.toml")
+        let config = include_str!("../config.toml")
             .replace("allow_shell_exec = false", "allow_shell_exec = true");
         Self::new(Some(config.as_str()))
     }
@@ -94,7 +94,7 @@ fn continuation(text: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn external_reads_redact_before_slicing_and_patch_checks_original_hash() {
-    let config = include_str!("../allowlist.toml").replace(
+    let config = include_str!("../config.toml").replace(
         "allowed_write_globs = []",
         "allowed_write_globs = [\"src/**\"]",
     );
@@ -384,7 +384,7 @@ fn default_96kib_batch_limit_has_precise_all_file_continuations() {
 fn configured_limits_apply_to_batch_and_search_in_both_directions() {
     for budget in [4096, 128 * 1024] {
         let config = format!(
-            "max_response_bytes={budget}\n[presets.check]\nprogram='cargo'\nfixed_args=['--version']\n"
+            "[limits]\nmax_response_size = {budget}\n[presets.check]\nprogram='cargo'\nfixed_args=['--version']\n"
         );
         let (workspace, tools) = Workspace::new(Some(&config));
         let text = format!("match {}\n", "中".repeat(60)).repeat(1800);
@@ -677,14 +677,14 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
     fs::create_dir_all(&root).unwrap();
     fs::create_dir_all(&external).unwrap();
 
-    let allowlist = temp.path().join("allowlist.toml");
+    let allowlist = temp.path().join("config.toml");
     let secret = temp.path().join("secret.key");
-    fs::write(&allowlist, include_str!("../allowlist.toml")).unwrap();
+    fs::write(&allowlist, include_str!("../config.toml")).unwrap();
     fs::write(&secret, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n").unwrap();
 
     let ext_file = external.join("lib.rs");
     fs::write(&ext_file, "pub fn ext_hello() -> i32 {\n    1\n}\n").unwrap();
-    let ext_allowlist = external.join("allowlist.toml");
+    let ext_allowlist = external.join("config.toml");
     fs::write(&ext_allowlist, "not-protected-copy").unwrap();
 
     let paths = AppPaths::from_base(&temp.path().join("xdg"));
@@ -825,4 +825,52 @@ async fn unrestricted_fs_allows_cross_dir_tools_and_protects_control_files() {
         )
         .await;
     assert!(diff.contains("+    99"), "{diff}");
+}
+
+#[tokio::test]
+async fn configured_max_file_size_and_snapshot_retention_are_enforced() {
+    let config = r#"
+[limits]
+max_file_size = "1 KiB"
+snapshot_retention = 2
+"#;
+    let (workspace, tools) = Workspace::new(Some(config));
+    fs::write(workspace.root.join("big.txt"), "a".repeat(2048)).unwrap();
+    fs::write(workspace.root.join("note.txt"), "v0\n").unwrap();
+
+    let too_big = tools.batch_read(BatchReadArgs {
+        items: vec![item("big.txt", None)],
+    });
+    assert!(too_big.contains("[ERROR]"), "{too_big}");
+    assert!(too_big.contains("safety limit"), "{too_big}");
+
+    for idx in 0..4 {
+        let out = tools
+            .safe_patch(
+                SafePatchArgs {
+                    edits: vec![PatchEdit {
+                        path: "note.txt".into(),
+                        old_str: format!("v{idx}"),
+                        new_str: format!("v{}", idx + 1),
+                        expect: Some(1),
+                        create: false,
+                        expected_sha256: None,
+                    }],
+                    verify: None,
+                },
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!out.starts_with("[ERROR]"), "{out}");
+    }
+
+    let snaps_dir = workspace
+        .paths
+        .workspace_snapshots_dir(&fs::canonicalize(&workspace.root).unwrap());
+    let snap_count = fs::read_dir(&snaps_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().join("manifest.json").is_file())
+        .count();
+    assert_eq!(snap_count, 2);
 }

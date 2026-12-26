@@ -21,15 +21,18 @@ pub(super) struct Cli {
     #[command(subcommand)]
     pub(super) command: Option<Commands>,
     /// Repeatable workspace root (`DIR` or `alias=DIR`). The first entry is the default workspace.
+    /// Overrides `[gateway] workspaces` from config.toml when provided.
     #[arg(long = "root", value_name = "DIR_OR_ALIAS_EQ_DIR", value_parser = parse_root)]
     pub(super) roots: Vec<String>,
-    #[arg(long, default_value = "127.0.0.1")]
-    pub(super) host: String,
-    #[arg(long, default_value_t = 3006)]
-    pub(super) port: u16,
-    /// Defaults to ~/.config/geminix/allowlist.toml, not in the workspace.
+    /// Loopback bind address (127.0.0.1, ::1, or localhost; defaults to config.toml or 127.0.0.1).
     #[arg(long)]
-    pub(super) allowlist: Option<PathBuf>,
+    pub(super) host: Option<String>,
+    /// Local gateway listen port (defaults to config.toml or 3006).
+    #[arg(long)]
+    pub(super) port: Option<u16>,
+    /// Unified config.toml path (defaults to ~/.config/geminix/config.toml, outside any workspace).
+    #[arg(long, global = true)]
+    pub(super) config: Option<PathBuf>,
     /// Defaults to ~/.local/share/geminix/secret.key, not in the workspace.
     #[arg(long)]
     pub(super) key_file: Option<PathBuf>,
@@ -49,7 +52,7 @@ pub(super) struct Cli {
     #[arg(long)]
     pub(super) enable_delegate: bool,
     /// Opt into unrestricted filesystem mode (cross-directory/absolute access;
-    /// allowlist.toml and secret.key remain protected). Off by default.
+    /// config.toml and secret.key remain protected). Off by default.
     #[arg(long)]
     pub(super) unrestricted_fs: bool,
     /// Opt into the `read_image` MCP tool for inspecting PNG/JPEG/WebP/GIF images. Off by default.
@@ -100,8 +103,9 @@ pub(super) enum Commands {
     /// Wait for a delegated task and print its compact report.
     Wait {
         task_id: String,
-        #[arg(long, default_value_t = 3006)]
-        port: u16,
+        /// Local geminix gateway port (defaults to config.toml or 3006).
+        #[arg(long)]
+        port: Option<u16>,
         #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=86400))]
         timeout: u64,
         #[arg(long, value_enum, default_value_t = CliFormat::Json)]
@@ -130,9 +134,9 @@ pub(super) enum Commands {
     InstallRule(InstallRuleArgs),
     /// Run the local bidirectional stdio MCP control plane for host coding agents.
     McpControl {
-        /// Local GemiNix gateway port (default: 3006).
-        #[arg(long, default_value_t = 3006)]
-        port: u16,
+        /// Local GemiNix gateway port (defaults to config.toml or 3006).
+        #[arg(long)]
+        port: Option<u16>,
     },
 }
 
@@ -186,21 +190,21 @@ pub(super) enum BrowserAction {
 
 #[derive(Args)]
 pub(super) struct BrowserStartArgs {
-    /// Local Chrome DevTools Protocol (CDP) port.
-    #[arg(long, default_value_t = geminix::browser::DEFAULT_CDP_PORT)]
-    pub(super) cdp_port: u16,
-    /// Dedicated Chrome user-data-dir (defaults to ~/.cache/geminix/chrome-profile).
+    /// Local Chrome DevTools Protocol (CDP) port (defaults to config.toml or 9222).
+    #[arg(long)]
+    pub(super) cdp_port: Option<u16>,
+    /// Dedicated Chrome user-data-dir (defaults to config.toml or ~/.cache/geminix/chrome-profile).
     #[arg(long)]
     pub(super) profile_dir: Option<PathBuf>,
-    /// Explicit Chromium/Chrome binary path or executable name (or GEMINIX_BROWSER env).
+    /// Explicit Chromium/Chrome binary path or executable name (overrides GEMINIX_BROWSER and config.toml).
     #[arg(long)]
     pub(super) browser: Option<PathBuf>,
-    /// Initial URL to open when launching the browser.
-    #[arg(long, default_value = geminix::browser::DEFAULT_BROWSER_URL)]
-    pub(super) url: String,
-    /// Seconds to wait for the CDP endpoint to become reachable.
-    #[arg(long, default_value_t = geminix::browser::DEFAULT_WAIT_TIMEOUT_SEC, value_parser = clap::value_parser!(u64).range(1..=300))]
-    pub(super) wait_timeout_sec: u64,
+    /// Initial URL to open when launching the browser (defaults to config.toml or https://gemini.google.com/app).
+    #[arg(long)]
+    pub(super) url: Option<String>,
+    /// Seconds to wait for the CDP endpoint to become reachable (defaults to config.toml or 15).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=300))]
+    pub(super) wait_timeout_sec: Option<u64>,
     /// Output format on stdout.
     #[arg(long, value_enum, default_value_t = BrowserCliFormat::Text)]
     pub(super) format: BrowserCliFormat,
@@ -208,12 +212,12 @@ pub(super) struct BrowserStartArgs {
 
 #[derive(Args)]
 pub(super) struct DoctorArgs {
-    /// Local geminix gateway port.
-    #[arg(long, default_value_t = 3006)]
-    pub(super) port: u16,
-    /// Local Chrome DevTools Protocol (CDP) port.
-    #[arg(long, default_value_t = 9222)]
-    pub(super) cdp_port: u16,
+    /// Local geminix gateway port (defaults to config.toml or 3006).
+    #[arg(long)]
+    pub(super) port: Option<u16>,
+    /// Local Chrome DevTools Protocol (CDP) port (defaults to config.toml or 9222).
+    #[arg(long)]
+    pub(super) cdp_port: Option<u16>,
     /// Optional TOML file overriding built-in Gemini Web DOM selectors.
     #[arg(long)]
     pub(super) selectors: Option<PathBuf>,
@@ -229,19 +233,19 @@ pub(super) struct DoctorArgs {
 pub(super) enum WorkspaceAction {
     /// Show the current gateway workspace root, filesystem mode, and registered workspaces.
     Get {
-        #[arg(long, default_value_t = 3006)]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// List all registered workspaces on a running local gateway.
     List {
-        #[arg(long, default_value_t = 3006)]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Hot-switch the default gateway workspace root when no task or write is active.
     Set {
         path: PathBuf,
-        #[arg(long, default_value_t = 3006)]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Register an additional workspace on a running local gateway.
     Add {
@@ -252,20 +256,20 @@ pub(super) enum WorkspaceAction {
         /// Also switch the default workspace to the newly registered one.
         #[arg(long = "default")]
         set_default: bool,
-        #[arg(long, default_value_t = 3006)]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Unregister a workspace by alias from a running local gateway.
     Remove {
         name: String,
-        #[arg(long, default_value_t = 3006)]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Switch the default workspace to an already-registered alias.
     Default {
         name: String,
-        #[arg(long, default_value_t = 3006)]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
     },
 }
 
@@ -344,12 +348,12 @@ pub(super) struct DelegateArgs {
     /// Optional review feedback for --continue rework rounds.
     #[arg(long)]
     pub(super) review_feedback: Option<String>,
-    /// Local geminix gateway port.
-    #[arg(long, default_value_t = 3006)]
-    pub(super) port: u16,
-    /// Local Chrome DevTools Protocol (CDP) port.
-    #[arg(long, default_value_t = 9222)]
-    pub(super) cdp_port: u16,
+    /// Local geminix gateway port (defaults to config.toml or 3006).
+    #[arg(long)]
+    pub(super) port: Option<u16>,
+    /// Local Chrome DevTools Protocol (CDP) port (defaults to config.toml or 9222).
+    #[arg(long)]
+    pub(super) cdp_port: Option<u16>,
     /// Custom MCP App name to @-mention in a new Gemini Web chat (or GEMINIX_MENTION env).
     #[arg(long)]
     pub(super) mention: Option<String>,
@@ -444,12 +448,12 @@ pub(super) struct DelegateBatchArgs {
     /// Only run gateway health and workspace preflight checks, print JSON, and exit.
     #[arg(long)]
     pub(super) check_only: bool,
-    /// Local geminix gateway port.
-    #[arg(long, default_value_t = 3006)]
-    pub(super) port: u16,
-    /// Local Chrome DevTools Protocol (CDP) port.
-    #[arg(long, default_value_t = 9222)]
-    pub(super) cdp_port: u16,
+    /// Local geminix gateway port (defaults to config.toml or 3006).
+    #[arg(long)]
+    pub(super) port: Option<u16>,
+    /// Local Chrome DevTools Protocol (CDP) port (defaults to config.toml or 9222).
+    #[arg(long)]
+    pub(super) cdp_port: Option<u16>,
     /// Custom MCP App name to @-mention in a new Gemini Web chat (or GEMINIX_MENTION env).
     #[arg(long)]
     pub(super) mention: Option<String>,
@@ -483,29 +487,29 @@ pub(super) struct DelegateBatchArgs {
 pub(super) enum TaskAction {
     /// Probe Chrome CDP connection, Gemini tab, login status and DOM selectors.
     ProbeCdp {
-        #[arg(long, default_value_t = 9222)]
-        cdp_port: u16,
+        #[arg(long)]
+        cdp_port: Option<u16>,
         #[arg(long)]
         selectors: Option<PathBuf>,
     },
     /// Inspect status and MCP heartbeat for a task (or the latest task).
     Status {
-        #[arg(long, default_value_t = 3006)]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
         task_id: Option<String>,
     },
     /// Cancel an active task.
     Cancel {
-        #[arg(long, default_value_t = 3006)]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
         task_id: String,
         #[arg(long)]
         abort_inflight: bool,
     },
     /// Submit a task directly to the local task bus without driving Chrome.
     Submit {
-        #[arg(long, default_value_t = 3006)]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
         #[arg(long, conflicts_with = "prompt")]
         task_file: Option<PathBuf>,
         #[arg(long, conflicts_with = "task_file")]

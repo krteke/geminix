@@ -15,13 +15,11 @@ use super::args::{
     BatchReadArgs, CodeOutlineArgs, CodeSearchArgs, ReadImageArgs, WorkspaceSnapshotArgs,
 };
 use super::helpers::{clip_chars, poisoned, problem, read_lossy, read_text, walk};
-use super::{AgentTools, GitDiffArgs, MAX_FILE_BYTES, TRUNCATED, ToolResult, ToolText};
+use super::{AgentTools, GitDiffArgs, TRUNCATED, ToolResult, ToolText};
 use crate::guard::truncate_utf8;
 use crate::redact::{TextKind, text_kind_for_path};
 use crate::sandbox::ReadablePath;
-
-const DEFAULT_IMAGE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+use bytesize::ByteSize;
 
 impl AgentTools {
     pub async fn workspace_snapshot(&self, args: WorkspaceSnapshotArgs) -> String {
@@ -201,10 +199,12 @@ impl AgentTools {
         if cancel.is_cancelled() {
             return Err(problem("execution was cancelled"));
         }
-        let limit = args.max_bytes.unwrap_or(DEFAULT_IMAGE_BYTES);
-        if limit == 0 || limit > MAX_IMAGE_BYTES {
+        let max_image_bytes = self.limits.max_image_bytes();
+        let limit = args.max_bytes.unwrap_or(self.limits.default_image_bytes());
+        if limit == 0 || limit > max_image_bytes {
             return Err(problem(format!(
-                "max_bytes must be between 1 and {MAX_IMAGE_BYTES} (8 MiB)"
+                "max_bytes must be between 1 and {max_image_bytes} ({})",
+                ByteSize::b(max_image_bytes as u64)
             )));
         }
         let resolved = self.resolve_read_path(&args.path)?;
@@ -328,7 +328,7 @@ impl AgentTools {
                 continue;
             }
             let relative = safe_path.display_path.clone();
-            let source = match read_text(&safe_path.path) {
+            let source = match read_text(&safe_path.path, self.limits.max_file_bytes()) {
                 Ok(text) => text,
                 Err(error) => {
                     output.push_str(&format!("{relative}: [read warning] {error}\n"));
@@ -419,7 +419,7 @@ impl AgentTools {
             .before_context(context)
             .after_context(context)
             .binary_detection(BinaryDetection::quit(b'\0'))
-            .heap_limit(Some(MAX_FILE_BYTES as usize));
+            .heap_limit(Some(self.limits.max_file_bytes() as usize));
         for entry in walk(path, &self.sandbox).build() {
             if cancel.is_cancelled() {
                 return Err(problem("execution was cancelled"));
@@ -453,7 +453,7 @@ impl AgentTools {
             let relative = safe_path.display_path.clone();
             // The whole file is redacted before matching, so a multi-line
             // secret is hidden even when only one of its lines is a hit.
-            let source = match read_lossy(&safe_path.path) {
+            let source = match read_lossy(&safe_path.path, self.limits.max_file_bytes()) {
                 Ok(Some(source)) => source,
                 Ok(None) => continue,
                 Err(error) => {
@@ -524,7 +524,7 @@ impl AgentTools {
                 .redactor
                 .redact_counted(TextKind::Source, &resolved.display_path);
             redacted += path_hits;
-            let text = read_text(&resolved.path)?;
+            let text = read_text(&resolved.path, self.limits.max_file_bytes())?;
             // The hash covers the raw bytes on disk, never the redacted view:
             // safe_patch compares it against the file it is about to replace.
             let sha256 = crate::read_output::sha256_hex(text.as_bytes());

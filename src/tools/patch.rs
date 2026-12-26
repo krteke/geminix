@@ -3,16 +3,14 @@ use std::fs::{self, Permissions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use bytesize::ByteSize;
 use similar::TextDiff;
 use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 
 use super::args::{PatchEdit, RollbackLastArgs, SafePatchArgs};
 use super::helpers::{bounded, poisoned, problem, read_text, reject_reserved_with_mode};
-use super::{
-    AgentTools, MAX_FILE_BYTES, MUTATION_RESPONSE_BYTES, TaskBinding, ToolError, ToolResult,
-    ToolText,
-};
+use super::{AgentTools, MUTATION_RESPONSE_BYTES, TaskBinding, ToolError, ToolResult, ToolText};
 use crate::guard::truncate_utf8;
 use crate::read_output::sha256_hex;
 use crate::redact::{TextKind, introduces_placeholder};
@@ -155,10 +153,12 @@ impl AgentTools {
                 if edit.expect.is_some() {
                     return Err(problem("expect cannot be combined with create=true"));
                 }
-                if edit.new_str.len() as u64 > MAX_FILE_BYTES {
-                    return Err(problem(
-                        "patched file exceeds 8MiB safety limit; no files changed",
-                    ));
+                let max_file_bytes = self.limits.max_file_bytes();
+                if edit.new_str.len() as u64 > max_file_bytes {
+                    return Err(problem(format!(
+                        "patched file exceeds {} safety limit; no files changed",
+                        ByteSize::b(max_file_bytes)
+                    )));
                 }
                 let path = self.resolve_path_for_create(&edit.path)?;
                 self.check_write_fence(&path, fences)?;
@@ -197,7 +197,7 @@ impl AgentTools {
             let index = match indices.get(&path).copied() {
                 Some(index) => index,
                 None => {
-                    let original = read_text(&path)?;
+                    let original = read_text(&path, self.limits.max_file_bytes())?;
                     let permissions = fs::metadata(&path)?.permissions();
                     let index = files.len();
                     files.push(PreparedFile {
@@ -254,10 +254,12 @@ impl AgentTools {
                 )));
             }
             file.updated = file.updated.replace(&edit.old_str, &edit.new_str);
-            if file.updated.len() as u64 > MAX_FILE_BYTES {
-                return Err(problem(
-                    "patched file exceeds 8MiB safety limit; no files changed",
-                ));
+            let max_file_bytes = self.limits.max_file_bytes();
+            if file.updated.len() as u64 > max_file_bytes {
+                return Err(problem(format!(
+                    "patched file exceeds {} safety limit; no files changed",
+                    ByteSize::b(max_file_bytes)
+                )));
             }
         }
         files.retain(|file| !file.existed || file.original != file.updated);

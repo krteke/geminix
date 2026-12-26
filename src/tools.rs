@@ -8,11 +8,12 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::{AppConfig, FileOpsConfig, LimitsConfig};
 use crate::exec::AllowlistExecutor;
 pub use crate::git_diff::GitDiffArgs;
 use crate::guard::{ExecutionGuard, HARD_TIMEOUT_MS, MAX_GUARD_TIMEOUT_MS};
 use crate::paths::AppPaths;
-use crate::redact::Redactor;
+use crate::redact::{RedactionConfig, Redactor};
 use crate::sandbox::{ReadRoot, ReadRootSpec, SandboxPath};
 use crate::snapshot::SnapshotManager;
 use crate::state::WorkspaceLedger;
@@ -33,16 +34,15 @@ mod tests;
 pub use args::*;
 pub use file_ops::{MAX_COPY_BYTES, MAX_COPY_FILES, MAX_OPS_PER_CALL};
 pub(crate) use helpers::{reject_reserved, reject_reserved_with_mode};
-pub const TOOL_RESPONSE_BYTES: usize = 96 * 1024;
+pub const TOOL_RESPONSE_BYTES: usize = crate::config::DEFAULT_RESPONSE_BYTES;
 const MUTATION_RESPONSE_BYTES: usize = 32 * 1024;
-const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const TRUNCATED: &str =
     "\n[output truncated at configured byte limit; narrow the requested range/subpath]";
 const EXCLUDED: &[&str] = &[".git", "target", "node_modules"];
 type ToolError = Box<dyn std::error::Error + Send + Sync>;
 type ToolResult<T> = Result<T, ToolError>;
 
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for local workspace(s). Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). When multiple workspaces are registered, pass optional workspace=\"<name>\" on any workspace tool (omitted targets the default workspace). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine text edits into safe_patch with optional verify='<preset>' using a read-only preset configured in allowlist.toml; use file_ops to batch mkdir, move, or copy files and directories (including binary assets like images, optionally across registered workspaces with from_workspace/to_workspace and dry_run=true); rollback_last only undoes snapshotted patches, NOT file_ops or commands. scoped_exec remains a no-shell allowlist (with optional workspace-relative subpath). shell_exec is unrestricted OS shell access (bash/sh), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for local workspace(s). Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). When multiple workspaces are registered, pass optional workspace=\"<name>\" on any workspace tool (omitted targets the default workspace). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine text edits into safe_patch with optional verify='<preset>' using a read-only preset configured in config.toml; use file_ops to batch mkdir, move, or copy files and directories (including binary assets like images, optionally across registered workspaces with from_workspace/to_workspace and dry_run=true); rollback_last only undoes snapshotted patches, NOT file_ops or commands. scoped_exec remains a no-shell allowlist (with optional workspace-relative subpath). shell_exec is unrestricted OS shell access (bash/sh), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
 pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task to read the active delegated task and follow its completion instructions.";
 
@@ -282,7 +282,7 @@ impl ToolOptions {
                 ),
                 definition::<CodeSearchArgs>(
                     "code_search",
-                    "Search workspace text by regex, optional glob/subpath and bounded context; default response cap 96 KiB, configurable via max_response_bytes.",
+                    "Search workspace text by regex, optional glob/subpath and bounded context; default response cap 96 KiB, configurable via [limits] max_response_size.",
                     true,
                 ),
                 definition::<BatchReadArgs>(
@@ -297,12 +297,12 @@ impl ToolOptions {
                 ),
                 definition::<SafePatchArgs>(
                     "safe_patch",
-                    "Apply exact-match edits to existing files or create new files with create=true (requires empty old_str, omitted expect, and non-existent target), with a recovery snapshot and unified diff; optionally set verify='<preset>' to run a read-only verification preset from allowlist.toml. A failed verification keeps edits for rollback_last.",
+                    "Apply exact-match edits to existing files or create new files with create=true (requires empty old_str, omitted expect, and non-existent target), with a recovery snapshot and unified diff; optionally set verify='<preset>' to run a read-only verification preset from config.toml. A failed verification keeps edits for rollback_last.",
                     false,
                 ),
                 definition::<FileOpsArgs>(
                     "file_ops",
-                    "Batch path-checked filesystem operations (mkdir, move, copy) for files (including binary assets) and directories within or across registered workspaces (via optional from_workspace/to_workspace). Validates the full batch before writing (supports dry_run=true), blocks symlinks, reserved dirs (.git/target/node_modules), sensitive files, and silent overwrites (overwrite defaults false, file-to-file only). Copy budget: 256 files / 128 MiB per call; not undone by rollback_last.",
+                    "Batch path-checked filesystem operations (mkdir, move, copy) for files (including binary assets) and directories within or across registered workspaces (via optional from_workspace/to_workspace). Validates the full batch before writing (supports dry_run=true), blocks symlinks, reserved dirs (.git/target/node_modules), sensitive files, and silent overwrites (overwrite defaults false, file-to-file only). Copy budget defaults to 256 files / 128 MiB per call (configurable in config.toml); not undone by rollback_last.",
                     false,
                 ),
                 definition::<ScopedExecArgs>(
@@ -360,7 +360,7 @@ impl ToolOptions {
             static READ_IMAGE_DEFINITION: LazyLock<Tool> = LazyLock::new(|| {
                 Tool::new(
                     "read_image",
-                    "Read a local PNG, JPEG, WebP, or GIF image file (inside workspace root or configured @alias extra_read_roots) and return metadata plus image content. Bypasses max_response_bytes; capped by max_bytes (default 2 MiB, max 8 MiB).",
+                    "Read a local PNG, JPEG, WebP, or GIF image file (inside workspace root or configured @alias extra_read_roots) and return metadata plus image content. Bypasses max_response_size; capped by max_bytes (default 2 MiB, max configurable via [limits] max_image_size, default 8 MiB).",
                     build_input_schema::<ReadImageArgs>(true),
                 )
                 .with_annotations(
@@ -657,8 +657,9 @@ impl McpServer {
                 .as_ref()
                 .and_then(|a| a.get("timeout_ms"))
                 .and_then(|v| v.as_u64())
-                .unwrap_or(60_000)
-                .min(300_000)
+                .filter(|&ms| ms > 0)
+                .unwrap_or(core.limits.shell_timeout_ms)
+                .min(crate::shell::MAX_TIMEOUT_MS)
                 .saturating_add(5_000)
         } else if request.name == "report_task_done" {
             let parsed = request.arguments.clone().and_then(|a| {
@@ -677,9 +678,18 @@ impl McpServer {
             } else {
                 HARD_TIMEOUT_MS
             }
+        } else if request.name == "file_ops" {
+            let scaled = if core.file_ops.max_copy_bytes()
+                > crate::config::DEFAULT_FILE_OPS_MAX_COPY_BYTES
+            {
+                MAX_GUARD_TIMEOUT_MS
+            } else {
+                core.max_exec_timeout_ms().saturating_add(2_000)
+            };
+            scaled.clamp(HARD_TIMEOUT_MS, MAX_GUARD_TIMEOUT_MS)
         } else if matches!(
             request.name.as_ref(),
-            "scoped_exec" | "safe_patch" | "file_ops" | "git_diff"
+            "scoped_exec" | "safe_patch" | "git_diff"
         ) {
             core.max_exec_timeout_ms()
                 .saturating_add(2_000)
@@ -1003,7 +1013,7 @@ impl ServerHandler for McpServer {
         }
         if core.is_unrestricted() {
             instructions.push_str(
-                " [unrestricted_fs enabled: absolute and cross-directory paths are allowed; allowlist.toml and secret.key remain protected]",
+                " [unrestricted_fs enabled: absolute and cross-directory paths are allowed; config.toml and secret.key remain protected]",
             );
         }
         if core.redactor().is_enabled() {
@@ -1082,6 +1092,8 @@ pub struct AgentTools {
     sandbox: SandboxPath,
     snapshots: SnapshotManager,
     executor: AllowlistExecutor,
+    limits: LimitsConfig,
+    file_ops: FileOpsConfig,
     response_bytes: usize,
     ledger: Mutex<WorkspaceLedger>,
     mutation: tokio::sync::Mutex<()>,
@@ -1089,6 +1101,7 @@ pub struct AgentTools {
     enable_delegate: bool,
     allow_read_image: bool,
     task_bus: Option<Arc<TaskBus>>,
+    redaction_config: RedactionConfig,
     redactor: Arc<Redactor>,
     fence: WriteFence,
     isolation_branch: Option<String>,
@@ -1098,19 +1111,19 @@ pub struct AgentTools {
 }
 
 impl AgentTools {
-    pub fn new(root: impl AsRef<Path>, allowlist: impl AsRef<Path>) -> ToolResult<Self> {
-        Self::new_with_options(root, allowlist, false, Vec::new())
+    pub fn new(root: impl AsRef<Path>, config_path: impl AsRef<Path>) -> ToolResult<Self> {
+        Self::new_with_options(root, config_path, false, Vec::new())
     }
 
     pub fn new_with_options(
         root: impl AsRef<Path>,
-        allowlist: impl AsRef<Path>,
+        config_path: impl AsRef<Path>,
         cli_unrestricted_fs: bool,
         protected_paths: Vec<PathBuf>,
     ) -> ToolResult<Self> {
         Self::new_with_read_options(
             root,
-            allowlist,
+            config_path,
             cli_unrestricted_fs,
             protected_paths,
             Vec::new(),
@@ -1120,7 +1133,7 @@ impl AgentTools {
 
     pub fn new_with_read_options(
         root: impl AsRef<Path>,
-        allowlist: impl AsRef<Path>,
+        config_path: impl AsRef<Path>,
         cli_unrestricted_fs: bool,
         protected_paths: Vec<PathBuf>,
         cli_read_roots: Vec<ReadRootSpec>,
@@ -1129,7 +1142,7 @@ impl AgentTools {
         let paths = AppPaths::resolve()?;
         Self::new_with_paths(
             root,
-            allowlist,
+            config_path,
             cli_unrestricted_fs,
             protected_paths,
             cli_read_roots,
@@ -1140,7 +1153,7 @@ impl AgentTools {
 
     pub fn new_with_paths(
         root: impl AsRef<Path>,
-        allowlist: impl AsRef<Path>,
+        config_path: impl AsRef<Path>,
         cli_unrestricted_fs: bool,
         protected_paths: Vec<PathBuf>,
         cli_read_roots: Vec<ReadRootSpec>,
@@ -1148,11 +1161,42 @@ impl AgentTools {
         paths: &AppPaths,
     ) -> ToolResult<Self> {
         let root = root.as_ref();
+        let config = AppConfig::load(&config_path)?;
+        let unrestricted = cli_unrestricted_fs || config.gateway.allow_unrestricted_fs;
+        if !unrestricted {
+            AppConfig::ensure_outside_root(root, &config_path)?;
+        }
+        Self::new_with_config(
+            root,
+            &config,
+            cli_unrestricted_fs,
+            protected_paths,
+            cli_read_roots,
+            allow_broad_read_root,
+            paths,
+        )
+    }
+
+    pub fn new_with_config(
+        root: impl AsRef<Path>,
+        config: &AppConfig,
+        cli_unrestricted_fs: bool,
+        protected_paths: Vec<PathBuf>,
+        cli_read_roots: Vec<ReadRootSpec>,
+        allow_broad_read_root: bool,
+        paths: &AppPaths,
+    ) -> ToolResult<Self> {
+        let root = root.as_ref();
+        let unrestricted = cli_unrestricted_fs || config.gateway.allow_unrestricted_fs;
+        let redactor = Arc::new(Redactor::new(&config.redaction, Some(root))?);
+        let fence = WriteFence::new(
+            config.gateway.allowed_write_globs.clone(),
+            config.gateway.forbidden_paths.clone(),
+        )?;
         // Fail closed before the caller can expose any tool endpoint.
         let executor =
-            AllowlistExecutor::load_with_unrestricted(root, allowlist, cli_unrestricted_fs)?;
-        let unrestricted = cli_unrestricted_fs || executor.allow_unrestricted_fs();
-        let mut combined_read_roots = executor.extra_read_roots().to_vec();
+            AllowlistExecutor::from_config(root, config, cli_unrestricted_fs, redactor.clone())?;
+        let mut combined_read_roots = config.gateway.extra_read_roots.clone();
         combined_read_roots.extend(cli_read_roots);
         let sandbox = SandboxPath::new(root)?
             .with_unrestricted(unrestricted)
@@ -1162,16 +1206,15 @@ impl AgentTools {
         let snapshots = SnapshotManager::with_sandbox_at(
             sandbox.clone(),
             paths.workspace_snapshots_dir(sandbox.root()),
-        );
+        )
+        .with_retention(config.limits.snapshot_retention);
         let ledger = WorkspaceLedger::load_at(root, paths.workspace_ledger_path(sandbox.root()))?
             .with_unrestricted(unrestricted)
-            .with_protected_paths(protected_paths);
-        let allow_shell_exec = executor.allow_shell_exec();
-        let enable_delegate = executor.enable_delegate();
-        let allow_read_image = executor.allow_read_image();
-        let redactor = Arc::new(Redactor::new(executor.redaction_config(), Some(root))?);
-        let fence = executor.write_fence();
-        let ledger = ledger.with_redactor(redactor.clone());
+            .with_protected_paths(protected_paths)
+            .with_redactor(redactor.clone());
+        let allow_shell_exec = config.gateway.allow_shell_exec;
+        let enable_delegate = config.gateway.enable_delegate;
+        let allow_read_image = config.gateway.allow_read_image;
         let task_bus = if enable_delegate {
             Some(Arc::new(
                 TaskBus::load_at(root, paths.workspace_tasks_path(sandbox.root()))?
@@ -1184,14 +1227,17 @@ impl AgentTools {
         Ok(Self {
             sandbox,
             snapshots,
-            response_bytes: executor.max_response_bytes(),
             executor,
+            response_bytes: config.limits.max_response_bytes(),
+            limits: config.limits.clone(),
+            file_ops: config.file_ops,
             ledger: Mutex::new(ledger),
             mutation: tokio::sync::Mutex::new(()),
             allow_shell_exec,
             enable_delegate,
             allow_read_image,
             task_bus,
+            redaction_config: config.redaction.clone(),
             redactor,
             fence,
             isolation_branch: None,
@@ -1203,6 +1249,14 @@ impl AgentTools {
 
     pub fn max_exec_timeout_ms(&self) -> u64 {
         self.executor.max_timeout_ms()
+    }
+
+    pub fn limits(&self) -> &LimitsConfig {
+        &self.limits
+    }
+
+    pub fn file_ops_config(&self) -> FileOpsConfig {
+        self.file_ops
     }
 
     pub fn is_unrestricted(&self) -> bool {
@@ -1300,7 +1354,7 @@ impl AgentTools {
         self.sandbox.read_root_aliases()
     }
 
-    /// Applies operator overrides on top of `[redaction]` in allowlist.toml.
+    /// Applies operator overrides on top of `[redaction]` in config.toml.
     /// `gateway_secret` (the gateway key) is erased verbatim from every
     /// output and local ledger.
     pub fn with_redaction(
@@ -1332,8 +1386,8 @@ impl AgentTools {
         &self.redactor
     }
 
-    pub fn redaction_config(&self) -> crate::redact::RedactionConfig {
-        let mut config = self.executor.redaction_config().clone();
+    pub fn redaction_config(&self) -> RedactionConfig {
+        let mut config = self.redaction_config.clone();
         config.enabled = self.redactor.is_enabled();
         config
     }

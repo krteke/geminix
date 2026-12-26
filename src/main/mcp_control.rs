@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
+use geminix::config::AppConfig;
 use geminix::delegate::{
     ApprovalPolicy, DelegateStartRequest, DelegateStartResponse, TaskEnvelope,
     compute_factual_state, parse_web_model_candidates,
@@ -30,11 +31,20 @@ const WAIT_SLICE_MS: u64 = 25_000;
 #[derive(Clone, Debug)]
 pub(super) struct McpControlServer {
     default_port: u16,
+    config: AppConfig,
 }
 
 impl McpControlServer {
+    #[allow(dead_code)]
     pub(super) fn new(default_port: u16) -> Self {
-        Self { default_port }
+        Self::new_with_config(default_port, AppConfig::default())
+    }
+
+    pub(super) fn new_with_config(default_port: u16, config: AppConfig) -> Self {
+        Self {
+            default_port,
+            config,
+        }
     }
 
     fn resolve_port(&self, override_port: Option<u16>) -> u16 {
@@ -88,10 +98,17 @@ impl McpControlServer {
                 }
             },
         };
-        let web_model_candidates = args
-            .web_model
-            .map(|m| parse_web_model_candidates(&[m]))
-            .unwrap_or_default();
+        let web_model_candidates = if let Some(model) = args.web_model {
+            parse_web_model_candidates(&[model])
+        } else {
+            parse_web_model_candidates(&self.config.effective_web_models(&[]))
+        };
+        let mention = self
+            .config
+            .effective_mention(args.mention)
+            .or_else(|| Some("geminix".to_owned()));
+        let ui_mode = self.config.effective_ui_mode(args.ui_mode);
+        let cdp_port = self.config.effective_delegate_cdp_port(args.cdp_port);
         let isolate = args.isolate.unwrap_or(false);
         let timeout_sec = args.timeout_sec.unwrap_or(600).clamp(5, 86_400);
         let approval_timeout_sec = args.approval_timeout_sec.unwrap_or(600).clamp(5, 86_400);
@@ -119,9 +136,9 @@ impl McpControlServer {
             attachments: Vec::new(),
             attach_any: false,
             review_feedback: None,
-            cdp_port: args.cdp_port.unwrap_or(9222),
-            mention: Some(args.mention.unwrap_or_else(|| "geminix".to_owned())),
-            ui_mode: args.ui_mode,
+            cdp_port,
+            mention,
+            ui_mode,
             task_reasoning,
             web_model_candidates,
             continue_chat,
@@ -150,11 +167,10 @@ impl McpControlServer {
             detach: true,
             approval_policy: ApprovalPolicy::Suspend,
             client_cwd: std::env::current_dir().ok(),
-            ready_timeout_sec: None,
-            attach_timeout_sec: None,
-            no_notify: std::env::var("GEMINIX_NO_NOTIFY")
-                .ok()
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            ready_timeout_sec: self.config.effective_ready_timeout_sec(),
+            attach_timeout_sec: self.config.effective_attach_timeout_sec(),
+            connecting_stall_sec: self.config.effective_connecting_stall_sec(),
+            no_notify: self.config.effective_no_notify(),
         };
 
         let http_timeout = Duration::from_secs(90);
@@ -729,9 +745,9 @@ impl ServerHandler for McpControlServer {
     }
 }
 
-pub(super) async fn run_mcp_control(port: u16) -> i32 {
+pub(super) async fn run_mcp_control(port: u16, config: AppConfig) -> i32 {
     tracing::info!(port, "starting geminix mcp-control stdio MCP server");
-    let server = McpControlServer::new(port);
+    let server = McpControlServer::new_with_config(port, config);
     let running = match server.serve(rmcp::transport::io::stdio()).await {
         Ok(service) => service,
         Err(err) => {
