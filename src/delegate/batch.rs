@@ -40,6 +40,7 @@ impl StringOrVec {
 pub struct BatchDefaults {
     pub workspace: Option<PathBuf>,
     pub ui_mode: Option<String>,
+    pub task_reasoning: Option<super::TaskReasoning>,
     pub web_model: Option<StringOrVec>,
     pub mention: Option<String>,
     pub timeout_sec: Option<u64>,
@@ -72,6 +73,7 @@ pub struct BatchTaskItem {
     pub acceptance_timeout_sec: Option<u64>,
     pub max_acceptance_retries: Option<u32>,
     pub timeout_sec: Option<u64>,
+    pub task_reasoning: Option<super::TaskReasoning>,
     pub web_model: Option<StringOrVec>,
     pub ui_mode: Option<String>,
     pub cross_review: Option<bool>,
@@ -99,6 +101,7 @@ pub struct BatchCliOptions {
     pub cdp_port: u16,
     pub mention: Option<String>,
     pub ui_mode: Option<String>,
+    pub task_reasoning: Option<super::TaskReasoning>,
     pub web_model_candidates: Vec<String>,
     pub stop_on_error: bool,
     pub max_stdout_bytes: usize,
@@ -577,6 +580,13 @@ impl BatchCliOptions {
                     .ui_mode
                     .or_else(|| cli.ui_mode.clone())
                     .or_else(|| manifest.defaults.ui_mode.clone()),
+                task_reasoning: if item_models.is_empty() {
+                    item.task_reasoning
+                        .or(cli.task_reasoning)
+                        .or(manifest.defaults.task_reasoning)
+                } else {
+                    None
+                },
                 web_model_candidates: item_models,
                 continue_chat,
                 force: false,

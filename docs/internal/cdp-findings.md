@@ -29,18 +29,18 @@ Prioritizes semantic attributes and custom elements over minified class names:
 | Prompt input | `div.ql-editor[contenteditable="true"]`, `rich-textarea [contenteditable="true"]`, `div[role="textbox"][contenteditable="true"]` | Must use CDP `Input.insertText` after focusing; never mutate `.innerText` directly or Angular/Quill will keep Send disabled. |
 | Send button | `button[aria-label*="Send"]`, `button[data-test-id="send-button"]`, `button.send-button` | Check `!disabled && aria-disabled !== "true"`. Fallback to CDP `Input.dispatchKeyEvent` (`Enter`). |
 | Stop generating button | `button[aria-label*="Stop"]`, `button[data-test-id="stop-button"]`, `button.stop-button` | Presence indicates Gemini Web is actively streaming/generating. |
-| Assistant response container | `model-response`, `message-content`, `[data-test-id*="model-response"]`, `.model-response-text` | Read last visible element's `.innerText`. |
-| Mention (`@app`) popup items | `[role="option"]`, `[role="menuitem"]`, `mat-option`, `.mention-item` | Poll up to 2s after `Input.insertText("@<name>")`; click matching item or press `Enter`/`Tab`. |
+| Assistant response container | `message-content`, `[data-test-id="message-content"]`, `.model-response-text`, `model-response`, `[data-test-id*="model-response"]` | Read last element via `readReplyText(collectReplyNodes(...).at(-1))` (falls back to `textContent` on zero-height/minimized windows or truncated nonce delimiters). |
+| Mention (`@app`) popup items | `.at-mentions-v2-item`, `.cdk-overlay-container [role="menuitem"]`, `.cdk-overlay-container [role="option"]`, `[role="option"]`, `[role="menuitem"]`, `mat-option`, `.mention-item`, `gem-menu-item` | Poll up to 8s after `Input.insertText("@<name>")`; click matching item or accept verified cold-start `inline-chip` via `mention_chip` selectors (plain text fails closed). |
 | Tool approval (Allow/Deny) card | `button[aria-label*="Allow"]`, `button[data-test-id*="allow"]` + visible button text matching `Allow` / `Deny` | Never auto-clicked; triggers `NeedsHuman` warning + stderr bell `\x07` and `--approval-timeout-sec` grace window. |
 | Login / Auth wall | URL containing `accounts.google.com` or `servicelogin`, or `Sign in` gate | Immediately exits with code `4` (`NeedsHuman`). |
 | Rate-limit / Captcha banner | Visible text matching captcha / rate-limit / unusual traffic patterns | Immediately exits with code `4` (`NeedsHuman`). |
 | UI mode button (`mode_button`) | `gem-segmented-button button`, `button[aria-pressed]` | Detects/switches active `chat` or `task` mode (excludes sidenav). |
-| Model picker (`model_picker`) | `button[data-test-id="bard-mode-menu-button"]`, `button[aria-label*="mode picker"]` | Reads active model label (`innerText` or `aria-label` `currently ...`) and opens dropdown. |
+| Model picker (`model_picker`) | `button[data-test-id="bard-mode-menu-button"]`, `button[aria-label*="mode picker"]` | Reads active model label via `currentWebModel` / `modelControlText` (preserving child word boundaries and ignoring Angular comment nodes); fails closed with `ModelUnverifiable` if no label or options are exposed. |
 | Model option (`model_option`) | `[role="menuitemradio"]`, `gem-menu-item`, `[data-test-id^="bard-mode-option-"]`, `[role="menuitem"]` | Matches expected `--web-model` tokens inside the opened model menu. |
 
 ## 3. `report_task_done` Annotations & Sentinel Fallback
 
-- `get_pending_task` is annotated `readOnlyHint: true, destructiveHint: false` -> **zero Allow/Deny confirmation prompts**.
+- `get_pending_task` is annotated `readOnlyHint: true, destructiveHint: false, idempotentHint: true` -> **zero Allow/Deny confirmation prompts**.
 - `report_task_done` is honestly annotated `readOnlyHint: false, destructiveHint: false, idempotentHint: true`.
 - If Gemini Web Developer Mode still displays an Allow/Deny card for `report_task_done`, or if the model finishes without calling the tool, `gemini_dom.rs` + `delegate.rs` provide a fail-closed fallback:
   1. One optional nudge (enabled by default; pass `--no-nudge` to disable) after DOM settles idle for 3 consecutive samples (~6s).

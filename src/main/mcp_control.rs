@@ -70,6 +70,24 @@ impl McpControlServer {
                 );
             }
         };
+        let task_reasoning = match args.task_reasoning.as_deref() {
+            None => None,
+            Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+                "auto" => Some(geminix::delegate::TaskReasoning::Auto),
+                "everyday" => Some(geminix::delegate::TaskReasoning::Everyday),
+                "deep" => Some(geminix::delegate::TaskReasoning::Deep),
+                other => {
+                    return error_payload(
+                        1,
+                        "local_error",
+                        format!(
+                            "invalid task_reasoning '{other}'; expected auto, everyday, or deep"
+                        ),
+                        "fix_arguments",
+                    );
+                }
+            },
+        };
         let web_model_candidates = args
             .web_model
             .map(|m| parse_web_model_candidates(&[m]))
@@ -104,6 +122,7 @@ impl McpControlServer {
             cdp_port: args.cdp_port.unwrap_or(9222),
             mention: Some(args.mention.unwrap_or_else(|| "geminix".to_owned())),
             ui_mode: args.ui_mode,
+            task_reasoning,
             web_model_candidates,
             continue_chat,
             force: false,
@@ -493,9 +512,12 @@ struct DelegateStartArgs {
     /// Tool mention in Gemini Web (default "geminix").
     #[serde(default)]
     mention: Option<String>,
-    /// Required Gemini Web UI mode (e.g. "Thinking").
+    /// Required Gemini Web UI mode (e.g. "task" or "chat").
     #[serde(default)]
     ui_mode: Option<String>,
+    /// Reasoning level for Gemini Web Task mode ("auto", "everyday", or "deep").
+    #[serde(default)]
+    task_reasoning: Option<String>,
     /// Required Gemini Web model (or comma-separated candidate list).
     #[serde(default)]
     web_model: Option<String>,

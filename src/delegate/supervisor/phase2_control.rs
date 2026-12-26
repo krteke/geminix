@@ -11,7 +11,7 @@ use crate::task_bus::TaskStatus;
 use super::super::DelegateError;
 use super::super::notify::spawn_interactive_approval_notification;
 use super::super::session::classify_dom_error;
-use super::super::watchdog::{HumanBlock, build_nudge_message};
+use super::super::watchdog::{HumanBlock, ReplyBaseline, build_nudge_message};
 use super::SupervisorCommand;
 use super::phase2::{InnerOutcome, Phase2Runner};
 
@@ -133,7 +133,7 @@ impl Phase2Runner {
         };
         match Box::pin(self.ctx.selectors.send_follow_up(&self.ctx.cdp, &nudge_msg)).await {
             Ok(()) => {
-                self.ctx.baseline_replies = probe.reply_count;
+                self.ctx.baseline = ReplyBaseline::from_probe(&probe);
                 self.stability.reset_idle();
                 let total_calls = self
                     .last_envelope

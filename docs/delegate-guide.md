@@ -120,8 +120,9 @@ Summary: all active checks passed (port=3006, cdp_port=9222, skip_cdp=false).
 
 - **参数优先级**：CLI 参数（`--ui-mode` / `--web-model`） > 环境变量（`GEMINIX_UI_MODE` / `GEMINIX_WEB_MODEL`） > 默认不强制（`None`，仅做空白裁剪）。
 - **匹配语义**：
-  - `--ui-mode`：忽略大小写的精确匹配（如 `task` / `chat`）。模式探测和切换共用同一套控件发现逻辑：优先使用 `selectors.toml` 的 `mode_button`，并兼容可见按钮、ARIA button/tab/menuitem 等语义控件；名称从精确文本、`aria-label`、`title`、显式 mode data 属性识别。控件必须位于输入区所属主区域，且可见、可操作、未禁用。当前状态由控件自身的 `aria-pressed`、`aria-selected`、`aria-current` 或明确的选中 class token 判断。发现 Task 按钮本身不会被当作已经处于 Task。
-  - `--web-model`：支持逗号分隔或重复传参的候选模型列表（如 `"Pro,Thinking"`），按优先级依次匹配；按非字母数字分词，选择菜单项时优先精确匹配，再回退子集包含匹配。
+  - `--ui-mode`：忽略大小写的精确匹配（如 `task` / `chat`）。模式探测和切换共用同一套控件发现逻辑：优先使用 `selectors.toml` 的 `mode_button`，并兼容可见按钮、ARIA button/tab/menuitem 等语义控件；名称从精确文本、`aria-label`、`title`、显式 mode data 属性识别（兼容 Material 图标字形与 `Beta`/`New` 徽章）。控件优先位于输入区所属主区域，无主区控件时可回退至页面顶部同时可见的 Chat/Task 成对按钮，且须可见、可操作、未禁用。当前状态由控件自身的 `aria-pressed`、`aria-selected`、`aria-current` 或明确的选中 class token 判断。发现 Task 按钮本身不会被当作已经处于 Task。
+  - `--web-model`：支持逗号分隔或重复传参的候选模型列表（如 `"Helium,Hydrogen"` 或 `"Pro,Thinking"`），按优先级依次匹配；按非字母数字分词，选择菜单项时优先精确匹配，再回退子集包含匹配。若当前页面布局既无模型标签也无可选模型项，会 fail-closed 报错拒发（退出码 `13`），不会仅凭 Task 模式放行。
+  - `--task-reasoning <auto|everyday|deep>`：显式开启 Task 模式推理档位选择（与 `--web-model` 互斥，自动要求 `--ui-mode task`）：`everyday` 优先匹配 `Helium` 并回退 `Hydrogen`；`deep` 匹配 `Neon`；`auto` 按提示词复杂度在 `everyday` 与 `deep` 间自动分流。未指定该参数时不影响原有 `--ui-mode` / `--web-model` 行为。
 - **执行链路**：`ensure_ui_mode`（`--continue` 续接时若 DOM 切换栏不可见，可回退校验 `delegate-session.json` 中已保存的 `ui_mode`） → `ensure_web_model` → 发送前 `probe_page` 二次复核。
 
 若 Gemini 更新后无法发现模式控件，委派会继续 fail-closed 并返回退出码 `13`。可用 `geminix task probe-cdp --cdp-port 9222` 检查 `ui_mode`，或通过 `selectors.toml` 的 `mode_button` 配置经页面验证的选择器：
@@ -198,7 +199,7 @@ geminix delegate --prompt "检查临时日志" --attach /tmp/debug.log --attach-
 
 - **安全边界（Fail-Closed）**：默认仅允许位于 `workspace_root ∪ extra_read_roots` 内、`<= 20 MiB` 的普通文件，禁止 `..` 穿越与符号链接逃逸，默认拦截 `.env*`、`id_rsa*`、`id_ed25519*`、`id_ecdsa*`、`id_dsa*`、`*.pem`、`*.p12`、`*.key`；受保护网关控制与状态路径（`allowlist.toml`、`secret.key` 与 XDG `config_dir`/`data_dir`/`state_dir`/`runtime_dir`）即使传入 `--attach-any` 亦永久禁止。校验失败在触碰 Chrome 前即返回退出码 `1`。
 - **上传与就绪保障**：优先通过 CDP `Page.setInterceptFileChooserDialog` + 受信任点击触发 `Page.fileChooserOpened`（并回退 `DOM.querySelector`），上传后等待预览芯片渲染且加载动画消失再发 Prompt；超时或被网页拒绝返回退出码 `12`，绝不静默丢附件继续发消息。
-- **可选环境变量**：`GEMINIX_ATTACH_TIMEOUT_SEC`（附件预览等待超时，默认 `30`，范围 `1..=120`）；`GEMINIX_READY_TIMEOUT_SEC`（新标签页冷启动输入框就绪超时，默认 `60`，范围 `1..=300`）。
+- **可选环境变量**：`GEMINIX_ATTACH_TIMEOUT_SEC`（附件预览等待超时，默认 `30`，范围 `1..=120`）；`GEMINIX_READY_TIMEOUT_SEC`（新标签页冷启动输入框就绪超时，默认 `60`，范围 `1..=300`）；`GEMINIX_CONNECTING_STALL_SEC`（Neon 卡死在 `Connecting to ...` 且本地 MCP 心跳空闲时自动停止并原地恢复的等待阈值，默认 `45`，范围 `2..=300`，设为 `0` 关闭）。
 
 ## 3. 退出码规范
 
@@ -227,8 +228,9 @@ geminix delegate --prompt "检查临时日志" --attach /tmp/debug.log --attach-
 input = ['div.ql-editor[contenteditable="true"]', 'rich-textarea [contenteditable="true"]', 'div[role="textbox"][contenteditable="true"]']
 send_button = ['button[aria-label*="Send"]', 'button[aria-label*="发送"]', 'button[aria-label*="提交"]', 'button[data-test-id="send-button"]', 'button.send-button']
 stop_button = ['button[aria-label*="Stop"]', 'button[aria-label*="停止"]', 'button[data-test-id="stop-button"]', 'button.stop-button']
-assistant_message = ['model-response', 'message-content', '[data-test-id*="model-response"]', '.model-response-text']
-mention_option = ['[role="option"]', '[role="menuitem"]', 'mat-option', '.mention-item']
+assistant_message = ['message-content', '[data-test-id="message-content"]', '.model-response-text', 'model-response', '[data-test-id*="model-response"]']
+mention_option = ['.at-mentions-v2-item', '.cdk-overlay-container [role="menuitem"]', '.cdk-overlay-container [role="option"]', '[role="option"]', '[role="menuitem"]', 'mat-option', '.mention-item', 'gem-menu-item']
+mention_chip = ['[data-at-mention-chip="true"]', '[data-chip-raw-text]', '.inline-chip-pill', '.inline-chip', '[contenteditable="false"][data-mention]', '[data-mention]', '[contenteditable="false"]', '[class*="mention"]', '[class*="chip"]', '[aria-selected="true"]']
 approval_button = ['button[aria-label*="Allow"]', 'button[aria-label*="允许"]', 'button[data-test-id*="allow"]']
 mode_button = ['gem-segmented-button button', 'button[aria-pressed]']
 model_picker = ['button[data-test-id="bard-mode-menu-button"]', 'button[aria-label*="mode picker"]']

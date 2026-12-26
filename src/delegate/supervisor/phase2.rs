@@ -15,9 +15,10 @@ use super::super::report::{DelegateReport, has_partial_output};
 use super::super::session::{TaskEnvelope, classify_dom_error, is_specific_gemini_chat_url};
 use super::super::tab_lease::TabLeaseState;
 use super::super::watchdog::{
-    HumanBlock, MAX_BUDGET_CONTINUES, MIN_CONTINUE_REMAINING, MIN_NUDGE_REMAINING,
-    NUDGE_QUIET_TIMEOUT, NudgeTracker, ReplyStability, STOP_GENERATION_TIMEOUT, available_reply,
-    build_nonce_report, build_nudge_message, is_probe_active_or_blocked, is_probe_idle_for_nudge,
+    ConnectingStallTracker, HumanBlock, MAX_BUDGET_CONTINUES, MIN_CONTINUE_REMAINING,
+    MIN_NUDGE_REMAINING, NUDGE_QUIET_TIMEOUT, NudgeTracker, ReplyBaseline, ReplyStability,
+    STOP_GENERATION_TIMEOUT, available_reply, build_connecting_resume_prompt, build_nonce_report,
+    build_nudge_message, is_probe_active_or_blocked, is_probe_idle_for_nudge,
     matching_sentinel_for, recent_activity, sleep_remainder,
 };
 use super::super::{DelegateError, DelegateErrorKind};
@@ -76,6 +77,7 @@ pub(super) struct Phase2Runner {
     pub(super) stability: ReplyStability,
     pub(super) saved_partial_reply: Option<String>,
     pub(super) nudge_tracker: NudgeTracker,
+    pub(super) connecting_stall: ConnectingStallTracker,
     pub(super) budget_continues: u8,
     pub(super) last_envelope: Option<TaskEnvelope>,
     pub(super) approval_suspended_since: Option<Instant>,
@@ -307,6 +309,7 @@ impl Phase2Runner {
             stability: ReplyStability::default(),
             saved_partial_reply: None,
             nudge_tracker: NudgeTracker::default(),
+            connecting_stall: ConnectingStallTracker::from_env(),
             budget_continues: 0,
             last_envelope: None,
             approval_suspended_since,
@@ -469,7 +472,12 @@ impl Phase2Runner {
 
         if iter_started >= self.deadline {
             self.refresh_chat_url().await;
-            let reason = "Delegation exceeded --timeout-sec";
+            let reason = match self.connecting_stall.stalled_app() {
+                Some(app) => format!(
+                    "Delegation timed out while Gemini Web remained stuck on \"Connecting to {app}\" with idle local MCP heartbeat (retry or use --task-reasoning everyday / Helium if Neon remains unresponsive)"
+                ),
+                None => "Delegation exceeded --timeout-sec".to_owned(),
+            };
             let fallback = available_reply(
                 self.stability.last_preview(),
                 self.saved_partial_reply.as_deref(),
@@ -477,8 +485,8 @@ impl Phase2Runner {
             .to_owned();
             self.finalize_local_bus(LocalFinalize {
                 status: TaskStatus::TimedOut,
-                summary: reason,
-                blockers: vec![reason.to_owned()],
+                summary: &reason,
+                blockers: vec![reason.clone()],
                 abort_inflight: true,
                 approval_card: false,
             });
@@ -486,7 +494,7 @@ impl Phase2Runner {
             let reply = self.capture_reply(fallback).await;
             let rep = self
                 .report_context(self.last_envelope.as_ref())
-                .build_final_report(TaskStatus::TimedOut, Some(reply), Some(reason.into()));
+                .build_final_report(TaskStatus::TimedOut, Some(reply), Some(reason));
             return Some(InnerOutcome {
                 report: rep,
                 dirty_tab: !stop_clean,
@@ -567,6 +575,9 @@ impl Phase2Runner {
             self.stability.reset_idle();
         }
         let probe = obs.value;
+        if probe.web_model.is_some() {
+            self.ctx.web_meta.web_model = probe.web_model.clone();
+        }
 
         if self.approval_suspended_since.is_some()
             && !probe.approval_card_visible
@@ -601,8 +612,26 @@ impl Phase2Runner {
             env.mcp_heartbeat.in_flight_calls > 0
                 || (!self.read_only && recent_activity(&env.mcp_heartbeat, Duration::from_secs(15)))
         });
-        let has_new_reply = probe.reply_count > self.ctx.baseline_replies
-            && (self.read_only || probe.last_reply_len > 0);
+        let has_new_reply =
+            self.ctx.baseline.has_new_reply(&probe) && (self.read_only || probe.last_reply_len > 0);
+        if self.approval_suspended_since.is_none()
+            && let Some(stalled_app) = self.connecting_stall.observe(
+                &probe,
+                has_new_reply,
+                self.last_envelope.as_ref(),
+                iter_started,
+            )
+            && self.deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(8)
+        {
+            if let Some(done) = self
+                .recover_connecting_stall(iter_started, &stalled_app)
+                .await
+            {
+                return Some(done);
+            }
+            sleep_remainder(iter_started, Duration::from_millis(500)).await;
+            return None;
+        }
         if !self
             .stability
             .observe(&probe, has_new_reply, heartbeat_active)
@@ -617,6 +646,119 @@ impl Phase2Runner {
 
         self.handle_writable_idle(iter_started, &probe, fallback)
             .await
+    }
+
+    async fn recover_connecting_stall(
+        &mut self,
+        iter_started: Instant,
+        stalled_app: &str,
+    ) -> Option<InnerOutcome> {
+        self.connecting_stall.mark_recovery_attempted();
+        let live_snap = self.bus.get_task(&self.ctx.task_id).ok();
+        if let Some(snap) = &live_snap
+            && snap.task.status.is_terminal()
+        {
+            let env = TaskEnvelope {
+                task: snap.task.clone(),
+                mcp_heartbeat: snap.mcp_heartbeat.clone(),
+                seq: snap.seq,
+                delegate_report: None,
+                ledger_summary: Some(self.sup.host.ledger_summary()),
+                approval_card: None,
+                can_resume: false,
+                tab_state: self.sup.tab_leases.tab_state_for_task(&self.ctx.task_id),
+            };
+            self.ctx.last_seq = env.seq;
+            self.refresh_chat_url().await;
+            let rep = self.report_context(Some(&env)).build_final_report(
+                env.task.status,
+                self.saved_partial_reply.clone(),
+                None,
+            );
+            return Some(InnerOutcome {
+                report: rep,
+                dirty_tab: false,
+                pending_cancel_reply: None,
+            });
+        }
+
+        let live_hb = live_snap
+            .as_ref()
+            .map(|s| &s.mcp_heartbeat)
+            .or_else(|| self.last_envelope.as_ref().map(|e| &e.mcp_heartbeat));
+        let still_idle =
+            live_hb.is_none_or(|hb| hb.in_flight_calls == 0 && !hb.has_successful_business_tool);
+        if !still_idle {
+            return None;
+        }
+
+        let task_claimed = live_hb.is_some_and(|hb| hb.total_calls_for_task > 0);
+        let resume_prompt =
+            build_connecting_resume_prompt(&self.ctx.task_id, self.read_only, task_claimed);
+        tracing::warn!(
+            task_id = %self.ctx.task_id,
+            app = stalled_app,
+            task_claimed,
+            "Gemini Web stalled on connecting status with idle MCP heartbeat; stopping wedged turn and resuming in place"
+        );
+
+        let stop_timeout =
+            Duration::from_secs(6).min(self.deadline.saturating_duration_since(Instant::now()));
+        let recovery_res = match Box::pin(self.ctx.selectors.stop_and_wait_idle(
+            &self.ctx.cdp,
+            &self.ctx.current_url,
+            stop_timeout,
+        ))
+        .await
+        {
+            Ok(stopped_probe) => Box::pin(
+                self.ctx
+                    .selectors
+                    .send_follow_up(&self.ctx.cdp, &resume_prompt),
+            )
+            .await
+            .map(|()| stopped_probe),
+            Err(err) => Err(err),
+        };
+
+        match recovery_res {
+            Ok(stopped_probe) => {
+                self.ctx.baseline = ReplyBaseline::from_probe(&stopped_probe);
+                self.stability.reset_idle();
+                None
+            }
+            Err(DomError::ApprovalRequired {
+                url,
+                last_reply_preview,
+            }) => {
+                self.observe_chat_url(&url);
+                if self.ctx.approval_policy == ApprovalPolicy::Suspend {
+                    self.suspend_for_approval(None);
+                    sleep_remainder(iter_started, Duration::from_millis(400)).await;
+                    return None;
+                }
+                let fb = available_reply(&last_reply_preview, self.saved_partial_reply.as_deref())
+                    .to_owned();
+                let reply = self.capture_reply(fb).await;
+                let rep =
+                    self.finish_human(self.last_envelope.as_ref(), HumanBlock::ApprovalCard, reply);
+                Some(InnerOutcome {
+                    report: rep,
+                    dirty_tab: false,
+                    pending_cancel_reply: None,
+                })
+            }
+            Err(err) => {
+                tracing::warn!(
+                    task_id = %self.ctx.task_id,
+                    app = stalled_app,
+                    error = %err,
+                    "failed to recover stalled connecting turn; continuing watchdog"
+                );
+                self.stability.reset_idle();
+                None
+            }
+        }
     }
 
     async fn handle_approval_probe(
@@ -756,7 +898,7 @@ impl Phase2Runner {
                     );
                     let _ = self.bus.resume_task(&self.ctx.task_id);
                     self.stability.reset_idle();
-                    self.ctx.baseline_replies = probe.reply_count;
+                    self.ctx.baseline = ReplyBaseline::from_probe(probe);
                     self.nudge_tracker.clear_wait();
                     sleep_remainder(iter_started, Duration::from_millis(500)).await;
                     return None;
@@ -922,11 +1064,10 @@ impl Phase2Runner {
                 .last_envelope
                 .as_ref()
                 .is_some_and(|e| e.mcp_heartbeat.in_flight_calls > 0);
-        if !self.stability.observe(
-            &latest,
-            latest.reply_count > self.ctx.baseline_replies,
-            tool_busy,
-        ) {
+        if !self
+            .stability
+            .observe(&latest, self.ctx.baseline.has_new_reply(&latest), tool_busy)
+        {
             sleep_remainder(iter_started, Duration::from_millis(500)).await;
             return None;
         }
@@ -1008,7 +1149,7 @@ impl Phase2Runner {
         match Box::pin(self.ctx.selectors.send_follow_up(&self.ctx.cdp, &nudge)).await {
             Ok(()) => {
                 self.saved_partial_reply = Some(reply);
-                self.ctx.baseline_replies = latest.reply_count;
+                self.ctx.baseline = ReplyBaseline::from_probe(&latest);
                 self.stability.reset_idle();
                 None
             }
@@ -1074,7 +1215,7 @@ impl Phase2Runner {
                                 e.task.acceptance_attempts,
                             )
                         });
-                    self.ctx.baseline_replies = probe.reply_count;
+                    self.ctx.baseline = ReplyBaseline::from_probe(probe);
                     self.stability.reset_idle();
                     self.nudge_tracker.record_sent(
                         Instant::now(),

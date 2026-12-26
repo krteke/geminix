@@ -50,6 +50,200 @@ pub struct ToolOptions {
     pub allow_read_image: bool,
 }
 
+const MAX_SCHEMA_DEPTH: usize = 16;
+
+/// Normalize `schemars` Draft 2020-12 output into a flat, single-type JSON Schema
+/// compatible with Gemini Web Connected Apps `FunctionDeclaration` compilation:
+/// - strips root `$schema` and schema-level `title` metadata,
+/// - inlines `$defs` / `$ref` (preserving field-level `description` / `default`),
+/// - collapses optional nullable unions (`type: ["T", "null"]` and `anyOf`/`oneOf: [X, {type: "null"}]`),
+/// - removes Rust-specific integer `format` annotations (`uint*`, `int8`, `int16`, `int`).
+pub(crate) fn normalize_mcp_input_schema(schema: &mut serde_json::Value) {
+    let defs = schema
+        .as_object_mut()
+        .and_then(|root| {
+            root.remove("$schema");
+            root.remove("title");
+            let legacy = root.remove("definitions");
+            let modern = root.remove("$defs");
+            match (legacy, modern) {
+                (
+                    Some(serde_json::Value::Object(mut base)),
+                    Some(serde_json::Value::Object(ext)),
+                ) => {
+                    base.extend(ext);
+                    Some(base)
+                }
+                (_, Some(serde_json::Value::Object(map)))
+                | (Some(serde_json::Value::Object(map)), _) => Some(map),
+                _ => None,
+            }
+        })
+        .unwrap_or_default();
+    normalize_schema_node(schema, &defs, false, 0);
+}
+
+fn is_null_branch(node: &serde_json::Value) -> bool {
+    node.as_object().is_some_and(|obj| {
+        obj.get("type").and_then(serde_json::Value::as_str) == Some("null")
+            && obj.keys().all(|k| k == "type")
+    })
+}
+
+fn replace_preserving_metadata(node: &mut serde_json::Value, mut replacement: serde_json::Value) {
+    if let (Some(prev), Some(next)) = (node.as_object(), replacement.as_object_mut()) {
+        for key in ["description", "default"] {
+            if let Some(val) = prev.get(key) {
+                next.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    *node = replacement;
+}
+
+fn normalize_schema_node(
+    node: &mut serde_json::Value,
+    defs: &serde_json::Map<String, serde_json::Value>,
+    is_required: bool,
+    depth: usize,
+) {
+    if depth > MAX_SCHEMA_DEPTH {
+        return;
+    }
+    if matches!(node, serde_json::Value::Bool(true)) {
+        *node = serde_json::json!({ "type": "object" });
+        return;
+    }
+
+    if let Some(ref_target) = node
+        .as_object()
+        .and_then(|obj| obj.get("$ref"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| {
+            s.strip_prefix("#/$defs/")
+                .or_else(|| s.strip_prefix("#/definitions/"))
+        })
+        .map(str::to_owned)
+        && let Some(resolved) = defs.get(&ref_target).cloned()
+    {
+        replace_preserving_metadata(node, resolved);
+        normalize_schema_node(node, defs, is_required, depth + 1);
+        return;
+    }
+
+    if !is_required {
+        for union_key in ["anyOf", "oneOf"] {
+            let collapsed = node
+                .as_object()
+                .and_then(|obj| obj.get(union_key))
+                .and_then(serde_json::Value::as_array)
+                .and_then(|branches| {
+                    let non_null: Vec<&serde_json::Value> = branches
+                        .iter()
+                        .filter(|branch| !is_null_branch(branch))
+                        .collect();
+                    (non_null.len() < branches.len() && non_null.len() == 1)
+                        .then(|| non_null[0].clone())
+                });
+            if let Some(single) = collapsed {
+                replace_preserving_metadata(node, single);
+                normalize_schema_node(node, defs, is_required, depth + 1);
+                return;
+            }
+        }
+    }
+
+    let Some(obj) = node.as_object_mut() else {
+        return;
+    };
+    obj.remove("title");
+
+    if !is_required && let Some(types) = obj.get("type").and_then(serde_json::Value::as_array) {
+        let non_null: Vec<&str> = types
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .filter(|t| *t != "null")
+            .collect();
+        if non_null.len() == 1 && non_null.len() < types.len() {
+            obj.insert(
+                "type".into(),
+                serde_json::Value::String(non_null[0].to_owned()),
+            );
+        }
+    }
+
+    if let Some(fmt) = obj.get("format").and_then(serde_json::Value::as_str)
+        && (fmt.starts_with("uint") || matches!(fmt, "int" | "int8" | "int16"))
+    {
+        obj.remove("format");
+    }
+
+    let required_fields: Vec<String> = obj
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(props) = obj
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        for (prop_name, prop_schema) in props.iter_mut() {
+            let prop_required = required_fields.iter().any(|r| r == prop_name);
+            normalize_schema_node(prop_schema, defs, prop_required, depth + 1);
+        }
+    }
+    if let Some(items) = obj.get_mut("items") {
+        match items {
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    normalize_schema_node(item, defs, true, depth + 1);
+                }
+            }
+            other => normalize_schema_node(other, defs, true, depth + 1),
+        }
+    }
+    if let Some(add_props) = obj.get_mut("additionalProperties")
+        && add_props.is_object()
+    {
+        normalize_schema_node(add_props, defs, false, depth + 1);
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(arr) = obj.get_mut(key).and_then(serde_json::Value::as_array_mut) {
+            for branch in arr {
+                normalize_schema_node(branch, defs, is_required, depth + 1);
+            }
+        }
+    }
+}
+
+fn build_input_schema<A: JsonSchema>(with_workspace: bool) -> JsonObject {
+    let mut schema = schemars::schema_for!(A).to_value();
+    if with_workspace
+        && let Some(props) = schema
+            .get_mut("properties")
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        props.insert(
+            "workspace".to_owned(),
+            serde_json::json!({
+                "description": "Optional registered workspace alias to target (defaults to the primary workspace).",
+                "type": "string"
+            }),
+        );
+    }
+    normalize_mcp_input_schema(&mut schema);
+    schema
+        .as_object()
+        .expect("argument schema is an object")
+        .clone()
+}
+
 impl ToolOptions {
     pub fn with_shell_exec(allow_shell_exec: bool) -> Self {
         Self {
@@ -65,24 +259,7 @@ impl ToolOptions {
             description: &'static str,
             read_only: bool,
         ) -> Tool {
-            let mut schema = schemars::schema_for!(A)
-                .to_value()
-                .as_object()
-                .expect("argument schema is an object")
-                .clone();
-            if let Some(props) = schema
-                .get_mut("properties")
-                .and_then(serde_json::Value::as_object_mut)
-            {
-                props.insert(
-                "workspace".to_owned(),
-                serde_json::json!({
-                    "description": "Optional registered workspace alias to target (defaults to the primary workspace).",
-                    "type": ["string", "null"]
-                }),
-            );
-            }
-            Tool::new(name, description, schema).with_annotations(
+            Tool::new(name, description, build_input_schema::<A>(true)).with_annotations(
                 ToolAnnotations::new()
                     .read_only(read_only)
                     .destructive(!read_only),
@@ -144,56 +321,47 @@ impl ToolOptions {
         }
         if self.enable_delegate {
             static DELEGATE_DEFINITIONS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
-                let get_schema = schemars::schema_for!(GetPendingTaskArgs).to_value();
                 let get_tool = Tool::new(
-                "get_pending_task",
-                "Read the currently pending delegated task specification, constraints, acceptance criteria and context files. Pure read-only.",
-                get_schema.as_object().expect("argument schema is an object").clone(),
-            )
-            .with_annotations(ToolAnnotations::new().read_only(true).destructive(false));
+                    "get_pending_task",
+                    "Read the currently pending delegated task specification, constraints, acceptance criteria and context files. Pure read-only.",
+                    build_input_schema::<GetPendingTaskArgs>(false),
+                )
+                .with_annotations(
+                    ToolAnnotations::new()
+                        .read_only(true)
+                        .destructive(false)
+                        .idempotent(true),
+                );
 
-                let report_schema = schemars::schema_for!(ReportTaskDoneArgs).to_value();
                 let report_tool = Tool::new(
-                "report_task_done",
-                "Report completion, failure, or clarifying questions for build, test, or untemplated delegated tasks.",
-                report_schema.as_object().expect("argument schema is an object").clone(),
-            )
-            .with_annotations(ToolAnnotations::new().read_only(false).destructive(false).idempotent(true));
+                    "report_task_done",
+                    "Report completion, failure, or clarifying questions for build, test, or untemplated delegated tasks.",
+                    build_input_schema::<ReportTaskDoneArgs>(false),
+                )
+                .with_annotations(
+                    ToolAnnotations::new()
+                        .read_only(false)
+                        .destructive(false)
+                        .idempotent(true),
+                );
                 vec![get_tool, report_tool]
             });
             tools.extend(DELEGATE_DEFINITIONS.iter().cloned());
         }
         if self.allow_read_image {
             static READ_IMAGE_DEFINITION: LazyLock<Tool> = LazyLock::new(|| {
-                let mut schema = schemars::schema_for!(ReadImageArgs)
-                    .to_value()
-                    .as_object()
-                    .expect("argument schema is an object")
-                    .clone();
-                if let Some(props) = schema
-                    .get_mut("properties")
-                    .and_then(serde_json::Value::as_object_mut)
-                {
-                    props.insert(
-                    "workspace".to_owned(),
-                    serde_json::json!({
-                        "description": "Optional registered workspace alias to target (defaults to the primary workspace).",
-                        "type": ["string", "null"]
-                    }),
-                );
-                }
                 Tool::new(
-                "read_image",
-                "Read a local PNG, JPEG, WebP, or GIF image file (inside workspace root or configured @alias extra_read_roots) and return metadata plus image content. Bypasses max_response_bytes; capped by max_bytes (default 2 MiB, max 8 MiB).",
-                schema,
-            )
-            .with_annotations(
-                ToolAnnotations::new()
-                    .read_only(true)
-                    .destructive(false)
-                    .idempotent(true)
-                    .open_world(false),
-            )
+                    "read_image",
+                    "Read a local PNG, JPEG, WebP, or GIF image file (inside workspace root or configured @alias extra_read_roots) and return metadata plus image content. Bypasses max_response_bytes; capped by max_bytes (default 2 MiB, max 8 MiB).",
+                    build_input_schema::<ReadImageArgs>(true),
+                )
+                .with_annotations(
+                    ToolAnnotations::new()
+                        .read_only(true)
+                        .destructive(false)
+                        .idempotent(true)
+                        .open_world(false),
+                )
             });
             tools.push(READ_IMAGE_DEFINITION.clone());
         }

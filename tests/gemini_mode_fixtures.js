@@ -91,4 +91,38 @@ const ariaTask = new Element('button', { 'aria-label': 'Switch to Task mode', 'a
 controlGroup.children.push(ariaTask);
 ariaTask.parentElement = controlGroup;
 assert.equal(helpers.findModeControls([], input).some(item => item.mode === 'task' && item.active), true);
-console.log('Gemini mode discovery fixtures passed');
+
+assert.equal(helpers.modeControlLabel(new Element('button', {}, 'spark\nTask\nBeta')), 'task');
+assert.equal(helpers.modeControlLabel(new Element('button', {}, 'New chat')), null);
+
+const { currentWebModel, modelControlText } = vm.runInNewContext(source + '\n({ currentWebModel, modelControlText })');
+const modelPicker = new Element('button', { 'aria-label': 'Open mode picker, currently Neon High' }, 'NeonHigh', [
+    new Element('span', {}, 'Neon'),
+    new Element('span', {}, 'High'),
+]);
+const selectedModel = new Element('div', { 'aria-checked': 'true' }, 'Deeper analysis 4 Neon');
+const modelDocument = { querySelectorAll: selector => (selector === 'picker' ? [modelPicker] : [selectedModel]) };
+assert.equal(currentWebModel(modelDocument, ['picker'], ['option'], () => true), 'Neon High');
+delete modelPicker.attrs['aria-label'];
+assert.equal(currentWebModel(modelDocument, ['picker'], ['option'], () => true), 'Deeper analysis 4 Neon');
+selectedModel.attrs['aria-checked'] = 'false';
+assert.equal(currentWebModel(modelDocument, ['picker'], ['option'], () => true), 'Neon High');
+assert.equal(currentWebModel({ querySelectorAll: () => [] }, ['picker'], ['option'], () => true), null);
+assert.equal(currentWebModel(modelDocument, ['picker'], ['option'], () => false), null);
+
+// Angular comment nodes inside childNodes must NOT pollute modelControlText.
+const angularPicker = {
+    tagName: 'BUTTON',
+    getAttribute: () => null,
+    hasAttribute: () => false,
+    childNodes: [
+        { nodeType: 8, textContent: 'bindings={"ng-reflect-ng-if":"true"}' },
+        { nodeType: 1, tagName: 'SPAN', getAttribute: () => null, hasAttribute: () => false, childNodes: [{ nodeType: 3, textContent: 'Helium' }] },
+        { nodeType: 8, textContent: 'container' },
+        { nodeType: 1, tagName: 'SPAN', getAttribute: () => null, hasAttribute: () => false, childNodes: [{ nodeType: 3, textContent: 'Fast' }] },
+        { nodeType: 1, tagName: 'SPAN', getAttribute: k => (k === 'aria-hidden' ? 'true' : null), hasAttribute: () => false, innerText: 'keyboard_arrow_down' },
+    ],
+};
+assert.equal(modelControlText(angularPicker), 'Helium Fast');
+
+console.log('Gemini mode discovery, model label, and Angular comment-node fixtures passed');

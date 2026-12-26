@@ -12,7 +12,7 @@ use crate::redact::{Redactor, TextKind};
 use crate::task_bus::{McpHeartbeat, TaskStatus, TaskTemplate};
 
 use super::report::{ReportAssemblyInput, ReportContext, ReportPersistence, compute_git_diff_stat};
-use super::session::{DelegateSession, WebSessionMeta, classify_dom_error};
+use super::session::{DelegateSession, TaskEnvelope, WebSessionMeta, classify_dom_error};
 use super::{DelegateError, DelegateErrorKind, DelegateOptions};
 
 const DEFAULT_READY_TIMEOUT_SEC: u64 = 60;
@@ -22,6 +22,151 @@ pub(super) const MIN_CONTINUE_REMAINING: Duration = Duration::from_secs(5);
 pub(super) const MIN_NUDGE_REMAINING: Duration = Duration::from_secs(6);
 pub(super) const NUDGE_QUIET_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_TOTAL_NUDGES: u8 = 3;
+const DEFAULT_CONNECTING_STALL_SEC: u64 = 45;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ReplyBaseline {
+    pub(super) replies: usize,
+    pub(super) fingerprint: u32,
+    pub(super) last_len: usize,
+}
+
+impl ReplyBaseline {
+    pub(super) fn from_probe(probe: &PageProbe) -> Self {
+        Self {
+            replies: probe.reply_count,
+            fingerprint: probe.last_reply_fingerprint,
+            last_len: probe.last_reply_len,
+        }
+    }
+
+    pub(super) fn has_new_reply(self, probe: &PageProbe) -> bool {
+        // Gemini Web virtualizes long conversations and can keep `reply_count`
+        // flat (e.g. 10) after a new turn evicts the oldest rendered turn.
+        probe.reply_count > self.replies
+            || (probe.reply_count > 0
+                && (probe.last_reply_fingerprint != self.fingerprint
+                    || probe.last_reply_len != self.last_len))
+    }
+}
+
+pub(super) struct ConnectingStallTracker {
+    threshold: Option<Duration>,
+    since: Option<Instant>,
+    last_app: Option<String>,
+    last_calls: u64,
+    recoveries: u8,
+}
+
+impl ConnectingStallTracker {
+    pub(super) fn from_env() -> Self {
+        let threshold = match std::env::var("GEMINIX_CONNECTING_STALL_SEC") {
+            Ok(raw) => match raw.trim().parse::<u64>() {
+                Ok(0) => None,
+                Ok(secs) => Some(Duration::from_secs(secs.clamp(2, 300))),
+                Err(_) => Some(Duration::from_secs(DEFAULT_CONNECTING_STALL_SEC)),
+            },
+            Err(_) => Some(Duration::from_secs(DEFAULT_CONNECTING_STALL_SEC)),
+        };
+        Self::with_threshold(threshold)
+    }
+
+    pub(super) fn with_threshold(threshold: Option<Duration>) -> Self {
+        Self {
+            threshold,
+            since: None,
+            last_app: None,
+            last_calls: 0,
+            recoveries: 0,
+        }
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        probe: &PageProbe,
+        has_new_reply: bool,
+        envelope: Option<&TaskEnvelope>,
+        now: Instant,
+    ) -> Option<String> {
+        let has_business_tool =
+            envelope.is_some_and(|env| env.mcp_heartbeat.has_successful_business_tool);
+        if has_new_reply || has_business_tool {
+            self.since = None;
+            self.last_app = None;
+            if let Some(env) = envelope {
+                self.last_calls = env.mcp_heartbeat.total_calls_for_task;
+            }
+            return None;
+        }
+
+        let Some(app) = probe.connecting_to_app.as_deref().filter(|_| {
+            probe.generating && !probe.approval_card_visible && probe.approval_card.is_none()
+        }) else {
+            self.since = None;
+            if let Some(env) = envelope {
+                self.last_calls = env.mcp_heartbeat.total_calls_for_task;
+            }
+            return None;
+        };
+
+        let gateway_idle = envelope.is_none_or(|env| env.mcp_heartbeat.in_flight_calls == 0);
+        if !gateway_idle {
+            self.since = None;
+            if let Some(env) = envelope {
+                self.last_calls = env.mcp_heartbeat.total_calls_for_task;
+            }
+            return None;
+        }
+
+        self.last_app = Some(app.to_owned());
+        let observed_calls = envelope.map_or(0, |env| env.mcp_heartbeat.total_calls_for_task);
+        if observed_calls != self.last_calls {
+            self.last_calls = observed_calls;
+            self.since = Some(now);
+            return None;
+        }
+
+        let started = *self.since.get_or_insert(now);
+        let limit = self.threshold?;
+        if self.recoveries == 0
+            && now.saturating_duration_since(started) >= limit
+            && envelope.is_none_or(|env| !recent_activity(&env.mcp_heartbeat, limit))
+        {
+            return Some(app.to_owned());
+        }
+        None
+    }
+
+    pub(super) fn mark_recovery_attempted(&mut self) {
+        self.recoveries = self.recoveries.saturating_add(1);
+        self.since = None;
+    }
+
+    pub(super) fn stalled_app(&self) -> Option<&str> {
+        self.last_app.as_deref()
+    }
+}
+
+pub(super) fn build_connecting_resume_prompt(
+    task_id: &str,
+    read_only: bool,
+    task_claimed: bool,
+) -> String {
+    match (read_only, task_claimed) {
+        (true, true) => format!(
+            "Resume task_id=\"{task_id}\" now: continue using read-only geminix tools (re-call `get_pending_task` with task_id=\"{task_id}\" only if needed) and wrap the result in your final message with the nonce delimiters."
+        ),
+        (true, false) => format!(
+            "Resume task_id=\"{task_id}\" now: call `get_pending_task` with task_id=\"{task_id}\", use only read-only tools, and wrap the result in your final message with the nonce delimiters."
+        ),
+        (false, true) => format!(
+            "Resume task_id=\"{task_id}\" now: continue executing the task with geminix tools (re-call `get_pending_task` with task_id=\"{task_id}\" only if needed) and call `report_task_done` with task_id=\"{task_id}\" when finished."
+        ),
+        (false, false) => format!(
+            "Resume task_id=\"{task_id}\" now: call `get_pending_task` with task_id=\"{task_id}\", complete the task with geminix tools, and call `report_task_done` with task_id=\"{task_id}\" when finished."
+        ),
+    }
+}
 
 pub(super) fn parse_ready_timeout_secs(raw: Option<&str>) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
@@ -105,14 +250,14 @@ pub(super) async fn wait_ready_and_apply_gates(
     session: Option<DelegateSession>,
     mut current_url: String,
     mut web_meta: WebSessionMeta,
-) -> Result<(usize, String, WebSessionMeta), StartError> {
+) -> Result<(ReplyBaseline, String, WebSessionMeta), StartError> {
     let ready_deadline = Instant::now() + cfg.ready_timeout;
     let has_gates = cfg.ui_mode.is_some() || !cfg.web_model_candidates.is_empty();
     let mut interactive_ready_streak: u8 = 0;
     let mut complete_without_gates_since: Option<Instant> = None;
     let mut last_ready_snapshot: Option<(String, Option<usize>, Option<usize>)> = None;
     let mut stable_ready_streak: u8 = 0;
-    let mut baseline_replies = loop {
+    let mut baseline = loop {
         let probe = selectors
             .probe_page(cdp)
             .await
@@ -158,14 +303,16 @@ pub(super) async fn wait_ready_and_apply_gates(
                             stable_ready_streak = 1;
                         }
                         if stable_ready_streak >= 2 {
+                            let baseline = ReplyBaseline::from_probe(&probe);
                             web_meta.ui_mode = probe.ui_mode;
                             web_meta.web_model = probe.web_model;
-                            break probe.reply_count;
+                            break baseline;
                         }
                     } else {
+                        let baseline = ReplyBaseline::from_probe(&probe);
                         web_meta.ui_mode = probe.ui_mode;
                         web_meta.web_model = probe.web_model;
-                        break probe.reply_count;
+                        break baseline;
                     }
                 } else {
                     last_ready_snapshot = None;
@@ -189,9 +336,10 @@ pub(super) async fn wait_ready_and_apply_gates(
                 let interactive_ok =
                     interactive_ready_streak >= 2 && stability_ok && (!has_gates || gates_mounted);
                 if interactive_ok {
+                    let baseline = ReplyBaseline::from_probe(&probe);
                     web_meta.ui_mode = probe.ui_mode;
                     web_meta.web_model = probe.web_model;
-                    break probe.reply_count;
+                    break baseline;
                 }
             } else {
                 interactive_ready_streak = 0;
@@ -291,16 +439,16 @@ pub(super) async fn wait_ready_and_apply_gates(
                 ),
             )));
         }
+        baseline = ReplyBaseline::from_probe(&verify);
         if verify.ui_mode.is_some() {
             web_meta.ui_mode = verify.ui_mode;
         }
         if verify.web_model.is_some() {
             web_meta.web_model = verify.web_model;
         }
-        baseline_replies = verify.reply_count;
     }
 
-    Ok((baseline_replies, current_url, web_meta))
+    Ok((baseline, current_url, web_meta))
 }
 
 #[allow(clippy::too_many_arguments)]

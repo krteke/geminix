@@ -165,6 +165,107 @@ pub enum OutputFormat {
     Markdown,
 }
 
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum TaskReasoning {
+    Auto,
+    Everyday,
+    Deep,
+}
+
+impl TaskReasoning {
+    pub fn web_model(self) -> &'static str {
+        match self {
+            Self::Auto | Self::Everyday => "Helium",
+            Self::Deep => "Neon",
+        }
+    }
+
+    pub fn web_model_candidates(self) -> &'static [&'static str] {
+        match self {
+            Self::Auto | Self::Everyday => &["Helium", "Hydrogen"],
+            Self::Deep => &["Neon"],
+        }
+    }
+
+    pub fn resolve(self, prompt: &str) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+
+        let prompt_lower = prompt.to_lowercase();
+        let strong_signals = [
+            "系统设计",
+            "架构",
+            "重构",
+            "性能优化",
+            "安全审计",
+            "漏洞",
+            "并发",
+            "竞态",
+            "根因",
+            "深度审阅",
+            "全面审查",
+            "多模块",
+            "分布式",
+            "system design",
+            "architecture",
+            "refactor",
+            "performance optimization",
+            "security audit",
+            "vulnerability",
+            "concurrency",
+            "race condition",
+            "root cause",
+            "deep review",
+            "comprehensive review",
+            "distributed",
+        ];
+        let work_signals = [
+            "实现",
+            "新增",
+            "修复",
+            "迁移",
+            "implement",
+            "feature",
+            "fix",
+            "migration",
+            "integrate",
+        ];
+        let strong_score = strong_signals
+            .iter()
+            .filter(|signal| prompt_lower.contains(**signal))
+            .count();
+        let work_score = work_signals
+            .iter()
+            .filter(|signal| prompt_lower.contains(**signal))
+            .count();
+        let structured_steps = prompt_lower
+            .lines()
+            .filter(|line| {
+                let line = line.trim_start();
+                line.starts_with("- ")
+                    || line.starts_with("* ")
+                    || line.starts_with("1. ")
+                    || line.starts_with("2. ")
+                    || line.starts_with("3. ")
+            })
+            .count();
+        let score = strong_score * 2
+            + usize::from(prompt_lower.chars().count() > 1_200)
+            + usize::from(structured_steps >= 3)
+            + usize::from(work_score >= 2);
+
+        if score >= 2 {
+            Self::Deep
+        } else {
+            Self::Everyday
+        }
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DelegateOptions {
     pub prompt: String,
@@ -183,6 +284,8 @@ pub struct DelegateOptions {
     pub cdp_port: u16,
     pub mention: Option<String>,
     pub ui_mode: Option<String>,
+    #[serde(default)]
+    pub task_reasoning: Option<TaskReasoning>,
     pub web_model_candidates: Vec<String>,
     pub continue_chat: bool,
     pub force: bool,

@@ -1196,4 +1196,207 @@ mod watchdog_tests {
             "Please call report_task_done for task_id=\"task_1\" now."
         );
     }
+
+    #[test]
+    fn reply_baseline_detects_new_reply_when_virtual_scroller_keeps_count_flat() {
+        let initial = PageProbe {
+            reply_count: 10,
+            last_reply_len: 120,
+            last_reply_fingerprint: 0x1111,
+            ..Default::default()
+        };
+        let baseline = super::super::watchdog::ReplyBaseline::from_probe(&initial);
+        assert!(!baseline.has_new_reply(&initial));
+
+        let same_count_new_fingerprint = PageProbe {
+            reply_count: 10,
+            last_reply_len: 120,
+            last_reply_fingerprint: 0x2222,
+            ..Default::default()
+        };
+        assert!(baseline.has_new_reply(&same_count_new_fingerprint));
+
+        let same_count_new_len = PageProbe {
+            reply_count: 10,
+            last_reply_len: 121,
+            last_reply_fingerprint: 0x1111,
+            ..Default::default()
+        };
+        assert!(baseline.has_new_reply(&same_count_new_len));
+
+        let empty_chat = PageProbe::default();
+        assert!(
+            !super::super::watchdog::ReplyBaseline::from_probe(&empty_chat)
+                .has_new_reply(&empty_chat)
+        );
+    }
+
+    #[test]
+    fn connecting_stall_tracker_triggers_once_after_threshold_when_idle() {
+        let t0 = Instant::now();
+        let mut tracker = super::super::watchdog::ConnectingStallTracker::with_threshold(Some(
+            Duration::from_secs(10),
+        ));
+        let connecting_probe = PageProbe {
+            generating: true,
+            connecting_to_app: Some("Geminix".into()),
+            ..Default::default()
+        };
+
+        assert_eq!(tracker.observe(&connecting_probe, false, None, t0), None);
+        assert_eq!(
+            tracker.observe(&connecting_probe, false, None, t0 + Duration::from_secs(9)),
+            None
+        );
+        assert_eq!(
+            tracker.observe(&connecting_probe, false, None, t0 + Duration::from_secs(10)),
+            Some("Geminix".into())
+        );
+        assert_eq!(tracker.stalled_app(), Some("Geminix"));
+
+        tracker.mark_recovery_attempted();
+        assert_eq!(
+            tracker.observe(&connecting_probe, false, None, t0 + Duration::from_secs(60)),
+            None
+        );
+    }
+
+    #[test]
+    fn connecting_stall_tracker_ignores_approval_card_and_business_tool_progress() {
+        let t0 = Instant::now();
+        let mut tracker = super::super::watchdog::ConnectingStallTracker::with_threshold(Some(
+            Duration::from_secs(5),
+        ));
+        let with_approval = PageProbe {
+            generating: true,
+            approval_card_visible: true,
+            connecting_to_app: Some("Geminix".into()),
+            ..Default::default()
+        };
+        assert_eq!(tracker.observe(&with_approval, false, None, t0), None);
+        assert_eq!(
+            tracker.observe(&with_approval, false, None, t0 + Duration::from_secs(20)),
+            None
+        );
+
+        let connecting_probe = PageProbe {
+            generating: true,
+            connecting_to_app: Some("Geminix".into()),
+            ..Default::default()
+        };
+        let mut env = super::super::session::TaskEnvelope {
+            task: crate::task_bus::TaskRecord {
+                task_id: "task_1".into(),
+                mode: "new".into(),
+                status: crate::task_bus::TaskStatus::Running,
+                prompt: "test".into(),
+                prompt_redactions: 0,
+                constraints: vec![],
+                acceptance_criteria: vec![],
+                acceptance_commands: vec![],
+                acceptance_cwd: None,
+                acceptance_timeout_sec: 180,
+                max_acceptance_retries: 3,
+                acceptance_attempts: 0,
+                acceptance_history: vec![],
+                template: None,
+                nonce: None,
+                exec_token: None,
+                pause_reason: None,
+                paused_at: None,
+                revoked_at: None,
+                revocation_reason: None,
+                context_files: vec![],
+                allowed_write_globs: vec![],
+                forbidden_paths: vec![],
+                isolation_branch: None,
+                managed: false,
+                review_feedback: None,
+                base_head: None,
+                batch_id: None,
+                batch_index: None,
+                created_at: String::new(),
+                claimed_at: None,
+                updated_at: String::new(),
+                completed_at: None,
+                report: None,
+                seq: 1,
+            },
+            mcp_heartbeat: crate::task_bus::McpHeartbeat {
+                in_flight_calls: 0,
+                total_calls_for_task: 2,
+                has_successful_business_tool: true,
+                last_tool_name: Some("code_search".into()),
+                last_activity_at: None,
+                recent_tools: vec![],
+            },
+            seq: 1,
+            delegate_report: None,
+            ledger_summary: None,
+            approval_card: None,
+            can_resume: true,
+            tab_state: None,
+        };
+        assert_eq!(
+            tracker.observe(&connecting_probe, false, Some(&env), t0),
+            None
+        );
+        assert_eq!(
+            tracker.observe(
+                &connecting_probe,
+                false,
+                Some(&env),
+                t0 + Duration::from_secs(20)
+            ),
+            None
+        );
+
+        env.mcp_heartbeat.has_successful_business_tool = false;
+        env.mcp_heartbeat.in_flight_calls = 1;
+        assert_eq!(
+            tracker.observe(
+                &connecting_probe,
+                false,
+                Some(&env),
+                t0 + Duration::from_secs(40)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn connecting_resume_prompt_references_geminix_tools() {
+        let prompt =
+            super::super::watchdog::build_connecting_resume_prompt("task_42", false, false);
+        assert!(prompt.contains("task_id=\"task_42\""));
+        assert!(prompt.contains("geminix tools"));
+        assert!(!prompt.contains("gemlatch"));
+        assert!(prompt.contains("report_task_done"));
+
+        let ro_prompt =
+            super::super::watchdog::build_connecting_resume_prompt("task_42", true, true);
+        assert!(ro_prompt.contains("read-only geminix tools"));
+        assert!(ro_prompt.contains("nonce delimiters"));
+    }
+
+    #[test]
+    fn task_reasoning_prefers_helium_with_hydrogen_fallback_and_resolves_complexity() {
+        use super::super::TaskReasoning;
+
+        assert_eq!(TaskReasoning::Everyday.web_model(), "Helium");
+        assert_eq!(
+            TaskReasoning::Everyday.web_model_candidates(),
+            &["Helium", "Hydrogen"]
+        );
+        assert_eq!(TaskReasoning::Deep.web_model(), "Neon");
+        assert_eq!(TaskReasoning::Deep.web_model_candidates(), &["Neon"]);
+        assert_eq!(
+            TaskReasoning::Auto.resolve("Fix a typo in README.md"),
+            TaskReasoning::Everyday
+        );
+        assert_eq!(
+            TaskReasoning::Auto.resolve("Perform a full concurrency race condition audit"),
+            TaskReasoning::Deep
+        );
+    }
 }

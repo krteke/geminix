@@ -391,11 +391,162 @@ function replyFingerprint(text) {
     return hash >>> 0;
 }
 
+function detectConnectingApp(document, isVisible) {
+    const turns = 'model-response,[data-test-id*="model-response"]';
+    const excluded = 'user-query,[data-test-id="user-query"],input-area-v2,.input-area-container,[contenteditable="true"],code,pre,textarea,[hidden],[aria-hidden="true"],[inert],bard-sidenav,side-navigation-content,nav,[role="navigation"]';
+    const prose = 'message-content,.model-response-text,[data-test-id="message-content"]';
+    const statusContainers = 'tool-use,extension-processing,model-thoughts,thinking-process,[role="status"],[data-test-id*="tool"],[data-test-id*="status"],[data-test-id*="connect"],.tool-call,.processing-state,.status-text';
+    const connectRe = /^(?:[a-z][a-z0-9_]*\s+)?(?:connecting to|(?:正在)?(?:连接|連線)(?:到|至)?)\s+@?([a-z0-9\p{Script=Han}][\w .+-]{0,62}?)(?:\s*(?:\.{1,3}|…))?$/iu;
+
+    const allTurns = safeQueryAll(document, turns)
+        .filter(el => el && !el.closest?.(excluded));
+    const scope = allTurns.length > 0 ? allTurns[allTurns.length - 1] : document;
+
+    let matchedApp = null;
+    const visit = (el, isRoot) => {
+        if (!el || typeof el !== 'object') return;
+        if (!isRoot) {
+            if (el.closest?.(excluded)) return;
+            const inProse = !!el.closest?.(prose);
+            const inStatus = !!el.closest?.(statusContainers);
+            if ((!inProse || inStatus) && isVisible(el)) {
+                const rawValues = [
+                    el.innerText,
+                    el.getAttribute?.('aria-label') ?? null,
+                ];
+                for (const raw of rawValues) {
+                    if (!raw) continue;
+                    const cleaned = String(raw)
+                        .normalize('NFKC')
+                        .replace(/\p{Cf}/gu, '')
+                        .replace(/\s+/g, ' ')
+                        .trim();
+                    if (!cleaned || cleaned.length > 96) continue;
+                    const m = connectRe.exec(cleaned);
+                    if (m && m[1]) {
+                        matchedApp = m[1].trim();
+                    }
+                }
+            }
+        }
+        for (const child of Array.from(el.children || [])) {
+            visit(child, false);
+        }
+    };
+    visit(scope, scope === document);
+    return matchedApp;
+}
+
+function readReplyText(node) {
+    const rendered = String(node?.innerText || '');
+    const content = String(node?.textContent || '');
+    if (!rendered.trim()) return content;
+    for (const match of content.matchAll(/\[\[\[GL_RESULT_([a-zA-Z0-9_-]+)\]\]\]/g)) {
+        const close = '[[[END_GL_RESULT_' + match[1] + ']]]';
+        if (content.indexOf(close, match.index + match[0].length) >= 0 && !rendered.includes(close)) {
+            return content;
+        }
+    }
+    return rendered;
+}
+
+function collectReplyNodes(document, selectors) {
+    for (const selector of selectors || []) {
+        const nodes = safeQueryAll(document, selector)
+            .filter(node => !!node && typeof node === 'object' && node.nodeType === 1);
+        if (nodes.length > 0) return nodes;
+    }
+    return [];
+}
+
+function modelControlText(element) {
+    if (!element || typeof element !== 'object') return '';
+    const tag = String(element.tagName || '').toLowerCase();
+    if (tag === 'style' || tag === 'script') return '';
+    if (element.getAttribute?.('aria-hidden') === 'true' || element.hasAttribute?.('hidden')) {
+        return '';
+    }
+    const children = element.childNodes?.length ? element.childNodes : element.children;
+    if (children?.length) {
+        const parts = [];
+        for (const child of Array.from(children)) {
+            if (!child || typeof child !== 'object') continue;
+            if (child.nodeType === 3) {
+                const text = String(child.textContent ?? child.nodeValue ?? '');
+                if (text.trim()) parts.push(text);
+            } else if (child.nodeType === 1 || child.nodeType === undefined) {
+                const sub = modelControlText(child);
+                if (sub) parts.push(sub);
+            }
+        }
+        return parts.join(' ').normalize('NFKC').replace(/\s+/g, ' ').trim();
+    }
+    const raw = element.innerText || element.textContent || '';
+    return String(raw).normalize('NFKC').replace(/\s+/g, ' ').trim();
+}
+
+function currentWebModel(document, pickerSelectors, optionSelectors, isVisible) {
+    for (const selector of pickerSelectors || []) {
+        for (const picker of safeQueryAll(document, selector)) {
+            if (!isVisible(picker)) continue;
+            const aria = picker.getAttribute?.('aria-label') || '';
+            const current = aria.match(/\bcurrently\s+(.+)$/i);
+            if (current?.[1]?.trim()) {
+                return current[1].normalize('NFKC').replace(/\s+/g, ' ').trim();
+            }
+            for (const optionSelector of optionSelectors || []) {
+                for (const option of safeQueryAll(document, optionSelector)) {
+                    if (!isVisible(option)) continue;
+                    const selected = option.getAttribute?.('aria-selected') === 'true'
+                        || option.getAttribute?.('aria-checked') === 'true';
+                    if (!selected) continue;
+                    const label = modelControlText(option);
+                    if (label) return label;
+                }
+            }
+            const label = modelControlText(picker);
+            if (label) return label;
+        }
+    }
+    return null;
+}
+
 function modeControlLabel(el) {
     const values = [el.innerText, el.getAttribute?.('aria-label'), el.getAttribute?.('title'), el.getAttribute?.('data-mode')];
-    for (const value of values.filter(Boolean)) {
-        const label = String(value).normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
-        if (/^(?:(?:switch to|select|use) )?(chat|task)(?: mode)?$/.test(label)) return label.match(/chat|task/)[0];
+    const normalizedValues = values
+        .filter(Boolean)
+        .map(v => String(v).normalize('NFKC').replace(/[\u200B-\u200D\uFEFF]/g, '').trim())
+        .filter(Boolean);
+    for (const raw of normalizedValues) {
+        const full = raw.replace(/\s+/g, ' ').toLowerCase();
+        if (/\b(?:new chat|temporary chat)\b/.test(full)) return null;
+    }
+    const modeRe = /^(?:(?:switch to|select|use) )?(chat|task)(?: mode)?$/i;
+    const badgeRe = /^(?:\(?beta\)?|\(?new\)?|\(?preview\)?|\(?experimental\)?|labs)$/i;
+    const singleLineRe = /^(?:[a-z]+_[a-z0-9_]+ )?(?:(?:switch to|select|use) )?(chat|task)(?: mode)?(?: (?:\(?beta\)?|\(?new\)?|\(?preview\)?|\(?experimental\)?|labs))?$/i;
+    for (const raw of normalizedValues) {
+        const full = raw.replace(/\s+/g, ' ');
+        const fullMatch = singleLineRe.exec(full);
+        if (fullMatch) return fullMatch[1].toLowerCase();
+        const lines = raw.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        if (lines.length > 1 && lines.length <= 4) {
+            let foundMode = null;
+            let valid = true;
+            for (const line of lines) {
+                const m = modeRe.exec(line);
+                if (m) {
+                    if (foundMode && foundMode !== m[1].toLowerCase()) { valid = false; break; }
+                    foundMode = m[1].toLowerCase();
+                    continue;
+                }
+                if (badgeRe.test(line)) continue;
+                // Material icon ligatures are strictly lowercase single tokens (e.g. spark, auto_awesome).
+                if (/^[a-z][a-z0-9_]*$/.test(line)) continue;
+                valid = false;
+                break;
+            }
+            if (valid && foundMode) return foundMode;
+        }
     }
     const testId = el.getAttribute?.('data-test-id') || '';
     if (/mode/i.test(testId)) {
@@ -422,16 +573,16 @@ function isModeControlActive(el) {
 function findModeControls(selectors, input) {
     const candidates = new Map();
     for (const selector of selectors || []) {
-        try { for (const el of document.querySelectorAll(selector)) candidates.set(el, true); } catch (_) { /* ignore invalid overrides */ }
+        for (const el of safeQueryAll(document, selector)) candidates.set(el, true);
     }
     const semanticSelectors = ['button', '[role="button"]', '[role="tab"]', '[role="menuitemradio"]', '[role="menuitem"]', '[role="option"]'];
     for (const selector of semanticSelectors) {
-        for (const el of document.querySelectorAll(selector)) if (!candidates.has(el)) candidates.set(el, false);
+        for (const el of safeQueryAll(document, selector)) if (!candidates.has(el)) candidates.set(el, false);
     }
     const inputAncestors = new Set();
     for (let node = input, depth = 0; node && depth < 10; node = node.parentElement, depth++) inputAncestors.add(node);
     const inputMain = input?.closest?.('main,[role="main"]') || null;
-    return [...candidates].flatMap(([el, customSelector]) => {
+    const controls = [...candidates].flatMap(([el, customSelector]) => {
         const tag = el.tagName?.toLowerCase();
         const role = el.getAttribute?.('role');
         const actionable = customSelector || tag === 'button' || ['button', 'tab', 'menuitemradio', 'menuitem', 'option'].includes(role);
@@ -446,7 +597,17 @@ function findModeControls(selectors, input) {
             if (inputAncestors.has(node)) { sameInputRegion = true; break; }
         }
         const sameMain = !!inputMain && el.closest?.('main,[role="main"]') === inputMain;
-        return [{ el, mode, active: isModeControlActive(el), sameInputRegion, sameMain }];
-    }).sort((a, b) => Number(b.sameInputRegion) - Number(a.sameInputRegion)
-        || Number(b.sameMain) - Number(a.sameMain));
+        return [{ el, mode, active: isModeControlActive(el), sameInputRegion, sameMain, fallbackPair: false }];
+    });
+    const hasScoped = controls.some(c => c.sameInputRegion || c.sameMain);
+    if (!hasScoped) {
+        const hasChat = controls.some(c => c.mode === 'chat');
+        const hasTask = controls.some(c => c.mode === 'task');
+        if (hasChat && hasTask) {
+            for (const c of controls) c.fallbackPair = true;
+        }
+    }
+    return controls.sort((a, b) => Number(b.sameInputRegion) - Number(a.sameInputRegion)
+        || Number(b.sameMain) - Number(a.sameMain)
+        || Number(b.fallbackPair) - Number(a.fallbackPair));
 }

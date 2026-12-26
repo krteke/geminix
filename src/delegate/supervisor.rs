@@ -145,6 +145,8 @@ pub struct DelegateStartRequest {
     #[serde(default)]
     pub ui_mode: Option<String>,
     #[serde(default)]
+    pub task_reasoning: Option<super::TaskReasoning>,
+    #[serde(default)]
     pub web_model_candidates: Vec<String>,
     #[serde(default)]
     pub continue_chat: bool,
@@ -207,6 +209,21 @@ pub struct DelegateStartRequest {
 }
 
 impl DelegateStartRequest {
+    pub(super) fn resolve_task_reasoning(&mut self) {
+        if let Some(reasoning) = self.task_reasoning {
+            let resolved = reasoning.resolve(&self.prompt);
+            self.task_reasoning = Some(resolved);
+            self.ui_mode = Some("task".to_owned());
+            if self.web_model_candidates.is_empty() {
+                self.web_model_candidates = resolved
+                    .web_model_candidates()
+                    .iter()
+                    .map(|model| (*model).to_owned())
+                    .collect();
+            }
+        }
+    }
+
     pub fn from_delegate_options(opts: &DelegateOptions) -> Result<Self, DelegateError> {
         let selectors = if opts.selectors_path.is_some() {
             Some(
@@ -272,6 +289,7 @@ impl DelegateStartRequest {
             cdp_port: opts.cdp_port,
             mention: opts.mention.clone(),
             ui_mode: opts.ui_mode.clone(),
+            task_reasoning: opts.task_reasoning,
             web_model_candidates: opts.web_model_candidates.clone(),
             continue_chat: opts.continue_chat,
             force: opts.force,
@@ -327,6 +345,7 @@ impl DelegateStartRequest {
             cdp_port: self.cdp_port,
             mention: self.mention.clone(),
             ui_mode: self.ui_mode.clone(),
+            task_reasoning: self.task_reasoning,
             web_model_candidates: self.web_model_candidates.clone(),
             continue_chat: self.continue_chat,
             force: self.force,

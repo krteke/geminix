@@ -11,8 +11,11 @@ const {
     isThinkingVisible,
     isToolRunningVisible,
     replyFingerprint,
+    detectConnectingApp,
+    readReplyText,
+    collectReplyNodes,
 } = vm.runInNewContext(
-    `${source}\n({ hasVisibleApprovalCard, inspectApprovalCard, inspectContinuePrompt, isThinkingVisible, isToolRunningVisible, replyFingerprint })`,
+    `${source}\n({ hasVisibleApprovalCard, inspectApprovalCard, inspectContinuePrompt, isThinkingVisible, isToolRunningVisible, replyFingerprint, detectConnectingApp, readReplyText, collectReplyNodes })`,
 );
 
 assert.equal(source.includes('.click('), false, 'gemini_probe.js must never contain .click(');
@@ -367,4 +370,68 @@ assert.equal(replyFingerprint(before), replyFingerprint(before));
     assert.equal(isToolRunningVisible(staleToolDoc, [], visible), false);
 }
 
-console.log(`${fixtures.length} legacy fixtures + V2 probe fixtures and full-reply fingerprint passed`);
+// readReplyText & collectReplyNodes: zero-height fallback and truncated-delimiter recovery.
+{
+    const nonce = 'aabbcc1234';
+    const complete = `[[[GL_RESULT_${nonce}]]]\nFull result\n[[[END_GL_RESULT_${nonce}]]]`;
+    for (const rendered of ['', '   ', `[[[GL_RESULT_${nonce}]]]\nFu`, '[[[GL_RE']) {
+        assert.equal(readReplyText({ innerText: rendered, textContent: complete }), complete);
+    }
+    assert.equal(readReplyText({ innerText: 'Formatted\nreply', textContent: 'Formattedreply' }), 'Formatted\nreply');
+    assert.equal(readReplyText(undefined), '');
+
+    const oldReply = { nodeType: 1, innerText: 'Old reply', textContent: 'Old reply' };
+    const hiddenReply = { nodeType: 1, innerText: '', textContent: complete };
+    const replyDoc = { querySelectorAll: selector => (selector === 'message-content' ? [oldReply, hiddenReply] : []) };
+    const replyNodes = collectReplyNodes(replyDoc, ['message-content', 'model-response']);
+    assert.equal(replyNodes.length, 2);
+    assert.equal(readReplyText(replyNodes.at(-1)), complete);
+    assert.equal(collectReplyNodes({ querySelectorAll: () => [true, null, 'not a node'] }, ['message-content']).length, 0);
+}
+
+// detectConnectingApp: detects live connecting indicators and ignores prose/code/user/stale turns.
+const connectingFixtures = [
+    ['English status inside model-response', 'Geminix', node('model-response', {}, '',
+        node('div', { class: 'processing-state' }, 'Connecting to Geminix'),
+    )],
+    ['Material icon ligature + ellipsis', 'Geminix', node('model-response', {}, '',
+        node('div', { role: 'status' }, 'sync\nConnecting to @Geminix…'),
+    )],
+    ['Simplified Chinese status', 'Geminix', node('model-response', {}, '',
+        node('div', { role: 'status' }, '正在连接到 Geminix...'),
+    )],
+    ['Traditional Chinese status', 'Geminix', node('model-response', {}, '',
+        node('extension-processing', {}, '正在連線至 Geminix'),
+    )],
+    ['Accessible aria-label spinner', 'Geminix', node('model-response', {}, '',
+        node('div', { role: 'status', 'aria-label': 'Connecting to Geminix' }, ''),
+    )],
+    ['Status container inside message-content allowed', 'Geminix', node('model-response', {}, '',
+        node('message-content', {}, '',
+            node('tool-use', {}, '', node('span', {}, 'Connecting to Geminix')),
+        ),
+    )],
+    ['Assistant markdown prose inside message-content ignored', null, node('model-response', {}, '',
+        node('message-content', {}, '', node('p', {}, 'Connecting to Geminix')),
+    )],
+    ['User query mentioning Connecting to Geminix ignored', null, node('user-query', {}, 'Connecting to Geminix')],
+    ['Composer draft ignored', null, node('div', { contenteditable: 'true' }, 'Connecting to Geminix')],
+    ['Code block ignored', null, node('model-response', {}, '',
+        node('pre', {}, '', node('code', {}, 'Connecting to Geminix')),
+    )],
+    ['Hidden status ignored', null, node('model-response', {}, '',
+        node('div', { role: 'status', hidden: '' }, 'Connecting to Geminix'),
+    )],
+    ['Past tense Connected to Geminix ignored', null, node('model-response', {}, '',
+        node('div', { role: 'status' }, 'Connected to Geminix'),
+    )],
+    ['Stopped earlier turn ignored when latest turn moved on', null, node('main', {}, '',
+        node('model-response', {}, '', node('div', { role: 'status' }, 'Connecting to Geminix')),
+        node('model-response', {}, '', node('message-content', {}, '', node('p', {}, 'Working on task'))),
+    )],
+];
+for (const [name, expected, tree] of connectingFixtures) {
+    assert.equal(detectConnectingApp(node('body', {}, '', tree), visible), expected, name);
+}
+
+console.log(`${fixtures.length} legacy fixtures + V2 probe fixtures, ${connectingFixtures.length} connecting fixtures, and reply helpers passed`);

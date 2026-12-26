@@ -578,3 +578,43 @@ fn control_plane_exposes_only_five_safe_tools_and_never_approve_or_data_tools() 
             .any(|n| n.contains("approve") || n.contains("patch"))
     );
 }
+
+#[test]
+fn cli_task_reasoning_parses_and_conflicts_with_web_model() {
+    let cli = Cli::try_parse_from([
+        "geminix",
+        "delegate",
+        "--prompt",
+        "Check bug",
+        "--task-reasoning",
+        "deep",
+    ])
+    .unwrap();
+    let Some(Commands::Delegate(args)) = cli.command else {
+        panic!("expected delegate subcommand");
+    };
+    let reasoning = args.task_reasoning.unwrap();
+    assert_eq!(reasoning, geminix::delegate::TaskReasoning::Deep);
+    assert_eq!(reasoning.web_model(), "Neon");
+    assert_eq!(reasoning.web_model_candidates(), &["Neon"]);
+    assert_eq!(
+        geminix::delegate::TaskReasoning::Everyday.web_model(),
+        "Helium"
+    );
+    assert_eq!(
+        geminix::delegate::TaskReasoning::Everyday.web_model_candidates(),
+        &["Helium", "Hydrogen"]
+    );
+
+    let conflict = Cli::try_parse_from([
+        "geminix",
+        "delegate",
+        "--prompt",
+        "Check bug",
+        "--task-reasoning",
+        "everyday",
+        "--web-model",
+        "Neon",
+    ]);
+    assert!(conflict.is_err());
+}

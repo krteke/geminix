@@ -20,8 +20,8 @@ use super::super::session::{
 };
 use super::super::tab_lease::{TabAcquireParams, TabLeaseState};
 use super::super::watchdog::{
-    HumanBlock, ReadyGateConfig, STOP_GENERATION_TIMEOUT, StartError, attach_and_send_prompt,
-    wait_ready_and_apply_gates,
+    HumanBlock, ReadyGateConfig, ReplyBaseline, STOP_GENERATION_TIMEOUT, StartError,
+    attach_and_send_prompt, wait_ready_and_apply_gates,
 };
 use super::super::{DelegateError, DelegateErrorKind, DelegateOptions, GEMINI_APP_URL};
 use super::{
@@ -48,7 +48,7 @@ pub(super) struct SpawnContext {
     pub(super) web_meta: WebSessionMeta,
     pub(super) persist_legacy_session: bool,
     pub(super) redactor: Redactor,
-    pub(super) baseline_replies: usize,
+    pub(super) baseline: ReplyBaseline,
     pub(super) last_seq: u64,
     pub(super) started: Instant,
     pub(super) initial_approval_pending: bool,
@@ -85,6 +85,7 @@ async fn launch_phase1_once(
     lease_owner: Option<String>,
 ) -> Result<LaunchOutcome, DelegateError> {
     let started = Instant::now();
+    req.resolve_task_reasoning();
     let health = sup.host.health_snapshot();
     if health.delegate != Some(true) {
         return Err(DelegateError::new(
@@ -316,7 +317,7 @@ async fn launch_phase1_once(
     .await;
 
     match send_outcome {
-        Ok((baseline_replies, prompt_sent_with_approval, updated_url, updated_meta)) => {
+        Ok((baseline, prompt_sent_with_approval, updated_url, updated_meta)) => {
             current_url = updated_url;
             web_meta = updated_meta;
             sup.tab_leases.observe_url(
@@ -391,7 +392,7 @@ async fn launch_phase1_once(
                     web_meta,
                     persist_legacy_session,
                     redactor,
-                    baseline_replies,
+                    baseline,
                     last_seq: submitted.seq,
                     started,
                     initial_approval_pending,
@@ -497,8 +498,8 @@ async fn run_phase1_cdp(
     suspend_on_approval: bool,
     current_url: String,
     web_meta: WebSessionMeta,
-) -> Result<(usize, bool, String, WebSessionMeta), StartError> {
-    let (baseline_replies, current_url, web_meta) = wait_ready_and_apply_gates(
+) -> Result<(ReplyBaseline, bool, String, WebSessionMeta), StartError> {
+    let (baseline, current_url, web_meta) = wait_ready_and_apply_gates(
         cdp,
         selectors.clone(),
         ReadyGateConfig {
@@ -532,11 +533,11 @@ async fn run_phase1_cdp(
     )
     .await
     {
-        Ok(()) => Ok((baseline_replies, false, current_url, web_meta)),
+        Ok(()) => Ok((baseline, false, current_url, web_meta)),
         Err(StartError::NeedsHuman {
             block: HumanBlock::ApprovalCard,
             ..
-        }) if suspend_on_approval => Ok((baseline_replies, true, current_url, web_meta)),
+        }) if suspend_on_approval => Ok((baseline, true, current_url, web_meta)),
         Err(other) => Err(other),
     }
 }

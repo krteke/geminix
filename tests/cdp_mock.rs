@@ -955,4 +955,109 @@ mod dom_v2_control_tests {
         assert_eq!(insert_count.load(Ordering::SeqCst), 2);
         assert_eq!(user_turns.load(Ordering::SeqCst), 2);
     }
+
+    #[tokio::test]
+    async fn ensure_web_model_candidates_returns_model_unverifiable_when_picker_missing() {
+        let url = spawn_eval_mock(move |method, params| match method {
+            "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or("");
+                let val = if expr.contains("loginRedirect") {
+                    let mut probe = v2_probe_value(false, 0, 0, Value::Null, Value::Null);
+                    probe["ui_mode"] = json!("task");
+                    probe["web_model"] = Value::Null;
+                    probe
+                } else if expr.contains("const out = [];") && expr.contains("seen.add(label)") {
+                    json!([])
+                } else {
+                    Value::Null
+                };
+                json!({ "result": { "value": val } })
+            }
+            _ => json!({}),
+        })
+        .await;
+
+        let cdp = CdpClient::connect(&url, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let selectors = DomSelectors::default();
+
+        let err = selectors
+            .ensure_web_model_candidates(&cdp, &["Helium".into(), "Hydrogen".into()])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                DomError::ModelUnverifiable {
+                    ref requested,
+                    ref ui_mode
+                } if requested == &["Helium", "Hydrogen"] && ui_mode.as_deref() == Some("task")
+            ),
+            "expected ModelUnverifiable, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_prompt_accepts_cold_start_auto_chipped_mention_without_popup() {
+        let user_turns = Arc::new(AtomicUsize::new(0));
+        let mouse_clicks = Arc::new(AtomicUsize::new(0));
+        let inserted = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+
+        let turns_srv = Arc::clone(&user_turns);
+        let clicks_srv = Arc::clone(&mouse_clicks);
+        let inserted_srv = Arc::clone(&inserted);
+
+        let url = spawn_eval_mock(move |method, params| match method {
+            "Input.insertText" => {
+                if let Some(text) = params["text"].as_str() {
+                    inserted_srv.lock().unwrap().push(text.to_owned());
+                }
+                json!({})
+            }
+            "Input.dispatchMouseEvent" => {
+                clicks_srv.fetch_add(1, Ordering::SeqCst);
+                json!({})
+            }
+            "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or("");
+                let val = if expr.contains("loginRedirect") {
+                    v2_probe_value(
+                        false,
+                        turns_srv.load(Ordering::SeqCst),
+                        0,
+                        Value::Null,
+                        Value::Null,
+                    )
+                } else if expr.contains("return isMentionChipSelected(") {
+                    // Editor auto-converted @Geminix into a real inline-chip.
+                    json!(true)
+                } else if expr.contains("const res = findMentionOption(") {
+                    // No popup opened on cold start.
+                    json!({ "found": false, "menuVisible": false, "candidates": [] })
+                } else if expr.contains("btn.click()") {
+                    turns_srv.store(1, Ordering::SeqCst);
+                    json!(true)
+                } else {
+                    json!(true)
+                };
+                json!({ "result": { "value": val } })
+            }
+            _ => json!({}),
+        })
+        .await;
+
+        let cdp = CdpClient::connect(&url, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let selectors = DomSelectors::default();
+
+        selectors
+            .send_prompt(&cdp, Some("Geminix"), "Run recon")
+            .await
+            .unwrap();
+        assert_eq!(mouse_clicks.load(Ordering::SeqCst), 0);
+        let texts = inserted.lock().unwrap();
+        assert_eq!(texts.as_slice(), &["@", "Geminix", " ", "Run recon"]);
+    }
 }

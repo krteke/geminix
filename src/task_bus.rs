@@ -383,6 +383,8 @@ pub struct ToolTrace {
 pub struct McpHeartbeat {
     pub in_flight_calls: usize,
     pub total_calls_for_task: u64,
+    #[serde(default)]
+    pub has_successful_business_tool: bool,
     pub last_tool_name: Option<String>,
     pub last_activity_at: Option<String>,
     pub recent_tools: Vec<ToolTrace>,
@@ -1539,11 +1541,15 @@ impl TaskBus {
             duration_ms,
             timestamp: timestamp.clone(),
         };
+        let is_business_success = ok && tool_name != "get_pending_task";
         let mut prune = false;
         if let Some(id) = task_id.as_deref()
             && let Some(hb) = guard.heartbeats.get_mut(id)
         {
             hb.in_flight_calls = hb.in_flight_calls.saturating_sub(1);
+            if is_business_success {
+                hb.has_successful_business_tool = true;
+            }
             hb.last_tool_name = Some(tool_name.to_owned());
             hb.last_activity_at = Some(timestamp);
             hb.recent_tools.push(trace);
@@ -1553,6 +1559,9 @@ impl TaskBus {
         } else {
             guard.unbound_heartbeat.in_flight_calls =
                 guard.unbound_heartbeat.in_flight_calls.saturating_sub(1);
+            if is_business_success {
+                guard.unbound_heartbeat.has_successful_business_tool = true;
+            }
             guard.unbound_heartbeat.last_tool_name = Some(tool_name.to_owned());
             guard.unbound_heartbeat.last_activity_at = Some(timestamp);
             guard.unbound_heartbeat.recent_tools.push(trace);

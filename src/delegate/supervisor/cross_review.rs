@@ -49,6 +49,7 @@ pub(super) async fn run_cross_review_in_supervisor(
         cdp_port: review_opts.cdp_port,
         mention: review_opts.mention,
         ui_mode: review_opts.ui_mode,
+        task_reasoning: review_opts.task_reasoning,
         web_model_candidates: review_opts.web_model_candidates,
         continue_chat: review_opts.continue_chat,
         force: review_opts.force,

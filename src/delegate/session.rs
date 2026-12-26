@@ -314,11 +314,13 @@ pub(super) fn classify_dom_error(err: DomError) -> DelegateError {
     let kind = match &err {
         DomError::UiModeMismatch { .. }
         | DomError::ModelMismatch { .. }
-        | DomError::ModelCandidatesMismatch { .. } => DelegateErrorKind::GateMismatch,
+        | DomError::ModelCandidatesMismatch { .. }
+        | DomError::ModelUnverifiable { .. } => DelegateErrorKind::GateMismatch,
         DomError::Selectors(_) => DelegateErrorKind::LocalError,
         DomError::Cdp(_)
         | DomError::InputNotFound
         | DomError::SendFailed
+        | DomError::MentionNotSelected(_)
         | DomError::ApprovalRequired { .. }
         | DomError::AttachmentFailed(_)
         | DomError::ApprovalCardNotFound

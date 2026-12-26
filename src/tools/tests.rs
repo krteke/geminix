@@ -1291,3 +1291,148 @@ fn walk_allows_in_root_symlinks_and_colons_while_blocking_escapes_and_loops() {
     );
     assert!(tools.resolve_read_path("2026:12:22.log").is_ok());
 }
+
+fn assert_schema_is_flat(tool_name: &str, node: &serde_json::Value, path: &str) {
+    let Some(obj) = node.as_object() else {
+        return;
+    };
+    for forbidden in ["$schema", "$defs", "$ref", "definitions", "title"] {
+        assert!(
+            !obj.contains_key(forbidden),
+            "tool {tool_name} schema still contains {forbidden} at {path}: {node}"
+        );
+    }
+    if let Some(type_val) = obj.get("type") {
+        assert!(
+            type_val.is_string(),
+            "tool {tool_name} schema has non-scalar type at {path}: {type_val}"
+        );
+    }
+    if let Some(fmt) = obj.get("format").and_then(serde_json::Value::as_str) {
+        assert!(
+            !fmt.starts_with("uint") && !matches!(fmt, "int" | "int8" | "int16"),
+            "tool {tool_name} schema still contains Rust integer format {fmt} at {path}"
+        );
+    }
+    for union_key in ["anyOf", "oneOf"] {
+        if let Some(branches) = obj.get(union_key).and_then(serde_json::Value::as_array) {
+            let has_null = branches.iter().any(|b| {
+                b.as_object()
+                    .and_then(|o| o.get("type"))
+                    .and_then(serde_json::Value::as_str)
+                    == Some("null")
+            });
+            assert!(
+                !has_null,
+                "tool {tool_name} schema still contains nullable {union_key} at {path}: {node}"
+            );
+        }
+    }
+    for (k, v) in obj {
+        assert_schema_is_flat(tool_name, v, &format!("{path}.{k}"));
+    }
+}
+
+#[test]
+fn advertised_tool_schemas_are_flat_and_single_typed() {
+    let tools = ToolOptions {
+        allow_shell_exec: true,
+        enable_delegate: true,
+        allow_read_image: true,
+    }
+    .definitions();
+    assert!(!tools.is_empty());
+    for tool in &tools {
+        let schema = serde_json::Value::Object((*tool.input_schema).clone());
+        assert_schema_is_flat(&tool.name, &schema, "$");
+    }
+
+    let get_pending = tools
+        .iter()
+        .find(|t| t.name == "get_pending_task")
+        .expect("get_pending_task advertised");
+    assert_eq!(
+        get_pending
+            .annotations
+            .as_ref()
+            .and_then(|a| a.idempotent_hint),
+        Some(true)
+    );
+}
+
+#[test]
+fn normalize_schema_inlines_chained_refs_and_preserves_metadata() {
+    let mut schema = serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "RootArgs",
+        "type": "object",
+        "$defs": {
+            "Alias": { "$ref": "#/$defs/Target" },
+            "Target": {
+                "title": "Target",
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+            }
+        },
+        "properties": {
+            "limit": {
+                "description": "Maximum number of items",
+                "default": 10,
+                "anyOf": [
+                    { "$ref": "#/$defs/Alias" },
+                    { "type": "null" }
+                ]
+            }
+        }
+    });
+
+    super::normalize_mcp_input_schema(&mut schema);
+
+    assert_eq!(
+        schema,
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Maximum number of items",
+                    "default": 10
+                }
+            }
+        })
+    );
+}
+
+#[test]
+fn normalize_schema_preserves_required_nullable_and_collapses_optional_nullable() {
+    let mut schema = serde_json::json!({
+        "type": "object",
+        "required": ["must_have"],
+        "properties": {
+            "must_have": {
+                "type": ["string", "null"]
+            },
+            "optional_field": {
+                "type": ["string", "null"]
+            },
+            "wildcard": true
+        }
+    });
+
+    super::normalize_mcp_input_schema(&mut schema);
+
+    assert_eq!(
+        schema["properties"]["must_have"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    assert_eq!(
+        schema["properties"]["optional_field"]["type"],
+        serde_json::json!("string")
+    );
+    assert_eq!(
+        schema["properties"]["wildcard"],
+        serde_json::json!({ "type": "object" })
+    );
+}
