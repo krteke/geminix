@@ -249,6 +249,8 @@ pub struct TaskRecord {
     pub max_acceptance_retries: u32,
     #[serde(default)]
     pub acceptance_attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance_pending: Option<u32>,
     #[serde(default)]
     pub acceptance_history: Vec<AcceptanceAttempt>,
     #[serde(default)]
@@ -420,6 +422,28 @@ impl BusState {
     }
 }
 
+pub struct AcceptanceGuard<'a> {
+    bus: &'a TaskBus,
+    task_id: String,
+    attempt: u32,
+    armed: bool,
+}
+
+impl AcceptanceGuard<'_> {
+    pub fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AcceptanceGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.bus
+                .clear_pending_acceptance(&self.task_id, self.attempt);
+        }
+    }
+}
+
 pub struct TaskBus {
     sandbox: SandboxPath,
     storage_path: PathBuf,
@@ -451,6 +475,9 @@ impl TaskBus {
         let mut data = read_store(&storage_path)?.unwrap_or_default();
         let excess = data.tasks.len().saturating_sub(MAX_TASK_HISTORY);
         data.tasks.drain(..excess);
+        for task in &mut data.tasks {
+            task.acceptance_pending = None;
+        }
         let initial_seq = data.tasks.iter().map(|task| task.seq).max().unwrap_or(0);
         let (notify_tx, _) = watch::channel(initial_seq);
         Ok(Self {
@@ -567,7 +594,10 @@ impl TaskBus {
                 .iter()
                 .rev()
                 .find(|task| task.task_id == req_id)
-            && found.status == TaskStatus::Completed
+            && (found.status == TaskStatus::Completed
+                || (found.status == TaskStatus::Failed
+                    && found.revoked_at.is_none()
+                    && !found.acceptance_history.is_empty()))
         {
             if let Some(token) = exec_token
                 && found.exec_token.as_deref() != Some(token)
@@ -834,6 +864,7 @@ impl TaskBus {
             active.completed_at = Some(timestamp.clone());
             active.revoked_at = Some(timestamp.clone());
             active.revocation_reason = Some("superseded by force submit".into());
+            active.acceptance_pending = None;
             active.seq = next_seq;
             force_revoked = Some((active.task_id.clone(), TaskStatus::Cancelled));
         }
@@ -855,6 +886,7 @@ impl TaskBus {
             acceptance_timeout_sec,
             max_acceptance_retries,
             acceptance_attempts: 0,
+            acceptance_pending: None,
             acceptance_history: Vec::new(),
             template: req.template,
             nonce: req
@@ -1119,6 +1151,79 @@ impl TaskBus {
         Ok(record)
     }
 
+    pub fn begin_acceptance(
+        &self,
+        task_id: &str,
+        attempt: u32,
+    ) -> Result<AcceptanceGuard<'_>, TaskBusError> {
+        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut next_data = guard.data.clone();
+        let index = next_data
+            .tasks
+            .iter()
+            .rposition(|task| task.task_id == task_id)
+            .ok_or_else(|| TaskBusError::NotFound(task_id.to_owned()))?;
+        let task = &mut next_data.tasks[index];
+        if task.status.is_terminal() {
+            return Err(TaskBusError::Conflict(format!(
+                "task {task_id} is already finalized with status {:?}",
+                task.status
+            )));
+        }
+        if task.status.is_suspended() {
+            return Err(TaskBusError::Conflict(format!(
+                "task {task_id} is suspended ({:?})",
+                task.status
+            )));
+        }
+        if task.revoked_at.is_some() {
+            return Err(TaskBusError::Conflict(format!(
+                "task {task_id} was revoked"
+            )));
+        }
+        if let Some(pending) = task.acceptance_pending {
+            return Err(TaskBusError::Conflict(format!(
+                "acceptance attempt {pending} is already running for task {task_id}"
+            )));
+        }
+        let expected = task.acceptance_attempts.saturating_add(1);
+        if attempt == 0 || attempt != expected {
+            return Err(TaskBusError::InvalidInput(format!(
+                "unexpected acceptance_attempt {attempt}; next expected attempt is {expected}"
+            )));
+        }
+        task.acceptance_pending = Some(attempt);
+        self.persist(&next_data)?;
+        guard.data = next_data;
+        Ok(AcceptanceGuard {
+            bus: self,
+            task_id: task_id.to_owned(),
+            attempt,
+            armed: true,
+        })
+    }
+
+    fn clear_pending_acceptance(&self, task_id: &str, attempt: u32) {
+        let mut guard = self.state.lock().expect("task bus mutex poisoned");
+        let mut next_data = guard.data.clone();
+        let Some(task) = next_data
+            .tasks
+            .iter_mut()
+            .rev()
+            .find(|task| task.task_id == task_id)
+        else {
+            return;
+        };
+        if task.acceptance_pending != Some(attempt) {
+            return;
+        }
+        task.acceptance_pending = None;
+        if let Err(err) = self.persist(&next_data) {
+            tracing::warn!(task_id, attempt, error = %err, "failed to clear pending acceptance state");
+        }
+        guard.data = next_data;
+    }
+
     pub fn record_acceptance_pass_and_complete(
         &self,
         task_id: &str,
@@ -1154,6 +1259,7 @@ impl TaskBus {
         let timestamp = now();
         let next_seq = guard.seq.saturating_add(1);
         let task = &mut next_data.tasks[index];
+        task.acceptance_pending = None;
         task.acceptance_attempts = task.acceptance_attempts.saturating_add(1);
         task.acceptance_history.push(AcceptanceAttempt {
             attempt: task.acceptance_attempts,
@@ -1219,6 +1325,7 @@ impl TaskBus {
         let timestamp = now();
         let next_seq = guard.seq.saturating_add(1);
         let task = &mut next_data.tasks[index];
+        task.acceptance_pending = None;
         task.acceptance_attempts = task.acceptance_attempts.saturating_add(1);
         let attempt_num = task.acceptance_attempts;
         let exhausted = attempt_num >= task.max_acceptance_retries;
@@ -1289,6 +1396,7 @@ impl TaskBus {
         let next_seq = guard.seq.saturating_add(1);
         let task = &mut next_data.tasks[index];
         task.status = TaskStatus::Cancelled;
+        task.acceptance_pending = None;
         task.updated_at = timestamp.clone();
         task.completed_at = Some(timestamp.clone());
         task.revoked_at = Some(timestamp);
@@ -1332,6 +1440,7 @@ impl TaskBus {
         let revokes = is_revocation_status(req.status);
         let task = &mut next_data.tasks[index];
         task.status = req.status;
+        task.acceptance_pending = None;
         task.updated_at = timestamp.clone();
         task.completed_at = Some(timestamp.clone());
         if revokes {
@@ -2279,5 +2388,62 @@ mod tests {
         assert_eq!(close, "[[[END_GL_RESULT_9ca1047b3875d62e]]]");
         assert!(!open.contains('<') && !open.contains('>'));
         assert!(!close.contains('<') && !close.contains('>'));
+    }
+
+    #[test]
+    fn begin_acceptance_guard_blocks_concurrent_attempt_and_clears_on_drop() {
+        let temp = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let store = state.path().join("tasks.json");
+        let bus = TaskBus::load_at(temp.path(), &store).unwrap();
+        let task = bus.submit_task(sample_req("Guard test", false)).unwrap();
+
+        {
+            let _guard = bus.begin_acceptance(&task.task_id, 1).unwrap();
+            assert_eq!(
+                bus.get_task(&task.task_id).unwrap().task.acceptance_pending,
+                Some(1)
+            );
+            assert!(matches!(
+                bus.begin_acceptance(&task.task_id, 1),
+                Err(TaskBusError::Conflict(_))
+            ));
+        }
+
+        assert_eq!(
+            bus.get_task(&task.task_id).unwrap().task.acceptance_pending,
+            None
+        );
+        let guard2 = bus.begin_acceptance(&task.task_id, 1).unwrap();
+        guard2.disarm();
+        // Reloading from disk clears any stale pending marker left by a crashed process.
+        let reloaded = TaskBus::load_at(temp.path(), &store).unwrap();
+        assert_eq!(
+            reloaded
+                .get_task(&task.task_id)
+                .unwrap()
+                .task
+                .acceptance_pending,
+            None
+        );
+    }
+
+    #[test]
+    fn begin_acceptance_rejects_zero_and_skipped_attempts() {
+        let temp = tempdir().unwrap();
+        let state = tempdir().unwrap();
+        let bus = TaskBus::load_at(temp.path(), state.path().join("tasks.json")).unwrap();
+        let task = bus
+            .submit_task(sample_req("Attempt bounds", false))
+            .unwrap();
+
+        assert!(matches!(
+            bus.begin_acceptance(&task.task_id, 0),
+            Err(TaskBusError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            bus.begin_acceptance(&task.task_id, 2),
+            Err(TaskBusError::InvalidInput(_))
+        ));
     }
 }

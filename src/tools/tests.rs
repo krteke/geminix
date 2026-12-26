@@ -1436,3 +1436,222 @@ fn normalize_schema_preserves_required_nullable_and_collapses_optional_nullable(
         serde_json::json!({ "type": "object" })
     );
 }
+
+#[test]
+fn parse_context_anchor_extracts_line_range() {
+    let parsed = super::context_files::parse_context_anchor("src/auth.rs:18-72").unwrap();
+    assert_eq!(parsed.path, "src/auth.rs");
+    assert_eq!(
+        parsed.target,
+        super::context_files::ContextTarget::LineRange { start: 18, end: 72 }
+    );
+}
+
+#[test]
+fn parse_context_anchor_extracts_symbol() {
+    let parsed =
+        super::context_files::parse_context_anchor("src/auth.rs#AuthService::run").unwrap();
+    assert_eq!(parsed.path, "src/auth.rs");
+    assert_eq!(
+        parsed.target,
+        super::context_files::ContextTarget::Symbol("AuthService::run".to_owned())
+    );
+}
+
+#[test]
+fn parse_context_anchor_rejects_zero_or_reversed_range() {
+    assert!(super::context_files::parse_context_anchor("src/auth.rs:0-4").is_err());
+    assert!(super::context_files::parse_context_anchor("src/auth.rs:10-4").is_err());
+}
+
+#[test]
+fn parse_context_anchor_rejects_parent_dir_traversal() {
+    assert!(super::context_files::parse_context_anchor("../secret.txt").is_err());
+    assert!(super::context_files::parse_context_anchor("src/../../secret.txt:1-2").is_err());
+}
+
+#[test]
+fn parse_context_anchor_rejects_combined_symbol_and_range() {
+    assert!(super::context_files::parse_context_anchor("src/auth.rs#run:1-5").is_err());
+}
+
+#[test]
+fn symbol_matcher_ignores_generics_and_matches_unqualified_method() {
+    assert!(super::context_files::symbol_matches(
+        "AuthService<T>",
+        "AuthService"
+    ));
+    assert!(super::context_files::symbol_matches(
+        "AuthService<T>::run",
+        "AuthService::run"
+    ));
+    assert!(super::context_files::symbol_matches(
+        "AuthService::run",
+        "run"
+    ));
+    assert!(!super::context_files::symbol_matches(
+        "Other::run",
+        "AuthService::run"
+    ));
+    assert!(!super::context_files::symbol_matches("run_all", "run"));
+}
+
+#[test]
+fn unique_symbol_distinguishes_missing_and_ambiguous_matches() {
+    let source = "struct A;\nimpl A { fn run(&self) {} }\nstruct B;\nimpl B { fn run(&self) {} }\nfn unique_fn() {}\n";
+    let symbols = crate::symbols::extract(std::path::Path::new("sample.rs"), source);
+
+    assert_eq!(
+        super::context_files::unique_symbol(&symbols, "missing").err(),
+        Some("symbol_not_found")
+    );
+    assert_eq!(
+        super::context_files::unique_symbol(&symbols, "run").err(),
+        Some("symbol_ambiguous")
+    );
+    assert_eq!(
+        super::context_files::unique_symbol(&symbols, "A::run")
+            .unwrap()
+            .lines,
+        (2, 2)
+    );
+    assert_eq!(
+        super::context_files::unique_symbol(&symbols, "unique_fn")
+            .unwrap()
+            .lines,
+        (5, 5)
+    );
+}
+
+#[test]
+fn get_pending_task_inlines_line_range_and_symbol_anchors_with_sha256() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("repo");
+    fs::create_dir_all(root.join("src")).unwrap();
+    let sample_rs = "pub fn alpha() -> u32 {\n    1\n}\n\npub fn beta() -> u32 {\n    2\n}\n";
+    fs::write(root.join("src/lib.rs"), sample_rs).unwrap();
+    fs::write(root.join("notes.txt"), "line1\nline2\nline3\nline4\n").unwrap();
+
+    let allowlist = directory.path().join("allowlist.toml");
+    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
+    let bus = std::sync::Arc::new(
+        TaskBus::load_at(&root, directory.path().join("xdg/state/tasks.json")).unwrap(),
+    );
+    let core = AgentTools::new_with_paths(
+        &root,
+        allowlist,
+        false,
+        Vec::new(),
+        Vec::new(),
+        false,
+        &paths,
+    )
+    .unwrap()
+    .with_task_bus(bus.clone());
+
+    let request: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+        "prompt": "Inspect anchored context",
+        "context_files": [
+            "src/lib.rs#beta",
+            "notes.txt:2-3",
+            "notes.txt:99-100",
+            "notes.txt#beta",
+            "src/lib.rs#missing_sym"
+        ]
+    }))
+    .unwrap();
+    let created = bus.submit_task(request).unwrap();
+
+    let raw = core.get_pending_task(crate::tools::GetPendingTaskArgs {
+        task_id: Some(created.task_id),
+    });
+    let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let context = payload["context"].as_array().unwrap();
+    assert_eq!(context.len(), 2, "{payload}");
+
+    assert_eq!(context[0]["path"], "src/lib.rs");
+    assert_eq!(context[0]["anchor"], "symbol");
+    assert_eq!(context[0]["start_line"], 5);
+    assert_eq!(context[0]["end_line"], 7);
+    assert_eq!(context[0]["text"], "pub fn beta() -> u32 {\n    2\n}");
+    assert_eq!(
+        context[0]["sha256_prefix"].as_str().unwrap(),
+        &crate::read_output::sha256_hex(sample_rs.as_bytes())[..16]
+    );
+
+    assert_eq!(context[1]["path"], "notes.txt");
+    assert_eq!(context[1]["anchor"], "range");
+    assert_eq!(context[1]["start_line"], 2);
+    assert_eq!(context[1]["end_line"], 3);
+    assert_eq!(context[1]["text"], "line2\nline3");
+
+    let omitted = payload["context_omitted"].as_array().unwrap();
+    assert_eq!(omitted.len(), 3, "{payload}");
+    assert_eq!(omitted[0]["reason"], "range_out_of_bounds");
+    assert_eq!(omitted[1]["reason"], "symbols_unsupported");
+    assert_eq!(omitted[2]["reason"], "symbol_not_found");
+}
+
+#[test]
+fn get_pending_task_allows_up_to_24kib_context_budget_and_truncates_by_line() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("repo");
+    fs::create_dir_all(&root).unwrap();
+    // 100 lines * ~100 bytes = ~10 KiB (well above legacy 4 KiB cap, within 24 KiB).
+    let medium: String = (1..=100)
+        .map(|i| format!("line-{i:03}: {}\n", "a".repeat(88)))
+        .collect();
+    fs::write(root.join("medium.txt"), &medium).unwrap();
+    // 200 lines * ~150 bytes = ~30 KiB (exceeds 24 KiB cap -> must binary-search truncate).
+    let large: String = (1..=200)
+        .map(|i| format!("big-{i:03}: {}\n", "b".repeat(140)))
+        .collect();
+    fs::write(root.join("large.txt"), &large).unwrap();
+
+    let allowlist = directory.path().join("allowlist.toml");
+    fs::write(&allowlist, include_str!("../../allowlist.toml")).unwrap();
+    let paths = crate::paths::AppPaths::from_base(&directory.path().join("xdg"));
+    let bus = std::sync::Arc::new(
+        TaskBus::load_at(&root, directory.path().join("xdg/state/tasks.json")).unwrap(),
+    );
+    let core = AgentTools::new_with_paths(
+        &root,
+        allowlist,
+        false,
+        Vec::new(),
+        Vec::new(),
+        false,
+        &paths,
+    )
+    .unwrap()
+    .with_task_bus(bus.clone());
+
+    let request: SubmitTaskRequest = serde_json::from_value(serde_json::json!({
+        "prompt": "Check 24 KiB budget",
+        "context_files": ["medium.txt:1-100", "large.txt:1-200"]
+    }))
+    .unwrap();
+    let created = bus.submit_task(request).unwrap();
+
+    let raw = core.get_pending_task(crate::tools::GetPendingTaskArgs {
+        task_id: Some(created.task_id),
+    });
+    let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let context = payload["context"].as_array().unwrap();
+    assert_eq!(context.len(), 2, "{payload}");
+
+    assert_eq!(context[0]["path"], "medium.txt");
+    assert_eq!(context[0]["end_line"], 100);
+    assert!(context[0]["truncated"].is_null());
+    assert!(context[0]["text"].as_str().unwrap().len() > 8 * 1024);
+
+    assert_eq!(context[1]["path"], "large.txt");
+    assert_eq!(context[1]["truncated"], true);
+    let end_line = context[1]["end_line"].as_u64().unwrap();
+    assert!(end_line > 1 && end_line < 200, "{context:?}");
+    assert_eq!(
+        context[1]["next_start_line"].as_u64().unwrap(),
+        end_line + 1
+    );
+}

@@ -310,7 +310,7 @@ pub(super) struct DelegateArgs {
     /// Task template injecting standardized instructions into get_pending_task.
     #[arg(long, value_enum)]
     pub(super) template: Option<TaskTemplate>,
-    /// Repeatable workspace-relative context file hint.
+    /// Repeatable workspace-relative context file hint (supports path, path:start-end, or path#symbol).
     #[arg(long = "context-file")]
     pub(super) context_files: Vec<String>,
     /// Repeatable file to attach natively to Gemini Web via CDP.

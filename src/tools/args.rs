@@ -116,6 +116,10 @@ pub struct ReportTaskDoneArgs {
     pub task_id: String,
     /// "completed" | "failed" | "needs_input"
     pub status: ReportStatus,
+    /// 1-based acceptance attempt number when acceptance_commands are configured (default 1).
+    /// After fixing a failed attempt, pass the returned next_acceptance_attempt.
+    #[serde(default)]
+    pub acceptance_attempt: Option<u32>,
     /// Concise summary of results (truncated safely at 8 KiB).
     pub summary: String,
     #[serde(default)]

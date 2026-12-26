@@ -21,6 +21,7 @@ use crate::workspace::{WorkspaceEntry, WorkspaceRegistry};
 use crate::write_fence::WriteFence;
 
 mod args;
+mod context_files;
 mod exec_delegate;
 mod helpers;
 mod patch;
@@ -335,7 +336,7 @@ impl ToolOptions {
 
                 let report_tool = Tool::new(
                     "report_task_done",
-                    "Report completion, failure, or clarifying questions for build, test, or untemplated delegated tasks.",
+                    "Report completion, failure, or clarifying questions for build, test, or untemplated delegated tasks. When acceptance_commands are configured, pass acceptance_attempt (default 1, or the returned next_acceptance_attempt after fixing a failure).",
                     build_input_schema::<ReportTaskDoneArgs>(false),
                 )
                 .with_annotations(

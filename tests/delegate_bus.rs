@@ -760,6 +760,7 @@ fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
             "arguments": {
                 "task_id": tid,
                 "status": "completed",
+                "acceptance_attempt": 2,
                 "summary": "Fixed and passing",
                 "risk_points": ["none"]
             }
@@ -808,7 +809,12 @@ fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
         "tools/call",
         Some(json!({
             "name": "report_task_done",
-            "arguments": {"task_id": tid2, "status": "completed", "summary": "try 2"}
+            "arguments": {
+                "task_id": tid2,
+                "status": "completed",
+                "acceptance_attempt": 2,
+                "summary": "try 2"
+            }
         })),
     );
     assert_eq!(r2["result"]["isError"], true);
@@ -824,6 +830,228 @@ fn acceptance_gate_handles_retry_pass_exhaustion_and_preset_commands() {
     let snap_ex: Value = serde_json::from_str(&snap_ex).unwrap();
     assert_eq!(snap_ex["task"]["status"], "failed");
     assert_eq!(snap_ex["task"]["report"]["acceptance_passed"], false);
+}
+
+#[test]
+fn acceptance_gate_deduplicates_repeated_attempt_without_rerunning_command() {
+    let srv = TestServer::spawn(true, false);
+    let root = srv._dir.path().join("root");
+    let count_file = root.join("runs.log");
+    let cmd = "echo run >> runs.log; test -f ok.txt";
+
+    let (st, body) = http_request(
+        srv.port,
+        "POST",
+        "/local/tasks",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "prompt": "Dedup acceptance",
+                "acceptance_commands": [cmd],
+                "max_acceptance_retries": 2
+            })
+            .to_string(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(st, 200, "{body}");
+    let tid = serde_json::from_str::<Value>(&body).unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // First call (omitted acceptance_attempt defaults to 1) runs command once and fails.
+    let first = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "report_task_done",
+            "arguments": {"task_id": tid, "status": "completed", "summary": "try 1"}
+        })),
+    );
+    assert_eq!(first["result"]["isError"], true, "{first}");
+    let first_payload: Value =
+        serde_json::from_str(first["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(first_payload["acceptance_attempt"], 1);
+    assert_eq!(first_payload["next_acceptance_attempt"], 2);
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+    // Repeating attempt 1 (omitted or explicit 1) replays recorded failure without re-running.
+    for extra_args in [
+        json!({"task_id": tid, "status": "completed", "summary": "dup omitted"}),
+        json!({"task_id": tid, "status": "completed", "acceptance_attempt": 1, "summary": "dup 1"}),
+    ] {
+        let dup = srv.rpc(
+            "tools/call",
+            Some(json!({"name": "report_task_done", "arguments": extra_args})),
+        );
+        assert_eq!(dup["result"]["isError"], true, "{dup}");
+        let dup_payload: Value =
+            serde_json::from_str(dup["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dup_payload["acceptance_attempt"], 1);
+        assert_eq!(dup_payload["next_acceptance_attempt"], 2);
+    }
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+    // Fix and submit attempt 2 -> runs command a second time and completes.
+    fs::write(root.join("ok.txt"), "ok").unwrap();
+    let pass = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "report_task_done",
+            "arguments": {
+                "task_id": tid,
+                "status": "completed",
+                "acceptance_attempt": 2,
+                "summary": "try 2"
+            }
+        })),
+    );
+    assert_ne!(pass["result"]["isError"], true, "{pass}");
+    let pass_payload: Value =
+        serde_json::from_str(pass["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(pass_payload["acceptance_attempt"], 2);
+    assert_eq!(pass_payload["acceptance_passed"], true);
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
+
+    // Repeating completed attempt 2 replays success without re-running.
+    let dup_pass = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "report_task_done",
+            "arguments": {
+                "task_id": tid,
+                "status": "completed",
+                "acceptance_attempt": 2,
+                "summary": "dup pass"
+            }
+        })),
+    );
+    assert_ne!(dup_pass["result"]["isError"], true, "{dup_pass}");
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn acceptance_gate_rejects_zero_and_skipped_attempt_without_running() {
+    let srv = TestServer::spawn(true, false);
+    let root = srv._dir.path().join("root");
+    let marker = root.join("ran.txt");
+
+    let (st, body) = http_request(
+        srv.port,
+        "POST",
+        "/local/tasks",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "prompt": "Invalid attempts",
+                "acceptance_commands": ["echo ran > ran.txt"],
+                "max_acceptance_retries": 2
+            })
+            .to_string(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(st, 200, "{body}");
+    let tid = serde_json::from_str::<Value>(&body).unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let zero = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "report_task_done",
+            "arguments": {
+                "task_id": tid,
+                "status": "completed",
+                "acceptance_attempt": 0,
+                "summary": "zero"
+            }
+        })),
+    );
+    assert_eq!(zero["result"]["isError"], true, "{zero}");
+
+    let skipped = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "report_task_done",
+            "arguments": {
+                "task_id": tid,
+                "status": "completed",
+                "acceptance_attempt": 2,
+                "summary": "skip 1"
+            }
+        })),
+    );
+    assert_eq!(skipped["result"]["isError"], true, "{skipped}");
+    assert!(
+        !marker.exists(),
+        "invalid attempt must not run acceptance command"
+    );
+}
+
+#[test]
+fn acceptance_gate_replays_exhausted_failure_for_recorded_attempt() {
+    let srv = TestServer::spawn(true, false);
+    let root = srv._dir.path().join("root");
+    let count_file = root.join("exhaust.log");
+
+    let (st, body) = http_request(
+        srv.port,
+        "POST",
+        "/local/tasks",
+        &[("Content-Type", "application/json")],
+        Some(
+            &json!({
+                "prompt": "Exhaust replay",
+                "acceptance_commands": ["echo hit >> exhaust.log; exit 3"],
+                "max_acceptance_retries": 1
+            })
+            .to_string(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(st, 200, "{body}");
+    let tid = serde_json::from_str::<Value>(&body).unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let first = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "report_task_done",
+            "arguments": {"task_id": tid, "status": "completed", "summary": "try 1"}
+        })),
+    );
+    assert_eq!(first["result"]["isError"], true, "{first}");
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+    let replay = srv.rpc(
+        "tools/call",
+        Some(json!({
+            "name": "report_task_done",
+            "arguments": {
+                "task_id": tid,
+                "status": "completed",
+                "acceptance_attempt": 1,
+                "summary": "dup 1"
+            }
+        })),
+    );
+    assert_eq!(replay["result"]["isError"], true, "{replay}");
+    let replay_payload: Value =
+        serde_json::from_str(replay["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(replay_payload["acceptance_attempt"], 1);
+    assert!(replay_payload["next_acceptance_attempt"].is_null());
+    assert!(
+        replay_payload["error"]
+            .as_str()
+            .unwrap()
+            .contains("ACCEPTANCE GATE EXHAUSTED (1/1)"),
+        "{replay_payload}"
+    );
+    assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
 }
 
 #[test]

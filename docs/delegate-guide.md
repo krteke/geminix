@@ -177,7 +177,8 @@ geminix delegate --task-file .geminix/task.md --mention geminix --ui-mode task -
 ### 2.4 核心特性速览
 
 - **任务书模板（`--template recon|build|test|review`）**：由服务端在 `get_pending_task` 中自动注入标准化工具约束与汇报规范。
-- **服务端验收门（`--acceptance` / `--acceptance-note` / `--acceptance-cwd` / `--acceptance-timeout-sec` / `--max-acceptance-retries`）**：`report_task_done` 触发服务端真实执行命令（支持 `preset:<name>`），失败则自动打回 Web 端修错直至通过或耗尽重试上限。
+- **上下文文件锚点（`--context-file`）**：支持普通路径、`path:start-end`（1-based 行区间）与 `path#symbol`（`.rs` / `.ts` / `.tsx` 唯一符号名），在 `get_pending_task` 中按最高 24 KiB 预算直接内联并附带 `sha256_prefix`（供 `safe_patch` CAS 校验）与 `context_omitted` 诊断。
+- **服务端验收门（`--acceptance` / `--acceptance-note` / `--acceptance-cwd` / `--acceptance-timeout-sec` / `--max-acceptance-retries`）**：`report_task_done` 触发服务端真实执行命令（支持 `preset:<name>`），按 `acceptance_attempt`（默认 `1`）幂等去重：重复提交同一轮直接重放已记录结果而不重跑命令，失败时返回 `next_acceptance_attempt` 供修复后推进下一轮直至通过或耗尽重试上限。
 - **两层汇报（`--max-stdout-bytes` 默认 `3072` + `--report-path`）**：stdout 严格控制在 `<= 3 KB` 内，完整报告自动落盘至 `$XDG_STATE_HOME/geminix/workspaces/<hash>/reports/<task_id>.json` 按需读取。
 - **第二会话交叉审查（`--cross-review` / `--review-model` / `--review-timeout-sec` / `--fail-on-review-blocker`）**：任务完成后另开独立只读会话审查 `git diff`，不污染主任务会话；若发现 `BLOCKER` 或 `CHANGES_REQUESTED` 且开启 `--fail-on-review-blocker`，返回退出码 `14`。
 - **批量队列（`geminix delegate-batch --batch-file`）**：顺序执行 JSON 清单中的多个独立子任务，支持 `--stop-on-error` 与优先级退出码聚合（单个任务项支持 `"attach": [...]` 与 `"attach_any": true/false`）。
