@@ -1,5 +1,5 @@
 use schemars::JsonSchema;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::shell::Shell;
 use crate::task_bus::ReportStatus;
@@ -71,6 +71,44 @@ pub struct PatchEdit {
 pub struct SafePatchArgs {
     pub edits: Vec<PatchEdit>,
     pub verify: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FileOpKind {
+    Mkdir,
+    Move,
+    Copy,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileOp {
+    /// Operation kind: "mkdir", "move", or "copy".
+    pub op: FileOpKind,
+    /// Target directory path for "mkdir" (must be omitted for "move" and "copy").
+    pub path: Option<String>,
+    /// Source file or directory path for "move" or "copy".
+    pub from: Option<String>,
+    /// Destination file or directory path for "move" or "copy".
+    pub to: Option<String>,
+    /// Optional registered workspace alias for the source path (defaults to the active workspace).
+    pub from_workspace: Option<String>,
+    /// Optional registered workspace alias for the destination path or "mkdir" target (defaults to the active workspace).
+    pub to_workspace: Option<String>,
+    /// Allow overwriting an existing file at the destination (default false; never overwrites a directory).
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FileOpsArgs {
+    /// Ordered batch of file operations (1..=100 per call).
+    pub ops: Vec<FileOp>,
+    /// Validate paths, conflicts, write fences, and copy budgets without changing disk state.
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

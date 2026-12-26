@@ -36,10 +36,10 @@ For building from source (`Rust 1.96+`) and tunnel setup, see [docs/setup.md](do
 
 1. **Expose the gateway over HTTPS**: start `geminix` (port `3006`) and run `ngrok http 127.0.0.1:3006` (or `cloudflared tunnel --url http://127.0.0.1:3006`), then combine your domain with the auto-generated 43-char key in `~/.local/share/geminix/secret.key` (or custom `--key-file`): `https://<your-domain>/mcp/<key>`.
 2. **Open Developer Mode in Gemini Web**: switch your Google account language to English (US), open [gemini.google.com](https://gemini.google.com), and click `</> Developer Mode` in the sidebar under **Preferences**.
-3. **Register the Custom MCP App**: paste your full `https://.../mcp/<key>` URL, select `Streamable HTTP`, and save — confirm **8 tools** appear by default (`9` with `--enable-shell-exec`, `10` with `--enable-delegate`, up to `12` with `--enable-read-image`).
+3. **Register the Custom MCP App**: paste your full `https://.../mcp/<key>` URL, select `Streamable HTTP`, and save — confirm **9 tools** appear by default (`10` with `--enable-shell-exec`, `11` with `--enable-delegate`, up to `13` with `--enable-read-image`).
 4. **Run your first local Coding Agent task**: open a new Gemini Web chat, mention `@<Your App Name>` once (not needed on follow-up turns in the same chat), and ask Gemini to inspect your repo with `workspace_snapshot` or `code_outline`. Mutating tools trigger Gemini's native **Allow / Deny** card.
 5. **Run your first subagent task (optional)**: start with `--enable-delegate`, launch Chrome with `--remote-debugging-port=9222 --user-data-dir=<dir>` (signed in to Gemini), and run `geminix delegate --task-file task.md --mention <AppName> --new-chat --format json`.
-6. **Wire up your host agent for automatic delegation**: run `geminix install-rule --agent antigravity --mention <AppName>` (also supports `claude` / `cursor` — writes the rule file with resolved absolute paths and app name), then **start a new chat** in your host agent so it loads the rule automatically (the first time you switch from 8 to 10 tools, refresh/save the app once in Developer Mode).
+6. **Wire up your host agent for automatic delegation**: run `geminix install-rule --agent antigravity --mention <AppName>` (also supports `claude` / `cursor` — writes the rule file with resolved absolute paths and app name), then **start a new chat** in your host agent so it loads the rule automatically (the first time you switch from 9 to 11 tools, refresh/save the app once in Developer Mode).
 
 > [!IMPORTANT]
 >
@@ -52,7 +52,7 @@ For building from source (`Rust 1.96+`) and tunnel setup, see [docs/setup.md](do
 
 ### Local Coding Agent (Default Safe Mode)
 
-Chat with Gemini Web about your local repo over official Streamable HTTP MCP with zero browser automation. The default mode exposes **8 sandboxed tools** under `--root`, including file creation with `safe_patch` (`create: true`), allowlisted commands with `scoped_exec`, and atomic snapshot restoration with `rollback_last`. Use `geminix workspace set <dir>` to switch projects without a restart. See [docs/reference.md](docs/reference.md).
+Chat with Gemini Web about your local repo over official Streamable HTTP MCP with zero browser automation. The default mode exposes **9 sandboxed tools** under `--root`, including file creation with `safe_patch` (`create: true`), batch binary-safe `mkdir`/`move`/`copy` (including across registered workspaces) with `file_ops`, allowlisted commands with `scoped_exec`, and atomic snapshot restoration with `rollback_last`. Use `geminix workspace set <dir>` to switch projects without a restart. See [docs/reference.md](docs/reference.md).
 
 - **Protocol-safe secret redaction** runs by default in v0.6.0 and is configured under `[redaction]` in `allowlist.toml`. Read tools refuse to open sensitive files such as `.env*`, `id_rsa*`, `*.pem`, and `*.key` by default. `safe_patch` rejects writes that introduce `[REDACTED` placeholders.
 - **Write fences** in `safe_patch` enforce `allowed_write_globs` and `forbidden_paths`. For **optimistic concurrency**, pass the 16 hex digits from a `batch_read` `sha256:<16hex>` header as `expected_sha256` to reject stale edits before the batch writes.

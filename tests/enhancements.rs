@@ -579,7 +579,7 @@ async fn shell_exec_is_safe_by_default_and_opt_in_exposes_it() {
     let (_workspace, tools) = Workspace::new(None);
     assert!(!tools.allow_shell_exec());
     let safe = ToolOptions::with_shell_exec(false).definitions();
-    assert_eq!(safe.len(), 8);
+    assert_eq!(safe.len(), 9);
     assert!(safe.iter().all(|tool| tool.name != "shell_exec"));
     let output = tools
         .shell_exec(
@@ -594,7 +594,7 @@ async fn shell_exec_is_safe_by_default_and_opt_in_exposes_it() {
         .await;
     assert!(output.contains("disabled"), "{output}");
     let full = ToolOptions::with_shell_exec(true).definitions();
-    assert_eq!(full.len(), 9);
+    assert_eq!(full.len(), 10);
     assert!(full.iter().any(|tool| tool.name == "shell_exec"));
 }
 

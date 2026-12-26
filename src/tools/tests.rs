@@ -226,7 +226,7 @@ fn safe_mode_hides_shell_exec_and_full_mode_exposes_it() {
     );
     assert_eq!(safe.supported_protocol_versions().len(), 2);
     let safe_defs = ToolOptions::with_shell_exec(false).definitions();
-    assert_eq!(safe_defs.len(), 8);
+    assert_eq!(safe_defs.len(), 9);
     assert_eq!(
         safe_defs
             .iter()
@@ -239,6 +239,7 @@ fn safe_mode_hides_shell_exec_and_full_mode_exposes_it() {
             "batch_read",
             "git_diff",
             "safe_patch",
+            "file_ops",
             "scoped_exec",
             "rollback_last",
         ]
@@ -255,7 +256,7 @@ fn safe_mode_hides_shell_exec_and_full_mode_exposes_it() {
             .contains("full mode")
     );
     let full_defs = ToolOptions::with_shell_exec(true).definitions();
-    assert_eq!(full_defs.len(), 9);
+    assert_eq!(full_defs.len(), 10);
     assert_eq!(
         full_defs
             .iter()
@@ -268,6 +269,7 @@ fn safe_mode_hides_shell_exec_and_full_mode_exposes_it() {
             "batch_read",
             "git_diff",
             "safe_patch",
+            "file_ops",
             "scoped_exec",
             "shell_exec",
             "rollback_last",
@@ -1653,5 +1655,319 @@ fn get_pending_task_allows_up_to_24kib_context_budget_and_truncates_by_line() {
     assert_eq!(
         context[1]["next_start_line"].as_u64().unwrap(),
         end_line + 1
+    );
+}
+
+fn assert_no_forbidden_schema_keys(value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for forbidden in ["$schema", "$defs", "$ref", "definitions", "oneOf", "anyOf"] {
+                assert!(
+                    !map.contains_key(forbidden),
+                    "schema must not contain {forbidden}: {value}"
+                );
+            }
+            for child in map.values() {
+                assert_no_forbidden_schema_keys(child);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for child in items {
+                assert_no_forbidden_schema_keys(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn two_workspace_registry(
+    allowlist_a: &str,
+    allowlist_b: &str,
+) -> (
+    TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    crate::workspace::WorkspaceRegistry,
+) {
+    let dir = tempdir().unwrap();
+    let root_a = dir.path().join("inbox");
+    let root_b = dir.path().join("docs");
+    fs::create_dir_all(&root_a).unwrap();
+    fs::create_dir_all(&root_b).unwrap();
+    let al_a = dir.path().join("allowlist_a.toml");
+    let al_b = dir.path().join("allowlist_b.toml");
+    fs::write(&al_a, allowlist_a).unwrap();
+    fs::write(&al_b, allowlist_b).unwrap();
+    let paths = crate::paths::AppPaths::from_base(&dir.path().join("xdg"));
+    let tools_a = AgentTools::new_with_paths(
+        &root_a,
+        &al_a,
+        false,
+        paths.protected_dirs(),
+        Vec::new(),
+        false,
+        &paths,
+    )
+    .unwrap();
+    let tools_b = AgentTools::new_with_paths(
+        &root_b,
+        &al_b,
+        false,
+        paths.protected_dirs(),
+        Vec::new(),
+        false,
+        &paths,
+    )
+    .unwrap();
+    let reg = crate::workspace::WorkspaceRegistry::new(Some("inbox"), tools_a).unwrap();
+    reg.add(Some("docs"), tools_b).unwrap();
+    (dir, root_a, root_b, reg)
+}
+
+#[test]
+fn file_ops_schema_is_flat_without_oneof_anyof_or_refs() {
+    let defs = ToolOptions::with_shell_exec(false).definitions();
+    let tool = defs.iter().find(|t| t.name == "file_ops").unwrap();
+    let wire = serde_json::to_value(tool).unwrap();
+    assert_eq!(wire["annotations"]["readOnlyHint"], false);
+    assert_eq!(wire["annotations"]["destructiveHint"], true);
+    let schema = &wire["inputSchema"];
+    assert_no_forbidden_schema_keys(schema);
+    assert_eq!(schema["type"], "object");
+    assert!(schema["properties"]["workspace"].is_object());
+    assert!(schema["properties"]["ops"].is_object());
+    assert!(schema["properties"]["dry_run"].is_object());
+    let op_enum = &schema["properties"]["ops"]["items"]["properties"]["op"]["enum"];
+    assert_eq!(op_enum, &serde_json::json!(["mkdir", "move", "copy"]));
+}
+
+#[tokio::test]
+async fn file_ops_moves_and_copies_binary_files_across_registered_workspaces() {
+    let base_allowlist = include_str!("../../allowlist.toml");
+    let (_dir, inbox, docs, reg) = two_workspace_registry(base_allowlist, base_allowlist);
+    let png_bytes: Vec<u8> = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0xFF, 0x00];
+    let pdf_bytes: Vec<u8> = b"%PDF-1.7\n\xE2\xE3\xCF\xD3\n".to_vec();
+    fs::write(inbox.join("photo.png"), &png_bytes).unwrap();
+    fs::write(inbox.join("manual.pdf"), &pdf_bytes).unwrap();
+
+    let result = super::file_ops::execute_file_ops(
+        &reg,
+        "inbox",
+        crate::tools::FileOpsArgs {
+            ops: vec![
+                crate::tools::FileOp {
+                    op: crate::tools::FileOpKind::Mkdir,
+                    path: Some("assets/images".into()),
+                    from: None,
+                    to: None,
+                    from_workspace: None,
+                    to_workspace: Some("docs".into()),
+                    overwrite: false,
+                },
+                crate::tools::FileOp {
+                    op: crate::tools::FileOpKind::Move,
+                    path: None,
+                    from: Some("photo.png".into()),
+                    to: Some("assets/images/photo.png".into()),
+                    from_workspace: None,
+                    to_workspace: Some("docs".into()),
+                    overwrite: false,
+                },
+                crate::tools::FileOp {
+                    op: crate::tools::FileOpKind::Copy,
+                    path: None,
+                    from: Some("manual.pdf".into()),
+                    to: Some("guides/manual.pdf".into()),
+                    from_workspace: Some("inbox".into()),
+                    to_workspace: Some("docs".into()),
+                    overwrite: false,
+                },
+            ],
+            dry_run: false,
+        },
+        &TaskBinding::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(result.text.contains("[FILE OPS] 3 operation(s) applied"));
+    assert!(
+        result
+            .text
+            .contains("inbox:photo.png -> docs:assets/images/photo.png")
+    );
+    assert!(!inbox.join("photo.png").exists());
+    assert_eq!(
+        fs::read(docs.join("assets/images/photo.png")).unwrap(),
+        png_bytes
+    );
+    assert_eq!(fs::read(inbox.join("manual.pdf")).unwrap(), pdf_bytes);
+    assert_eq!(fs::read(docs.join("guides/manual.pdf")).unwrap(), pdf_bytes);
+
+    let (_, inbox_tools) = reg.get(Some("inbox")).unwrap();
+    let (_, docs_tools) = reg.get(Some("docs")).unwrap();
+    assert!(inbox_tools.ledger_summary().contains("last_file_ops:"));
+    assert!(docs_tools.ledger_summary().contains("last_file_ops:"));
+}
+
+#[tokio::test]
+async fn file_ops_cross_workspace_enforces_destination_write_fence_and_sensitive_source() {
+    let base_allowlist = include_str!("../../allowlist.toml");
+    let fenced_docs =
+        base_allowlist.replace("forbidden_paths = []", "forbidden_paths = [\"locked/**\"]");
+    let (_dir, inbox, docs, reg) = two_workspace_registry(base_allowlist, &fenced_docs);
+    fs::write(inbox.join("note.md"), "hello").unwrap();
+    fs::write(inbox.join(".env"), "API_KEY=secret").unwrap();
+
+    let fenced_err = super::file_ops::execute_file_ops(
+        &reg,
+        "inbox",
+        crate::tools::FileOpsArgs {
+            ops: vec![crate::tools::FileOp {
+                op: crate::tools::FileOpKind::Copy,
+                path: None,
+                from: Some("note.md".into()),
+                to: Some("locked/note.md".into()),
+                from_workspace: None,
+                to_workspace: Some("docs".into()),
+                overwrite: false,
+            }],
+            dry_run: false,
+        },
+        &TaskBinding::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(fenced_err.to_string().contains("forbidden"), "{fenced_err}");
+    assert!(!docs.join("locked/note.md").exists());
+
+    let sensitive_err = super::file_ops::execute_file_ops(
+        &reg,
+        "inbox",
+        crate::tools::FileOpsArgs {
+            ops: vec![crate::tools::FileOp {
+                op: crate::tools::FileOpKind::Move,
+                path: None,
+                from: Some(".env".into()),
+                to: Some("harmless.txt".into()),
+                from_workspace: None,
+                to_workspace: Some("docs".into()),
+                overwrite: false,
+            }],
+            dry_run: false,
+        },
+        &TaskBinding::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        sensitive_err.to_string().contains("sensitive"),
+        "{sensitive_err}"
+    );
+    assert!(inbox.join(".env").exists());
+    assert!(!docs.join("harmless.txt").exists());
+}
+
+#[tokio::test]
+async fn file_ops_cross_workspace_rejects_unknown_workspace_alias() {
+    let base_allowlist = include_str!("../../allowlist.toml");
+    let (_dir, inbox, _docs, reg) = two_workspace_registry(base_allowlist, base_allowlist);
+    fs::write(inbox.join("a.txt"), "hello").unwrap();
+
+    let err = super::file_ops::execute_file_ops(
+        &reg,
+        "inbox",
+        crate::tools::FileOpsArgs {
+            ops: vec![crate::tools::FileOp {
+                op: crate::tools::FileOpKind::Copy,
+                path: None,
+                from: Some("a.txt".into()),
+                to: Some("a.txt".into()),
+                from_workspace: None,
+                to_workspace: Some("missing_ws".into()),
+                overwrite: false,
+            }],
+            dry_run: false,
+        },
+        &TaskBinding::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(err.to_string().contains("unknown workspace"), "{err}");
+}
+
+#[tokio::test]
+async fn file_ops_cross_workspace_concurrent_opposite_directions_do_not_deadlock() {
+    let base_allowlist = include_str!("../../allowlist.toml");
+    let (_dir, inbox, docs, reg) = two_workspace_registry(base_allowlist, base_allowlist);
+    fs::write(inbox.join("from_inbox.bin"), b"inbox-payload").unwrap();
+    fs::write(docs.join("from_docs.bin"), b"docs-payload").unwrap();
+
+    let reg_a = reg.clone();
+    let reg_b = reg.clone();
+    let task_a = tokio::spawn(async move {
+        super::file_ops::execute_file_ops(
+            &reg_a,
+            "inbox",
+            crate::tools::FileOpsArgs {
+                ops: vec![crate::tools::FileOp {
+                    op: crate::tools::FileOpKind::Move,
+                    path: None,
+                    from: Some("from_inbox.bin".into()),
+                    to: Some("arrived_from_inbox.bin".into()),
+                    from_workspace: Some("inbox".into()),
+                    to_workspace: Some("docs".into()),
+                    overwrite: false,
+                }],
+                dry_run: false,
+            },
+            &TaskBinding::default(),
+            CancellationToken::new(),
+        )
+        .await
+    });
+    let task_b = tokio::spawn(async move {
+        super::file_ops::execute_file_ops(
+            &reg_b,
+            "docs",
+            crate::tools::FileOpsArgs {
+                ops: vec![crate::tools::FileOp {
+                    op: crate::tools::FileOpKind::Move,
+                    path: None,
+                    from: Some("from_docs.bin".into()),
+                    to: Some("arrived_from_docs.bin".into()),
+                    from_workspace: Some("docs".into()),
+                    to_workspace: Some("inbox".into()),
+                    overwrite: false,
+                }],
+                dry_run: false,
+            },
+            &TaskBinding::default(),
+            CancellationToken::new(),
+        )
+        .await
+    });
+
+    let (res_a, res_b) = tokio::time::timeout(Duration::from_secs(5), async {
+        (task_a.await.unwrap(), task_b.await.unwrap())
+    })
+    .await
+    .expect("opposite-direction cross-workspace file_ops must not deadlock");
+    assert!(res_a.is_ok(), "{res_a:?}");
+    assert!(res_b.is_ok(), "{res_b:?}");
+    assert_eq!(
+        fs::read(docs.join("arrived_from_inbox.bin")).unwrap(),
+        b"inbox-payload"
+    );
+    assert_eq!(
+        fs::read(inbox.join("arrived_from_docs.bin")).unwrap(),
+        b"docs-payload"
     );
 }

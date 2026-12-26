@@ -372,13 +372,13 @@ impl AgentTools {
         ))
     }
 
-    fn check_write_fence(&self, path: &Path, fences: &[&WriteFence]) -> ToolResult<()> {
+    pub(super) fn check_write_fence(&self, path: &Path, fences: &[&WriteFence]) -> ToolResult<()> {
         if fences.iter().all(|fence| fence.is_empty()) {
             return Ok(());
         }
         let relative = path
             .strip_prefix(self.sandbox.root())
-            .map_err(|_| problem("safe_patch write fence requires a workspace-relative target"))?;
+            .map_err(|_| problem("write fence requires a workspace-relative target"))?;
         WriteFence::check_layers(&normalize_relative(relative), fences).map_err(|error| {
             problem(format!(
                 "{}: {error}; no files changed",

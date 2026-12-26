@@ -23,6 +23,7 @@ use crate::write_fence::WriteFence;
 mod args;
 mod context_files;
 mod exec_delegate;
+mod file_ops;
 mod helpers;
 mod patch;
 mod read;
@@ -30,6 +31,7 @@ mod read;
 mod tests;
 
 pub use args::*;
+pub use file_ops::{MAX_COPY_BYTES, MAX_COPY_FILES, MAX_OPS_PER_CALL};
 pub(crate) use helpers::{reject_reserved, reject_reserved_with_mode};
 pub const TOOL_RESPONSE_BYTES: usize = 96 * 1024;
 const MUTATION_RESPONSE_BYTES: usize = 32 * 1024;
@@ -40,7 +42,7 @@ const EXCLUDED: &[&str] = &[".git", "target", "node_modules"];
 type ToolError = Box<dyn std::error::Error + Send + Sync>;
 type ToolResult<T> = Result<T, ToolError>;
 
-pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for local workspace(s). Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). When multiple workspaces are registered, pass optional workspace=\"<name>\" on any workspace tool (omitted targets the default workspace). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine edits into safe_patch with optional verify='<preset>' using a read-only preset configured in allowlist.toml; rollback_last only undoes snapshotted patches, NOT commands. scoped_exec remains a no-shell allowlist (with optional workspace-relative subpath). shell_exec is unrestricted OS shell access (bash/sh), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
+pub const SERVER_INSTRUCTIONS: &str = "This MCP server provides path-checked tools for local workspace(s). Start with workspace_snapshot or code_outline, then code_search and batch_read. Follow BATCH_READ_TRUNCATION JSON remaining line ranges for continuation; read-only output defaults to 96 KiB (configurable). When multiple workspaces are registered, pass optional workspace=\"<name>\" on any workspace tool (omitted targets the default workspace). Use git_diff for full per-file working-tree/staged/base-ref patches. Combine text edits into safe_patch with optional verify='<preset>' using a read-only preset configured in allowlist.toml; use file_ops to batch mkdir, move, or copy files and directories (including binary assets like images, optionally across registered workspaces with from_workspace/to_workspace and dry_run=true); rollback_last only undoes snapshotted patches, NOT file_ops or commands. scoped_exec remains a no-shell allowlist (with optional workspace-relative subpath). shell_exec is unrestricted OS shell access (bash/sh), not a sandbox: obtain approval, avoid secrets in commands (logged locally), and inspect exit_code/timed_out/cancelled and the retained output tail.";
 
 pub const DELEGATE_INSTRUCTIONS: &str = " Delegation mode is enabled: call get_pending_task to read the active delegated task and follow its completion instructions.";
 
@@ -296,6 +298,11 @@ impl ToolOptions {
                 definition::<SafePatchArgs>(
                     "safe_patch",
                     "Apply exact-match edits to existing files or create new files with create=true (requires empty old_str, omitted expect, and non-existent target), with a recovery snapshot and unified diff; optionally set verify='<preset>' to run a read-only verification preset from allowlist.toml. A failed verification keeps edits for rollback_last.",
+                    false,
+                ),
+                definition::<FileOpsArgs>(
+                    "file_ops",
+                    "Batch path-checked filesystem operations (mkdir, move, copy) for files (including binary assets) and directories within or across registered workspaces (via optional from_workspace/to_workspace). Validates the full batch before writing (supports dry_run=true), blocks symlinks, reserved dirs (.git/target/node_modules), sensitive files, and silent overwrites (overwrite defaults false, file-to-file only). Copy budget: 256 files / 128 MiB per call; not undone by rollback_last.",
                     false,
                 ),
                 definition::<ScopedExecArgs>(
@@ -672,7 +679,7 @@ impl McpServer {
             }
         } else if matches!(
             request.name.as_ref(),
-            "scoped_exec" | "safe_patch" | "git_diff"
+            "scoped_exec" | "safe_patch" | "file_ops" | "git_diff"
         ) {
             core.max_exec_timeout_ms()
                 .saturating_add(2_000)
@@ -680,6 +687,7 @@ impl McpServer {
         } else {
             HARD_TIMEOUT_MS
         };
+        let registry = self.registry.clone();
         let output = self.guard.run_with_limit(id, timeout_ms, async move {
             tokio::select! {
                 biased;
@@ -693,12 +701,12 @@ impl McpServer {
                         if is_shell {
                             // Let the supervised process handle cancellation and
                             // persist its final audit record even if HTTP drops.
-                            return dispatch_tool(core, &workspace_name, &workspaces_snapshot, request, binding, worker_cancel).await;
+                            return dispatch_tool(core, &registry, &workspace_name, &workspaces_snapshot, request, binding, worker_cancel).await;
                         }
                         tokio::select! {
                             biased;
                             _ = worker_cancel.cancelled() => Ok(ToolOutput::failure("execution was cancelled", uses_json)),
-                            output = dispatch_tool(core, &workspace_name, &workspaces_snapshot, request, binding, worker_cancel.clone()) => output,
+                            output = dispatch_tool(core, &registry, &workspace_name, &workspaces_snapshot, request, binding, worker_cancel.clone()) => output,
                         }
                     })).await.map_err(|_| McpError::internal_error("tool worker failed", None))?
                 } => output,
@@ -793,6 +801,7 @@ impl ToolOutput {
 }
 
 /// Text tool output after redaction and before the response byte budget.
+#[derive(Debug)]
 pub(crate) struct ToolText {
     pub text: String,
     /// Secrets the redaction shield removed from the raw output.
@@ -885,6 +894,7 @@ fn arguments<A: DeserializeOwned>(arguments: Option<JsonObject>) -> Result<A, Mc
 
 async fn dispatch_tool(
     core: Arc<AgentTools>,
+    registry: &WorkspaceRegistry,
     workspace_name: &str,
     workspaces: &[WorkspaceEntry],
     request: CallToolRequestParams,
@@ -937,6 +947,18 @@ async fn dispatch_tool(
             core.bounded_mutation_text(
                 core.safe_patch_inner(arguments(args)?, &binding, cancel)
                     .await,
+            ),
+        ),
+        "file_ops" => text_output(
+            core.bounded_mutation_text(
+                file_ops::execute_file_ops(
+                    registry,
+                    workspace_name,
+                    arguments(args)?,
+                    &binding,
+                    cancel,
+                )
+                .await,
             ),
         ),
         "scoped_exec" => text_output(

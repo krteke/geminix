@@ -83,14 +83,15 @@ fn allowlist_path(temp: &Workspace) -> PathBuf {
 }
 
 #[test]
-fn tool_manifest_is_safe_by_default_eight_tools() {
+fn tool_manifest_is_safe_by_default_nine_tools() {
     let (_temp, tools) = workspace();
     assert!(!tools.allow_shell_exec());
     let definitions = ToolOptions::with_shell_exec(false).definitions();
-    assert_eq!(definitions.len(), 8);
+    assert_eq!(definitions.len(), 9);
+    assert!(definitions.iter().any(|tool| tool.name == "file_ops"));
     assert!(definitions.iter().all(|tool| tool.name != "shell_exec"));
     let full_definitions = ToolOptions::with_shell_exec(true).definitions();
-    assert_eq!(full_definitions.len(), 9);
+    assert_eq!(full_definitions.len(), 10);
     assert!(
         full_definitions
             .iter()
@@ -137,7 +138,7 @@ async fn shell_exec_opted_in_via_allowlist_config() {
         ToolOptions::with_shell_exec(tools.allow_shell_exec())
             .definitions()
             .len(),
-        9
+        10
     );
 }
 

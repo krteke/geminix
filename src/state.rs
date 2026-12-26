@@ -78,6 +78,12 @@ pub struct CommandRecord {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FileOpRecord {
+    pub timestamp: String,
+    pub summary: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LedgerData {
@@ -87,6 +93,7 @@ pub struct LedgerData {
     pub last_verification: Option<VerificationRecord>,
     pub last_rollback: Option<RollbackRecord>,
     pub recent_commands: Vec<CommandRecord>,
+    pub recent_file_ops: Vec<FileOpRecord>,
 }
 
 /// One instance per workspace, serialized by AgentTools' operation lock.
@@ -133,6 +140,12 @@ impl WorkspaceLedger {
                     .len()
                     .saturating_sub(RECENT_LIMIT);
                 ledger.data.recent_commands.drain(..excess);
+                let excess = ledger
+                    .data
+                    .recent_file_ops
+                    .len()
+                    .saturating_sub(RECENT_LIMIT);
+                ledger.data.recent_file_ops.drain(..excess);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -317,6 +330,24 @@ impl WorkspaceLedger {
         self.commit(next)
     }
 
+    pub fn record_file_ops(&mut self, summary: &str) -> Result<(), LedgerError> {
+        let mut next = self.data.clone();
+        let redacted = self.redactor.redact(TextKind::Output, summary);
+        next.recent_file_ops.push(FileOpRecord {
+            timestamp: now(),
+            summary: truncate_utf8(&redacted, 512, "…"),
+        });
+        let excess = next.recent_file_ops.len().saturating_sub(RECENT_LIMIT);
+        next.recent_file_ops.drain(..excess);
+        if let Some(check) = &mut next.last_check {
+            check.stale = true;
+        }
+        if let Some(verification) = &mut next.last_verification {
+            verification.result.stale = true;
+        }
+        self.commit(next)
+    }
+
     pub fn render_summary(&self) -> String {
         let mut text = String::from("[WORKSPACE LEDGER]\n");
         match &self.data.last_check {
@@ -376,6 +407,13 @@ impl WorkspaceLedger {
                 command.duration_ms,
                 command.exit_code,
                 command.timed_out
+            ));
+        }
+        if let Some(file_op) = self.data.recent_file_ops.last() {
+            text.push_str(&format!(
+                "last_file_ops: {} @ {}\n",
+                truncate_utf8(&file_op.summary.replace(['\n', '\r'], " "), 120, "…"),
+                file_op.timestamp
             ));
         }
         text.push_str("recent_edits (newest first):\n");

@@ -49,7 +49,7 @@ Produces `target/release/geminix` (Linux).
 
 ```bash
 ./target/release/geminix --root /path/to/your/project --host 127.0.0.1 --port 3006
-./target/release/geminix --root /path/to/your/project --enable-delegate                                                       # Subagent delegation (10 tools)
+./target/release/geminix --root /path/to/your/project --enable-delegate                                                       # Subagent delegation (11 tools)
 ./target/release/geminix --unrestricted-fs --root /path/to/projects                                                           # Optional cross-directory browsing/editing without delegation
 ./target/release/geminix install-rule --agent antigravity --mention <AppName>                                                 # Install host-agent delegation rule (antigravity | claude | cursor)
 ./target/release/geminix browser start --cdp-port 9222                                                                        # Launch detached Chromium with CDP 9222 and dedicated profile

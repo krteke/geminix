@@ -94,18 +94,18 @@ def _verify_dual_mode(exe, log):
     process, health = _spawn_server(exe, safe_root, allowlist, safe_port, safe_key, False)
     try:
         key = safe_key.read_text(encoding="ascii").strip()
-        assert health["tools"] == 8, health
+        assert health["tools"] == 9, health
         assert health.get("shell_exec") is False, health
         reply = _rpc_port(safe_port, key, "tools/list")
         names = [tool["name"] for tool in reply["result"]["tools"]]
-        assert len(names) == 8 and "shell_exec" not in names, names
+        assert len(names) == 9 and "shell_exec" not in names and "file_ops" in names, names
         reply = _rpc_port(
             safe_port, key, "tools/call",
             {"name": "shell_exec", "arguments": {"command": "echo should-not-run"}},
         )
         assert "error" in reply, reply
         log(
-            "safe-mode spawn (no flag): tools=8 shell_exec=false; "
+            "safe-mode spawn (no flag): tools=9 shell_exec=false; "
             f"direct shell_exec rejected code={reply['error'].get('code')}"
         )
     finally:
@@ -121,11 +121,11 @@ def _verify_dual_mode(exe, log):
     )
     try:
         key = enabled_key.read_text(encoding="ascii").strip()
-        assert health["tools"] == 9, health
+        assert health["tools"] == 10, health
         assert health.get("shell_exec") is True, health
         reply = _rpc_port(enabled_port, key, "tools/list")
         names = [tool["name"] for tool in reply["result"]["tools"]]
-        assert len(names) == 9 and "shell_exec" in names, names
+        assert len(names) == 10 and "shell_exec" in names, names
         if sys.platform == "win32":
             reply = _rpc_port(
                 enabled_port, key, "tools/call",
@@ -135,7 +135,7 @@ def _verify_dual_mode(exe, log):
             assert "error" not in reply, reply
             text = "".join(item.get("text", "") for item in reply["result"]["content"])
             assert "ok" in text, text
-        log("full-mode spawn (--enable-shell-exec): tools=9 shell_exec=true; shell_exec executes")
+        log("full-mode spawn (--enable-shell-exec): tools=10 shell_exec=true; shell_exec executes")
     finally:
         process.kill()
         process.wait()
@@ -195,7 +195,7 @@ def main():
         log("Private URL and key: REDACTED; all requests go directly to 127.0.0.1")
         body, _ = request("GET", "/health")
         health = json.loads(body)
-        assert health["tools"] == 9
+        assert health["tools"] == 10
         assert health.get("shell_exec") is True, health
         log("GET /health -> 200 " + body.decode())
         for header in ["X-Forwarded-For", "CF-Connecting-IP", "X-Real-IP"]:
@@ -230,10 +230,10 @@ def main():
                 {"MCP-Protocol-Version": "2025-11-25"}, expected=202)
         log("notifications/initialized -> 202")
         tools = rpc("tools/list")["tools"]
-        names = ["workspace_snapshot", "code_outline", "code_search", "batch_read", "git_diff", "safe_patch", "scoped_exec", "shell_exec", "rollback_last"]
+        names = ["workspace_snapshot", "code_outline", "code_search", "batch_read", "git_diff", "safe_patch", "file_ops", "scoped_exec", "shell_exec", "rollback_last"]
         assert [tool["name"] for tool in tools] == names, tools
-        assert len(tools) == 9
-        log("tools/list -> 200; exactly 9 tools; no session required")
+        assert len(tools) == 10
+        log("tools/list -> 200; exactly 10 tools; no session required")
         for index, tool in enumerate(tools):
             annotations = tool["annotations"]
             assert annotations["readOnlyHint"] is (index < 5), tool
@@ -242,7 +242,7 @@ def main():
             log(f"  {tool['name']}: readOnlyHint={annotations['readOnlyHint']}, destructiveHint={annotations['destructiveHint']}")
         old_tools = rpc("tools/list", version="2025-03-26")["tools"]
         assert [t["name"] for t in old_tools] == names
-        log("tools/list MCP-Protocol-Version=2025-03-26 -> 200; 9 tools")
+        log("tools/list MCP-Protocol-Version=2025-03-26 -> 200; 10 tools")
         for name, arguments in [
             ("workspace_snapshot", {"depth": 2, "max_entries": 80}),
             ("code_outline", {"subpath": "src", "max_files": 3}),
@@ -258,7 +258,7 @@ def main():
             log(f"tools/call {name} -> 200 isError={result.get('isError')}; {len(text.encode('utf-8'))} UTF-8 bytes; actual workspace output validated")
         # Exercise tunnel-style headers only against our loopback server.
         forwarded = rpc("tools/list", extra_headers={"Host": "tunnel.example", "X-Forwarded-For": "1.2.3.4"})
-        assert len(forwarded["tools"]) == 9
+        assert len(forwarded["tools"]) == 10
         log("Authenticated MCP with public Host + forwarding header -> 200 (local simulation, not an actual tunnel)")
         request("POST", endpoint, {}, {"Origin": "https://untrusted.example"}, expected=403)
         log("Authenticated MCP with untrusted Origin -> 403")
