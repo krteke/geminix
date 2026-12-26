@@ -200,7 +200,7 @@ fn preflight_workspace_checks_containment_subdirs_and_switch_flags() {
 
     let health = HealthResponse {
         status: "ok".into(),
-        version: Some("0.7.0".into()),
+        version: Some("0.8.0".into()),
         tools: Some(10),
         delegate: Some(true),
         redaction: Some(true),
@@ -1298,6 +1298,7 @@ mod watchdog_tests {
                 acceptance_timeout_sec: 180,
                 max_acceptance_retries: 3,
                 acceptance_attempts: 0,
+                acceptance_pending: None,
                 acceptance_history: vec![],
                 template: None,
                 nonce: None,
