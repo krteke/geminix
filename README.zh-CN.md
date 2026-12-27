@@ -26,7 +26,7 @@ GemiNix 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[
 前往 [GitHub Releases](https://github.com/krteke/geminix/releases/latest) 下载对应平台压缩包，解压后直接运行：
 
 ```bash
-# Linux — 首次运行自动初始化 ~/.config/geminix/allowlist.toml 与 ~/.local/share/geminix/secret.key（0600 权限）
+# Linux — 首次运行自动初始化 ~/.config/geminix/config.toml 与 ~/.local/share/geminix/secret.key（0600 权限）
 ./geminix --root /path/to/your/project
 ```
 
@@ -36,10 +36,10 @@ GemiNix 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[
 
 1. **通过 HTTPS 暴露本地网关**：启动 `geminix`（默认端口 `3006`）并运行 `ngrok http 127.0.0.1:3006`（或 `cloudflared tunnel --url http://127.0.0.1:3006`），将域名与首次启动自动生成的 43 位密钥（位于 `~/.local/share/geminix/secret.key` 或自定义 `--key-file`）拼为 `https://<你的域名>/mcp/<key>`。
 2. **打开 Gemini 网页端 Developer Mode**：将 Google 账号语言设为 English (US)，打开 [gemini.google.com](https://gemini.google.com)，在左侧边栏 **Preferences** 下进入 `</> Developer Mode`。
-3. **添加 Custom MCP App**：填入完整 `https://.../mcp/<key>`、协议选 `Streamable HTTP` 并保存——默认应识别到 **8 个工具**（加 `--enable-shell-exec` 为 `9` 个，加 `--enable-delegate` 为 `10` 个，再加 `--enable-read-image` 最高 `12` 个）。
+3. **添加 Custom MCP App**：填入完整 `https://.../mcp/<key>`、协议选 `Streamable HTTP` 并保存——默认应识别到 **9 个工具**（加 `--enable-shell-exec` 为 `10` 个，加 `--enable-delegate` 为 `11` 个，再加 `--enable-read-image` 最高 `13` 个）。
 4. **跑通首个本地 Coding Agent 任务**：新开对话输入一次 `@<你的应用名>` 激活（同一会话后续无需重复 `@`），让 Gemini 调用 `workspace_snapshot` 或 `code_outline` 分析代码；写操作会自动弹原生 **Allow / Deny** 确认卡片。
 5. **跑通首个子代理任务（可选）**：加 `--enable-delegate` 启动网关，以 `--remote-debugging-port=9222 --user-data-dir=<独立目录>` 启动已登录 Gemini 的 Chrome，运行 `geminix delegate --task-file task.md --mention <应用名> --new-chat --format json`。
-6. **接入主 Agent 自动外包**：运行 `geminix install-rule --agent antigravity --mention <应用名>`（同样支持 `claude` / `cursor`，自动写入对应规则位置并填入绝对路径与 App 名），随后在主 Agent 中**新开一个对话**即可自动生效（首次从 8 工具切到 10 工具需在 Developer Mode 刷新保存一次）。
+6. **接入主 Agent 自动外包**：运行 `geminix install-rule --agent antigravity --mention <应用名>`（同样支持 `claude` / `cursor`，自动写入对应规则位置并填入绝对路径与 App 名），随后在主 Agent 中**新开一个对话**即可自动生效（首次从 9 工具切到 11 工具需在 Developer Mode 刷新保存一次）。
 
 > [!IMPORTANT]
 >
@@ -52,9 +52,9 @@ GemiNix 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[
 
 ### 本地 Coding Agent（默认安全模式）
 
-通过官方 Streamable HTTP MCP 与 Gemini 网页端讨论本地仓库，零浏览器自动化。默认模式在 `--root` 下开放 **8 个沙箱工具**，包括用 `safe_patch`（`create: true`）新建文件、用 `scoped_exec` 执行白名单命令，以及用 `rollback_last` 从原子快照恢复。运行 `geminix workspace set <dir>` 无需重启即可切换项目。详见 [docs/reference.md](docs/reference.md)。
+通过官方 Streamable HTTP MCP 与 Gemini 网页端讨论本地仓库，零浏览器自动化。默认模式在 `--root` 下开放 **9 个沙箱工具**，包括用 `safe_patch`（`create: true`）新建文件、用 `file_ops` 批量执行二进制安全的 `mkdir`/`move`/`copy`（支持跨已注册工作区）、用 `scoped_exec` 执行白名单命令，以及用 `rollback_last` 从原子快照恢复。运行 `geminix workspace set <dir>` 无需重启即可切换项目。详见 [docs/reference.md](docs/reference.md)。
 
-- **保留协议结构的密钥脱敏**在 v0.6.0 中默认开启，由 `[redaction]` 在 `allowlist.toml` 中配置。读取工具默认拒绝打开 `.env*`、`id_rsa*`、`*.pem`、`*.key` 等敏感文件。`safe_patch` 拒绝引入 `[REDACTED` 占位符的写入。
+- **保留协议结构的密钥脱敏**默认开启，由 `[redaction]` 在 `config.toml` 中配置。读取工具默认拒绝打开 `.env*`、`id_rsa*`、`*.pem`、`*.key` 等敏感文件。`safe_patch` 拒绝引入 `[REDACTED` 占位符的写入。
 - **写入围栏**通过 `safe_patch` 应用 `allowed_write_globs` 和 `forbidden_paths`。需要**乐观并发控制**时，将 `batch_read` 的 `sha256:<16hex>` 文件头中的 16 位十六进制值传给 `expected_sha256`，可在整批写入前拒绝基于旧版本的修改。
 - **外部只读根目录**通过 `--read-root <alias=DIR>` 配置，现支持 `workspace_snapshot`、`code_outline`、`code_search` 和 `batch_read`。支持渲染 MCP `ImageContent` 的客户端也可用 `--enable-read-image` 启用 `read_image` 读取这些目录。
 - **声明行范围**由 `code_outline` 输出，使用零 C 依赖的纯 Rust 解析器，为 Rust 和 TS/TSX 声明提供从 1 开始计数的 `Lstart-Lend` 行范围。`git_diff` 添加带预算的 **`[SYMBOL SUMMARY]`**，标记公开 API 变更。
@@ -74,10 +74,10 @@ GemiNix 依赖 Google 官方的 Custom MCP Apps / Gemini Apps Developer Mode（[
 | 文档                                                           | 说明                                                                                                                                                      |
 | -------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [docs/setup.md](docs/setup.md)                                 | 预编译包、源码构建、ngrok/cloudflared 隧道、Gemini 绑定步骤、测试与排障                                                                                   |
-| [docs/reference.md](docs/reference.md)                         | 双模式架构、8 个默认与 4 个选配工具、`allowlist.toml` 与 `extra_read_roots`、密钥脱敏、写入围栏、比较并交换（CAS）、符号摘要与预检                        |
+| [docs/reference.md](docs/reference.md)                         | 双模式架构、9 个默认与 4 个选配工具、统一 `config.toml`（`[gateway]`、`[limits]`、`[file_ops]`、`[browser]`、`[delegate]`、`[presets]`）、密钥脱敏、写入围栏、比较并交换（CAS）、符号摘要与预检 |
 | [docs/delegate-guide.md](docs/delegate-guide.md)               | Chrome 136 CDP 配置、`--ui-mode` 与 `--web-model` 门禁、验收、交叉审查、批量队列、`--isolate`、`--detach` 与 `wait`、退出码（含 `15`）和 `selectors.toml` |
 | [docs/internal/cdp-findings.md](docs/internal/cdp-findings.md) | 内部开发参考：Chrome CDP 协议契约与 Gemini Web DOM 选择器基线                                                                                             |
-| [examples/README.md](examples/README.md)                       | 多语言 `allowlist` 变体与宿主 Agent 委派规则模板说明                                                                                                  |
+| [examples/README.md](examples/README.md)                       | 多语言参考 `[presets.*]` 片段（`presets.example.toml`）与宿主 Agent 委派规则模板说明                                                                      |
 | [CHANGELOG.md](CHANGELOG.md)                                   | 版本发布历史与逐版变更记录                                                                                                                                |
 
 ## 配套项目
