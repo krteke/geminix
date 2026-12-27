@@ -105,7 +105,7 @@ jobs:
             mkdir -p "build/${PKG_DIR}/examples" "build/${PKG_DIR}/docs"
             cp "dist/geminix-linux-x86_64-${variant}" "build/${PKG_DIR}/geminix"
             chmod +x "build/${PKG_DIR}/geminix"
-            cp allowlist.toml "build/${PKG_DIR}/allowlist.toml"
+            cp config.toml "build/${PKG_DIR}/config.toml"
             cp -r examples/. "build/${PKG_DIR}/examples/"
             cp docs/*.md "build/${PKG_DIR}/docs/"
             cp README.md README.zh-CN.md LICENSE NOTICE "build/${PKG_DIR}/"
